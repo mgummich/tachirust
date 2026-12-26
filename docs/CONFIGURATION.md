@@ -52,6 +52,16 @@ concurrent_chapters = 2
 
 # Auto-delete downloaded .cbz archive when a chapter is marked read.
 delete_after_read = false
+
+[wasm]
+# Hard linear memory ceiling in MiB per sandboxed .wasm / .aix plugin call.
+max_memory_mib = 32
+
+# Maximum WebAssembly CPU instructions allowed per plugin call before deterministic termination.
+fuel_budget = 50000000
+
+# Maximum wall-clock seconds per plugin call before epoch interruption.
+epoch_deadline_secs = 20
 ```
 
 ---

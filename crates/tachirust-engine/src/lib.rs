@@ -1,6 +1,9 @@
 //! Core application engine coordinating storage, sources, page streaming, downloads, and events.
 
+pub mod plugins;
+
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -17,7 +20,7 @@ use tachirust_domain::{
 };
 use tachirust_net::HardenedHttpClient;
 use tachirust_net::media::extension_for_mime;
-use tachirust_sources::SourceRegistry;
+use tachirust_sources::{SourceRegistry, WasmSandboxLimits, WasmSandboxRuntime};
 use tachirust_storage::archive::{count_cbz_pages, read_cbz_page};
 use tachirust_storage::{
     ArchiveManager, ComicInfo, DataPaths, DiskPageCache, SqliteStorage, StagedPage,
@@ -29,6 +32,7 @@ pub struct EngineConfig {
     pub page_cache_max_mib: u64,
     pub concurrent_downloads: usize,
     pub delete_after_read: bool,
+    pub wasm_limits: WasmSandboxLimits,
 }
 
 impl Default for EngineConfig {
@@ -38,17 +42,20 @@ impl Default for EngineConfig {
             page_cache_max_mib: 512,
             concurrent_downloads: 2,
             delete_after_read: false,
+            wasm_limits: WasmSandboxLimits::default(),
         }
     }
 }
 
 pub struct AppEngine {
-    db: SqliteStorage,
+    pub(crate) db: SqliteStorage,
     archive: ArchiveManager,
     page_cache: DiskPageCache,
     cover_cache: DiskPageCache,
-    sources: SourceRegistry,
-    http: HardenedHttpClient,
+    pub(crate) sources: SourceRegistry,
+    pub(crate) http: HardenedHttpClient,
+    pub(crate) wasm_runtime: Arc<WasmSandboxRuntime>,
+    pub(crate) plugins_dir: PathBuf,
     events_tx: broadcast::Sender<DomainEvent>,
     downloads_paused: Arc<AtomicBool>,
     download_wake: Arc<Notify>,
@@ -68,6 +75,8 @@ impl AppEngine {
         let archive = ArchiveManager::new(paths.downloads_dir).await?;
         let page_cache = DiskPageCache::new(paths.page_cache_dir, cfg.page_cache_max_mib).await?;
         let cover_cache = DiskPageCache::new(paths.cover_cache_dir, 128).await?;
+        Self::ensure_plugin_subdirs(&paths.plugins_dir).await?;
+        let wasm_runtime = WasmSandboxRuntime::new(cfg.wasm_limits)?;
 
         // Crash-recovery: wipe partial staging artifacts and requeue interrupted jobs.
         archive.cleanup_staging().await?;
@@ -96,6 +105,8 @@ impl AppEngine {
             cover_cache,
             sources,
             http,
+            wasm_runtime,
+            plugins_dir: paths.plugins_dir,
             events_tx,
             downloads_paused,
             download_wake: Arc::clone(&download_wake),
@@ -103,6 +114,8 @@ impl AppEngine {
             shutdown_tx,
             worker_handles: tokio::sync::Mutex::new(Vec::new()),
         });
+
+        let _ = engine.load_installed_plugins_from_disk().await?;
 
         let worker_count = cfg.concurrent_downloads.clamp(1, 8);
         let mut handles = Vec::with_capacity(worker_count);

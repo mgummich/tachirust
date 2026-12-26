@@ -24,3 +24,8 @@ allow_private_ips = false
 [downloads]
 concurrent_chapters = 2
 delete_after_read = false
+
+[wasm]
+max_memory_mib = 32
+fuel_budget = 50000000
+epoch_deadline_secs = 20

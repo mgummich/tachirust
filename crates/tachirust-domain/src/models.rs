@@ -336,6 +336,29 @@ pub struct DownloadJob {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRepo {
+    pub url: String,
+    pub name: String,
+    pub etag: Option<String>,
+    pub last_synced_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemotePluginEntry {
+    pub slug: SourceSlug,
+    pub name: String,
+    pub lang: String,
+    pub version: u32,
+    pub driver_kind: DriverKind,
+    pub content_rating: ContentRating,
+    pub download_url: String,
+    pub sha256: Option<String>,
+    pub base_url: Option<String>,
+    pub repo_url: String,
+    pub installed_version: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerHealth {
     pub status: &'static str,
     pub version: &'static str,

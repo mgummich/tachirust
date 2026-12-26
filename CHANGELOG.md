@@ -17,3 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `tachirust-sources`: Source registry, `LocalSource` (directory & `.cbz` indexing with natural sort), and native `MangaDexSource` (API v5).
   - `tachirust-engine`: Library & category management, non-destructive chapter refresh, unified page streaming pipeline with bounded disk cache, persistent crash-recovering download queue, and real-time `EventBus`.
   - `tachirust-api` & `tachirust-server`: Idiomatic REST v1 API (RFC 9457 errors), Server-Sent Events (`/api/v1/events`), OPDS 1.2 + OPDS-PSE v1.1 streaming feeds (`/api/opds/v1.2`), HTTP Basic Auth middleware, and TOML/ENV configuration.
+- Phase 2 Sandboxed WASM & Declarative Ecosystem:
+  - Capability-free `wasmtime` sandbox host (`32 MiB` memory ceiling, CPU instruction fuel metering, `20s` epoch deadline interruption, and per-call `Slab` handle arena preventing memory leaks).
+  - First-party `WasmNativeSource` (`.wasm` self-describing JSON/HTML-selector ABI) and clean-room `AidokuAixSource` (`.aix` ZIP package loader + `std`/`net`/`html`/`json`/`defaults`/`env` host ABI + fallback stubbing).
+  - Zero-code `DeclarativeSource` TOML + CSS scraper engine with lazy-image attribute chains, `Referer` injection, and built-in WordPress Madara preset generator.
+  - Hot-install/uninstall REST endpoints (`/api/v1/plugins/*`), SHA-256 package verification, TachiRust + Aidoku `index.min.json` repository catalog sync, startup plugin auto-loader, and per-source JSON settings.

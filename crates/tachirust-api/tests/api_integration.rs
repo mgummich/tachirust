@@ -192,3 +192,165 @@ async fn end_to_end_rest_opds_pse_basic_auth_and_atomic_cbz_download() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistence() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = tempfile::tempdir();
+    assert!(tmp.is_ok());
+    let Ok(dir) = tmp else { return };
+
+    let Ok(paths) = DataPaths::initialize(dir.path()).await else {
+        return;
+    };
+    let registry = SourceRegistry::new();
+    if let Ok(local_src) = LocalSource::new(paths.local_dir.clone()) {
+        assert!(registry.register(Arc::new(local_src)).is_ok());
+    }
+    let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
+        return;
+    };
+    let Ok(engine) = AppEngine::start(
+        paths.clone(),
+        EngineConfig::default(),
+        registry,
+        http.clone(),
+    )
+    .await
+    else {
+        return;
+    };
+    let app = build_router(Arc::clone(&engine), None);
+
+    // Compile a self-describing WASM plugin from WAT
+    let wat_src = r#"
+    (module
+      (memory (export "memory") 2)
+      (data (i32.const 64) "{\"slug\":\"wasm.hot\",\"name\":\"Hot WASM\",\"lang\":\"en\",\"version\":1,\"content_rating\":0,\"supports_latest\":true}")
+      (data (i32.const 256) "{\"entries\":[{\"source_key\":\"hot-1\",\"title\":\"Hot Loaded Manga\",\"cover_url\":null}],\"has_next_page\":false}")
+      (func (export "tachirust_alloc") (param i32) (result i32) i32.const 1024)
+      (func (export "tachirust_manifest") (result i64)
+        ;; (64 << 32) | 103
+        i64.const 274877907047)
+      (func (export "tachirust_fetch_listing") (param i32 i32) (result i64)
+        ;; (256 << 32) | 102
+        i64.const 1099511627878)
+    )
+    "#;
+    let Ok(wasm_bytes) = wat::parse_str(wat_src) else {
+        return;
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&wasm_bytes);
+    let actual_sha = hex::encode(Sha256::digest(&wasm_bytes));
+
+    // 1. Mismatched SHA-256 must be rejected with 400 Bad Request
+    if let Ok(bad_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/plugins/install")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(format!(
+            r#"{{"driver_kind":"wasm_wit","package_base64":"{b64}","sha256":"0000"}}"#
+        )))
+    {
+        let Ok(bad_resp) = app.clone().oneshot(bad_req).await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 2. Valid SHA-256 hot-installs the WASM plugin (201 Created)
+    if let Ok(ok_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/plugins/install")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(format!(
+            r#"{{"driver_kind":"wasm_wit","package_base64":"{b64}","sha256":"{actual_sha}"}}"#
+        )))
+    {
+        let Ok(ok_resp) = app.clone().oneshot(ok_req).await;
+        assert_eq!(ok_resp.status(), StatusCode::CREATED);
+    }
+
+    // 3. Query catalog listing directly from the newly hot-loaded WASM plugin
+    if let Ok(list_req) = Request::builder()
+        .uri("/api/v1/sources/wasm.hot/listings/popular")
+        .body(Body::empty())
+    {
+        let Ok(list_resp) = app.clone().oneshot(list_req).await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let bytes = list_resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        let json_val: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        assert_eq!(json_val["entries"][0]["title"], "Hot Loaded Manga");
+    }
+
+    // 4. Update & read back per-source JSON settings
+    if let Ok(put_req) = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/sources/wasm.hot/settings")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"mirror":"https://mirror.example.org","data_saver":true}"#,
+        ))
+    {
+        let Ok(put_resp) = app.clone().oneshot(put_req).await;
+        assert_eq!(put_resp.status(), StatusCode::OK);
+    }
+
+    // 5. Install a WordPress Madara declarative preset in 1 API call
+    if let Ok(decl_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/plugins/declarative")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"madara":{"slug":"decl.madara1","name":"Madara Demo","base_url":"https://madara.example.org","lang":"en"}}"#,
+        ))
+    {
+        let Ok(decl_resp) = app.clone().oneshot(decl_req).await;
+        assert_eq!(decl_resp.status(), StatusCode::CREATED);
+    }
+
+    // 6. Built-in 'local' source must reject uninstallation
+    if let Ok(del_local) = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/plugins/local")
+        .body(Body::empty())
+    {
+        let Ok(resp) = app.clone().oneshot(del_local).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 7. Reboot engine on same data_dir -> both `wasm.hot` and `decl.madara1` must auto-load from disk!
+    engine.shutdown().await;
+
+    let registry2 = SourceRegistry::new();
+    let Ok(engine2) = AppEngine::start(paths, EngineConfig::default(), registry2, http).await
+    else {
+        return;
+    };
+    let slugs: Vec<String> = engine2
+        .list_sources()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.slug.to_string())
+        .collect();
+    assert!(slugs.contains(&"wasm.hot".to_owned()));
+    assert!(slugs.contains(&"decl.madara1".to_owned()));
+
+    // 8. Hot-uninstall `wasm.hot`
+    let app2 = build_router(Arc::clone(&engine2), None);
+    if let Ok(del_wasm) = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/plugins/wasm.hot")
+        .body(Body::empty())
+    {
+        let Ok(resp) = app2.oneshot(del_wasm).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    engine2.shutdown().await;
+}

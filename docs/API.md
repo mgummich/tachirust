@@ -50,6 +50,38 @@ Fetches full manga details + chapters from `{slug}` by `source_key` and persists
 }
 ```
 
+### `GET /api/v1/sources/{slug}/settings` | `PUT /api/v1/sources/{slug}/settings`
+Reads or replaces the per-source JSON settings object persisted in SQLite and hot-reloads sandboxed plugin configuration.
+
+---
+
+## 2b. Sandboxed Plugins & Repositories (`.wasm`, Aidoku `.aix`, Declarative `.toml`)
+
+### `GET /api/v1/plugins/repos` | `POST /api/v1/plugins/repos` | `DELETE /api/v1/plugins/repos`
+Lists, registers (`{ "url": "https://...", "name": "..." }`), or removes (`{ "url": "https://..." }`) remote plugin repositories (supports both TachiRust JSON indexes and Aidoku `index.min.json` repositories).
+
+### `GET /api/v1/plugins/catalog`
+Fetches and merges available plugins across configured repositories, annotating each entry with `installed_version`.
+
+### `POST /api/v1/plugins/install`
+Hot-installs a `.wasm` (`wasm_wit`), Aidoku `.aix` (`wasm_aix`), or `.toml` (`declarative`) package from `download_url` or `package_base64`, enforcing optional `sha256` verification without restarting the server.
+
+### `POST /api/v1/plugins/declarative`
+Hot-installs either a raw declarative scraper (`{ "toml": "..." }`) or a one-step WordPress Madara preset:
+```json
+{
+  "madara": {
+    "slug": "decl.mysite",
+    "name": "My Madara Site",
+    "base_url": "https://example.org",
+    "lang": "en"
+  }
+}
+```
+
+### `DELETE /api/v1/plugins/{slug}`
+Hot-unloads a non-builtin plugin and deletes its package file while preserving any saved user library history.
+
 ---
 
 ## 3. Library, Mangas & Categories

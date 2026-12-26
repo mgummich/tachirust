@@ -31,9 +31,11 @@ tracing.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+hex.workspace = true
 http-body-util.workspace = true
 tachirust-net.workspace = true
 tachirust-sources.workspace = true
 tachirust-storage.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+wat.workspace = true

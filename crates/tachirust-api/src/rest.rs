@@ -7,14 +7,16 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 
 use tachirust_domain::{
     Category, CategoryId, CategoryPatch, Chapter, ChapterId, ChapterPatch, CreateCategory,
-    DomainError, DownloadJob, DownloadJobId, ListingKind, Manga, MangaFilter, MangaId, MangaPage,
-    MangaPatch, MediaPayload, PageRef, ServerHealth, SourceDescriptor,
+    DomainError, DownloadJob, DownloadJobId, DriverKind, ListingKind, Manga, MangaFilter, MangaId,
+    MangaPage, MangaPatch, MediaPayload, PageRef, PluginRepo, RemotePluginEntry, ServerHealth,
+    SourceDescriptor,
 };
 
 use crate::{ApiError, ApiState};
@@ -24,9 +26,23 @@ pub fn router() -> Router<ApiState> {
         .route("/health", get(get_health))
         .route("/events", get(sse_events))
         .route("/sources", get(list_sources))
+        .route(
+            "/sources/{slug}/settings",
+            get(get_source_settings).put(put_source_settings),
+        )
         .route("/sources/{slug}/listings/{kind}", get(get_source_listing))
         .route("/sources/{slug}/search", get(search_source))
         .route("/sources/{slug}/import", post(import_source_manga))
+        .route(
+            "/plugins/repos",
+            get(list_plugin_repos)
+                .post(add_plugin_repo)
+                .delete(remove_plugin_repo),
+        )
+        .route("/plugins/catalog", get(get_plugin_catalog))
+        .route("/plugins/install", post(install_plugin))
+        .route("/plugins/declarative", post(install_declarative_plugin))
+        .route("/plugins/{slug}", delete(uninstall_plugin))
         .route("/mangas", get(list_mangas))
         .route("/mangas/{id}", get(get_manga).patch(patch_manga))
         .route("/mangas/{id}/refresh", post(refresh_manga))
@@ -405,6 +421,187 @@ async fn cancel_download(
     Path(job_id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     state.engine.cancel_download(DownloadJobId(job_id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_source_settings(
+    State(state): State<ApiState>,
+    Path(slug): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(state.engine.get_source_settings(&slug).await?))
+}
+
+async fn put_source_settings(
+    State(state): State<ApiState>,
+    Path(slug): Path<String>,
+    Json(settings): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(
+        state.engine.put_source_settings(&slug, settings).await?,
+    ))
+}
+
+async fn list_plugin_repos(
+    State(state): State<ApiState>,
+) -> Result<Json<Vec<PluginRepo>>, ApiError> {
+    Ok(Json(state.engine.list_plugin_repos().await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct AddRepoBody {
+    url: String,
+    name: String,
+}
+
+async fn add_plugin_repo(
+    State(state): State<ApiState>,
+    Json(body): Json<AddRepoBody>,
+) -> Result<(StatusCode, Json<PluginRepo>), ApiError> {
+    let repo = state.engine.add_plugin_repo(&body.url, &body.name).await?;
+    Ok((StatusCode::CREATED, Json(repo)))
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoveRepoBody {
+    url: String,
+}
+
+async fn remove_plugin_repo(
+    State(state): State<ApiState>,
+    Json(body): Json<RemoveRepoBody>,
+) -> Result<StatusCode, ApiError> {
+    state.engine.remove_plugin_repo(&body.url).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_plugin_catalog(
+    State(state): State<ApiState>,
+) -> Result<Json<Vec<RemotePluginEntry>>, ApiError> {
+    Ok(Json(state.engine.fetch_plugin_catalog().await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallPluginBody {
+    driver_kind: DriverKind,
+    download_url: Option<String>,
+    package_base64: Option<String>,
+    sha256: Option<String>,
+    repo_url: Option<String>,
+}
+
+async fn install_plugin(
+    State(state): State<ApiState>,
+    Json(body): Json<InstallPluginBody>,
+) -> Result<(StatusCode, Json<SourceDescriptor>), ApiError> {
+    let desc = if let Some(ref b64) = body.package_base64 {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| {
+                ApiError(DomainError::Validation(format!(
+                    "invalid package_base64 encoding: {e}"
+                )))
+            })?;
+        match body.driver_kind {
+            DriverKind::WasmAix => {
+                state
+                    .engine
+                    .install_aix_bytes(&bytes, body.sha256.as_deref(), body.repo_url.as_deref())
+                    .await?
+            }
+            DriverKind::WasmWit => {
+                state
+                    .engine
+                    .install_wasm_bytes(
+                        &bytes,
+                        None,
+                        body.sha256.as_deref(),
+                        body.repo_url.as_deref(),
+                    )
+                    .await?
+            }
+            DriverKind::Declarative => {
+                let raw = std::str::from_utf8(&bytes).map_err(|e| {
+                    ApiError(DomainError::Validation(format!(
+                        "declarative package is not valid UTF-8: {e}"
+                    )))
+                })?;
+                state
+                    .engine
+                    .install_declarative_toml(raw, body.repo_url.as_deref())
+                    .await?
+            }
+            DriverKind::Local | DriverKind::Native => {
+                return Err(ApiError(DomainError::Validation(
+                    "cannot dynamically install local or native drivers".to_owned(),
+                )));
+            }
+        }
+    } else if let Some(ref dl_url) = body.download_url {
+        state
+            .engine
+            .install_plugin_from_url(
+                dl_url,
+                body.driver_kind,
+                body.sha256.as_deref(),
+                body.repo_url.as_deref(),
+            )
+            .await?
+    } else {
+        return Err(ApiError(DomainError::Validation(
+            "provide either 'download_url' or 'package_base64'".to_owned(),
+        )));
+    };
+
+    Ok((StatusCode::CREATED, Json(desc)))
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallDeclarativeBody {
+    toml: Option<String>,
+    madara: Option<MadaraPresetInput>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MadaraPresetInput {
+    slug: String,
+    name: String,
+    base_url: String,
+    #[serde(default = "default_en")]
+    lang: String,
+}
+
+fn default_en() -> String {
+    "en".to_owned()
+}
+
+async fn install_declarative_plugin(
+    State(state): State<ApiState>,
+    Json(body): Json<InstallDeclarativeBody>,
+) -> Result<(StatusCode, Json<SourceDescriptor>), ApiError> {
+    let desc = if let Some(ref raw_toml) = body.toml {
+        state
+            .engine
+            .install_declarative_toml(raw_toml, None)
+            .await?
+    } else if let Some(ref m) = body.madara {
+        state
+            .engine
+            .install_madara_preset(&m.slug, &m.name, &m.base_url, &m.lang)
+            .await?
+    } else {
+        return Err(ApiError(DomainError::Validation(
+            "provide either 'toml' or 'madara' preset configuration".to_owned(),
+        )));
+    };
+
+    Ok((StatusCode::CREATED, Json(desc)))
+}
+
+async fn uninstall_plugin(
+    State(state): State<ApiState>,
+    Path(slug): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.engine.uninstall_plugin(&slug).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

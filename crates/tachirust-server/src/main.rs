@@ -13,7 +13,7 @@ use tachirust_api::{BasicAuthCredentials, build_router};
 use tachirust_domain::{DomainError, DomainResult};
 use tachirust_engine::{AppEngine, EngineConfig};
 use tachirust_net::{HardenedHttpClient, NetworkConfig};
-use tachirust_sources::{LocalSource, MangaDexSource, SourceRegistry};
+use tachirust_sources::{LocalSource, MangaDexSource, SourceRegistry, WasmSandboxLimits};
 use tachirust_storage::DataPaths;
 
 use crate::config::{CliAction, parse_cli_and_load_config};
@@ -49,7 +49,7 @@ async fn run() -> DomainResult<()> {
             println!("tachirust {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        CliAction::Run(cfg) => cfg,
+        CliAction::Run(cfg) => *cfg,
     };
 
     let filter =
@@ -107,6 +107,11 @@ async fn run() -> DomainResult<()> {
             page_cache_max_mib: cfg.storage.page_cache_max_mib,
             concurrent_downloads: cfg.downloads.concurrent_chapters,
             delete_after_read: cfg.downloads.delete_after_read,
+            wasm_limits: WasmSandboxLimits {
+                max_memory_bytes: cfg.wasm.max_memory_mib.saturating_mul(1024 * 1024),
+                fuel_budget: cfg.wasm.fuel_budget,
+                epoch_deadline_secs: cfg.wasm.epoch_deadline_secs,
+            },
         },
         registry,
         http,

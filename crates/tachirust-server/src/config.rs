@@ -7,7 +7,7 @@ use tachirust_domain::{DomainError, DomainResult};
 pub(crate) enum CliAction {
     PrintHelp,
     PrintVersion,
-    Run(AppConfig),
+    Run(Box<AppConfig>),
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -18,6 +18,7 @@ pub(crate) struct AppConfig {
     pub(crate) storage: StorageSection,
     pub(crate) network: NetworkSection,
     pub(crate) downloads: DownloadsSection,
+    pub(crate) wasm: WasmSection,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -97,6 +98,24 @@ impl Default for DownloadsSection {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(crate) struct WasmSection {
+    pub(crate) max_memory_mib: usize,
+    pub(crate) fuel_budget: u64,
+    pub(crate) epoch_deadline_secs: u64,
+}
+
+impl Default for WasmSection {
+    fn default() -> Self {
+        Self {
+            max_memory_mib: 32,
+            fuel_budget: 50_000_000,
+            epoch_deadline_secs: 20,
+        }
+    }
+}
+
 pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
     let mut args = std::env::args().skip(1);
     let mut explicit_config_path: Option<PathBuf> = None;
@@ -139,7 +158,7 @@ pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
     };
 
     apply_env_overrides(&mut cfg)?;
-    Ok(CliAction::Run(cfg))
+    Ok(CliAction::Run(Box::new(cfg)))
 }
 
 fn load_toml_file(path: &Path) -> DomainResult<AppConfig> {

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ChapterId, DownloadJobId, MangaId};
+use crate::ids::{ChapterId, DownloadJobId, MangaId, SourceSlug};
+use crate::models::DriverKind;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data")]
@@ -37,6 +38,13 @@ pub enum DomainEvent {
     },
     #[serde(rename = "download.queue_state")]
     DownloadQueueState { paused: bool },
+    #[serde(rename = "plugin.installed")]
+    PluginInstalled {
+        slug: SourceSlug,
+        driver_kind: DriverKind,
+    },
+    #[serde(rename = "plugin.removed")]
+    PluginRemoved { slug: SourceSlug },
 }
 
 impl DomainEvent {
@@ -50,6 +58,8 @@ impl DomainEvent {
             Self::DownloadCompleted { .. } => "download.completed",
             Self::DownloadFailed { .. } => "download.failed",
             Self::DownloadQueueState { .. } => "download.queue_state",
+            Self::PluginInstalled { .. } => "plugin.installed",
+            Self::PluginRemoved { .. } => "plugin.removed",
         }
     }
 }
