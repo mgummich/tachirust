@@ -1,0 +1,166 @@
+# TachiRust — REST, SSE & OPDS API Reference
+
+All core JSON endpoints live under `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/problem+json`):
+
+```json
+{
+  "type": "about:blank",
+  "title": "Not Found",
+  "status": 404,
+  "detail": "Manga 42 does not exist"
+}
+```
+
+---
+
+## 1. System & Events
+
+### `GET /api/v1/health`
+Returns server liveness, version, source count, library count, and download queue summary.
+
+### `GET /api/v1/events`
+Server-Sent Events (`text/event-stream`) feed emitting real-time JSON events:
+- `library.updated` — `{ "manga_id": 1, "in_library": true }`
+- `chapters.refreshed` — `{ "manga_id": 1, "total_chapters": 24 }`
+- `download.queued` — `{ "job_id": 5, "chapter_id": 12 }`
+- `download.progress` — `{ "job_id": 5, "chapter_id": 12, "pages_done": 8, "pages_total": 19 }`
+- `download.completed` — `{ "job_id": 5, "chapter_id": 12 }`
+- `download.failed` — `{ "job_id": 5, "chapter_id": 12, "error": "..." }`
+- `download.queue_state` — `{ "paused": false }`
+
+---
+
+## 2. Sources & Catalog Discovery
+
+### `GET /api/v1/sources`
+Lists registered sources (`slug`, `numeric_id`, `driver_kind`, `name`, `lang`, `version`, `content_rating`).
+
+### `GET /api/v1/sources/{slug}/listings/{kind}?page=1`
+Fetches catalog pages where `{kind}` is `popular` or `latest`.
+
+### `GET /api/v1/sources/{slug}/search?q={query}&page=1`
+Searches a source catalog by keyword.
+
+### `POST /api/v1/sources/{slug}/import`
+Fetches full manga details + chapters from `{slug}` by `source_key` and persists the manga in SQLite (optionally adding directly to library).
+```json
+{
+  "source_key": "a96676e5-8ae2-425e-b549-7f15dd34a6d8",
+  "add_to_library": true
+}
+```
+
+---
+
+## 3. Library, Mangas & Categories
+
+### `GET /api/v1/mangas`
+Query parameters:
+- `in_library` (`true` | `false`, default `true`)
+- `q` (SQLite FTS5 full-text search across title, author, artist, description, genres)
+- `category_id` (filter by category ID; `0` returns uncategorized library items)
+- `unread_only` (`true` | `false`)
+
+### `GET /api/v1/mangas/{id}`
+Returns full manga record including `unread_count`, `downloaded_count`, `chapter_count`, and assigned `category_ids`.
+
+### `PATCH /api/v1/mangas/{id}`
+Updates `in_library`, `reader_flags`, `chapter_flags`, or `update_strategy`.
+```json
+{
+  "in_library": true
+}
+```
+
+### `POST /api/v1/mangas/{id}/refresh`
+Refreshes manga metadata and chapters from its upstream source non-destructively (preserving read/bookmark/download state).
+
+### `GET /api/v1/mangas/{id}/cover`
+Streams the manga cover image (custom override -> local cover -> cached upstream cover) with `ETag` caching.
+
+### `GET /api/v1/categories` | `POST /api/v1/categories`
+Lists or creates library categories (`name`, `is_default`, `include_update`, `auto_download`).
+
+### `PATCH /api/v1/categories/{id}` | `DELETE /api/v1/categories/{id}`
+Updates or deletes a category.
+
+### `PUT /api/v1/mangas/{id}/categories`
+Replaces category assignments for a manga:
+```json
+{
+  "category_ids": [1, 3]
+}
+```
+
+---
+
+## 4. Chapters & Page Streaming
+
+### `GET /api/v1/mangas/{id}/chapters`
+Lists chapters ordered by `source_order DESC`.
+
+### `GET /api/v1/chapters/{id}`
+Returns a single chapter record.
+
+### `PATCH /api/v1/chapters/{id}`
+Updates reading progress or bookmark state:
+```json
+{
+  "is_read": true,
+  "last_page_read": 18,
+  "is_bookmarked": false
+}
+```
+
+### `POST /api/v1/chapters/batch`
+Atomically updates multiple chapters (`chapter_ids`, `is_read`, `is_bookmarked`).
+
+### `GET /api/v1/chapters/{id}/pages`
+Resolves and returns the chapter page count and page descriptors.
+
+### `GET /api/v1/chapters/{id}/pages/{index}`
+Streams 0-indexed page `{index}` (`0..page_count`) directly from:
+1. Downloaded `.cbz` archive
+2. Local source archive/folder
+3. Bounded disk page cache
+4. Upstream source HTTP stream (verified for valid image magic bytes and cached)
+
+---
+
+## 5. Crash-Safe Download Queue
+
+### `GET /api/v1/downloads`
+Lists queued, active, and failed download jobs plus `{ "paused": bool }`.
+
+### `POST /api/v1/downloads`
+Enqueues one or more chapters for atomic `.cbz` download:
+```json
+{
+  "chapter_ids": [101, 102, 103]
+}
+```
+
+### `POST /api/v1/downloads/pause` | `POST /api/v1/downloads/resume`
+Pauses or resumes background download workers.
+
+### `POST /api/v1/downloads/{job_id}/retry` | `DELETE /api/v1/downloads/{job_id}`
+Retries a failed job or cancels/removes a job.
+
+### `DELETE /api/v1/chapters/{id}/download`
+Deletes a chapter's downloaded `.cbz` archive from disk and clears `is_downloaded`.
+
+---
+
+## 6. OPDS 1.2 & OPDS-PSE Page Streaming (`/api/opds/v1.2`)
+
+| Endpoint | Feed Type | Description |
+| :--- | :--- | :--- |
+| `GET /api/opds/v1.2` | Navigation | Root OPDS catalog + OpenSearch link |
+| `GET /api/opds/v1.2/opensearch.xml` | OpenSearch | XML search template descriptor |
+| `GET /api/opds/v1.2/library?q=` | Navigation | Library series feed with FTS5 search |
+| `GET /api/opds/v1.2/categories` | Navigation | Categories navigation feed |
+| `GET /api/opds/v1.2/categories/{id}` | Navigation | Mangas in category (`0` = Uncategorized) |
+| `GET /api/opds/v1.2/unread` | Navigation | Library series with unread chapters |
+| `GET /api/opds/v1.2/mangas/{id}` | Acquisition | Chapter entries with `.cbz` download + OPDS-PSE stream link |
+| `GET /api/opds/v1.2/chapters/{id}/cbz` | Binary | `application/vnd.comicbook+zip` download |
+| `GET /api/opds/v1.2/chapters/{id}/stream?page={n}` | Image | OPDS-PSE 0-based page stream (updates `last_page_read`) |

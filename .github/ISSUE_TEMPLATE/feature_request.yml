@@ -1,0 +1,21 @@
+name: Feature Request (Black-Box Spec)
+description: Propose a new capability using black-box user/protocol behavior (no upstream source code snippets!)
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Clean-Room Notice**: Describe desired user-facing behavior, open standards, or wire protocols only. **Do not paste source code from Suwayomi-Server or other JVM servers.**
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case / Goal
+      description: What capability do you want and why?
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected Black-Box Behavior or Open Standard Reference
+    validations:
+      required: true

@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a reproducible bug, crash, resource leak, or spec deviation
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Start tachirust with ...
+        2. Request ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment (OS, Arch, TachiRust version, Peak RSS if relevant)
+      placeholder: "Linux x86_64 / macOS arm64, v0.1.0"
+    validations:
+      required: true

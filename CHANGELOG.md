@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to **TachiRust** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Clean-room specification (`docs/CLEAN_ROOM_SPEC.md`) and multi-crate system architecture (`docs/ARCHITECTURE.md`).
+- Open-source repository governance: dual `MIT OR Apache-2.0` licensing, clean-room `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `cargo-deny` policy, and CI pipeline.
+- Phase 1 MVP Core crates:
+  - `tachirust-domain`: Strongly-typed domain entities, deterministic 63-bit numeric source IDs, error taxonomy, and `MangaSource` trait.
+  - `tachirust-net`: `reqwest` + `rustls` HTTP client with DNS/IP SSRF blocking, per-host token-bucket rate limiting, and image magic-byte validation.
+  - `tachirust-storage`: Split SQLite WAL pool (1 serialized writer + N concurrent readers), FTS5 full-text library search, `ComicInfo.xml` metadata generator/parser, and crash-atomic `.cbz` packager/reader.
+  - `tachirust-sources`: Source registry, `LocalSource` (directory & `.cbz` indexing with natural sort), and native `MangaDexSource` (API v5).
+  - `tachirust-engine`: Library & category management, non-destructive chapter refresh, unified page streaming pipeline with bounded disk cache, persistent crash-recovering download queue, and real-time `EventBus`.
+  - `tachirust-api` & `tachirust-server`: Idiomatic REST v1 API (RFC 9457 errors), Server-Sent Events (`/api/v1/events`), OPDS 1.2 + OPDS-PSE v1.1 streaming feeds (`/api/opds/v1.2`), HTTP Basic Auth middleware, and TOML/ENV configuration.
