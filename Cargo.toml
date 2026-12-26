@@ -1,0 +1,91 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/tachirust-domain",
+  "crates/tachirust-net",
+  "crates/tachirust-storage",
+  "crates/tachirust-sources",
+  "crates/tachirust-engine",
+  "crates/tachirust-api",
+  "crates/tachirust-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["Moreno Gummich <github@tacolove.de>"]
+repository = "https://github.com/moreno/tachirust"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+dbg_macro = "warn"
+todo = "warn"
+
+[workspace.dependencies]
+tachirust-domain = { path = "crates/tachirust-domain" }
+tachirust-net = { path = "crates/tachirust-net" }
+tachirust-storage = { path = "crates/tachirust-storage" }
+tachirust-sources = { path = "crates/tachirust-sources" }
+tachirust-engine = { path = "crates/tachirust-engine" }
+tachirust-api = { path = "crates/tachirust-api" }
+
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+bytes = "1.9"
+futures-util = "0.3"
+hex = "0.4"
+http-body-util = "0.1"
+quick-xml = { version = "0.37", features = ["serialize"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "rustls-tls",
+  "gzip",
+  "brotli",
+  "deflate",
+  "cookies",
+  "stream",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+  "macros",
+] }
+subtle = "2.6"
+tempfile = "3.15"
+thiserror = "2.0"
+tokio = { version = "1.43", features = [
+  "rt-multi-thread",
+  "macros",
+  "fs",
+  "io-util",
+  "sync",
+  "time",
+  "signal",
+  "net",
+] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = 3

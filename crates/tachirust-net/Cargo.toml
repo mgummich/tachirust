@@ -1,0 +1,26 @@
+[package]
+name = "tachirust-net"
+description = "SSRF-hardened HTTP client, per-host rate limiter, and image magic-byte verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tachirust-domain.workspace = true
+
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

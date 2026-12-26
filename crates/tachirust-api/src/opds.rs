@@ -1,0 +1,356 @@
+//! OPDS 1.2 + OPDS-PSE v1.1 (`http://vaemendis.net/opds-pse/ns`) Atom XML catalog & page streaming.
+
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use quick_xml::escape::escape;
+use serde::Deserialize;
+
+use tachirust_domain::{ChapterId, Manga, MangaFilter, MangaId};
+
+use crate::rest::media_response;
+use crate::{ApiError, ApiState};
+
+const ATOM_MIME: &str = "application/atom+xml;profile=opds-catalog;kind=navigation;charset=utf-8";
+const ACQ_MIME: &str = "application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8";
+
+pub fn router() -> Router<ApiState> {
+    Router::new()
+        .route("/", get(root_feed))
+        .route("/opensearch.xml", get(opensearch_descriptor))
+        .route("/library", get(library_feed))
+        .route("/unread", get(unread_feed))
+        .route("/categories", get(categories_feed))
+        .route("/categories/{id}", get(category_mangas_feed))
+        .route("/mangas/{id}", get(manga_acquisition_feed))
+        .route("/chapters/{id}/cbz", get(download_chapter_cbz))
+        .route("/chapters/{id}/stream", get(stream_pse_page))
+}
+
+async fn root_feed() -> Response {
+    let mut xml = feed_header(
+        "urn:tachirust:opds:root",
+        "TachiRust Catalog",
+        "/api/opds/v1.2",
+    );
+    push_nav_entry(
+        &mut xml,
+        "urn:tachirust:opds:library",
+        "All Library Manga",
+        "/api/opds/v1.2/library",
+        "Browse every series in your TachiRust library",
+    );
+    push_nav_entry(
+        &mut xml,
+        "urn:tachirust:opds:unread",
+        "Unread Series",
+        "/api/opds/v1.2/unread",
+        "Series with unread chapters remaining",
+    );
+    push_nav_entry(
+        &mut xml,
+        "urn:tachirust:opds:categories",
+        "Categories",
+        "/api/opds/v1.2/categories",
+        "Browse library organized by category",
+    );
+    xml.push_str("</feed>\n");
+    xml_response(xml, ATOM_MIME)
+}
+
+async fn opensearch_descriptor() -> Response {
+    let xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\">\n\
+           <ShortName>TachiRust</ShortName>\n\
+           <Description>Search TachiRust Library</Description>\n\
+           <InputEncoding>UTF-8</InputEncoding>\n\
+           <OutputEncoding>UTF-8</OutputEncoding>\n\
+           <Url type=\"application/atom+xml;profile=opds-catalog;kind=navigation\" \
+                template=\"/api/opds/v1.2/library?q={searchTerms}\"/>\n\
+         </OpenSearchDescription>\n",
+    );
+    xml_response(xml, "application/opensearchdescription+xml;charset=utf-8")
+}
+
+#[derive(Debug, Deserialize)]
+struct OpdsSearchQuery {
+    q: Option<String>,
+}
+
+async fn library_feed(
+    State(state): State<ApiState>,
+    Query(query): Query<OpdsSearchQuery>,
+) -> Result<Response, ApiError> {
+    let mangas = state
+        .engine
+        .list_mangas(&MangaFilter {
+            in_library: Some(true),
+            query: query.q,
+            ..MangaFilter::default()
+        })
+        .await?;
+
+    Ok(render_manga_list_feed(
+        "urn:tachirust:opds:library",
+        "Library",
+        "/api/opds/v1.2/library",
+        &mangas,
+    ))
+}
+
+async fn unread_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    let mangas = state
+        .engine
+        .list_mangas(&MangaFilter {
+            in_library: Some(true),
+            unread_only: true,
+            ..MangaFilter::default()
+        })
+        .await?;
+
+    Ok(render_manga_list_feed(
+        "urn:tachirust:opds:unread",
+        "Unread Series",
+        "/api/opds/v1.2/unread",
+        &mangas,
+    ))
+}
+
+async fn categories_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    let categories = state.engine.list_categories().await?;
+    let mut xml = feed_header(
+        "urn:tachirust:opds:categories",
+        "Categories",
+        "/api/opds/v1.2/categories",
+    );
+
+    for cat in categories {
+        push_nav_entry(
+            &mut xml,
+            &format!("urn:tachirust:opds:category:{}", cat.id),
+            &cat.name,
+            &format!("/api/opds/v1.2/categories/{}", cat.id),
+            &format!("{} manga(s)", cat.manga_count),
+        );
+    }
+    push_nav_entry(
+        &mut xml,
+        "urn:tachirust:opds:category:0",
+        "Uncategorized",
+        "/api/opds/v1.2/categories/0",
+        "Library series without any assigned category",
+    );
+
+    xml.push_str("</feed>\n");
+    Ok(xml_response(xml, ATOM_MIME))
+}
+
+async fn category_mangas_feed(
+    State(state): State<ApiState>,
+    Path(cat_id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let mangas = state
+        .engine
+        .list_mangas(&MangaFilter {
+            in_library: Some(true),
+            category_id: Some(cat_id),
+            ..MangaFilter::default()
+        })
+        .await?;
+
+    Ok(render_manga_list_feed(
+        &format!("urn:tachirust:opds:category:{cat_id}"),
+        &format!("Category {cat_id}"),
+        &format!("/api/opds/v1.2/categories/{cat_id}"),
+        &mangas,
+    ))
+}
+
+async fn manga_acquisition_feed(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let mid = MangaId(id);
+    let manga = state.engine.get_manga(mid).await?;
+    let chapters = state.engine.list_chapters(mid).await?;
+
+    let mut xml = feed_header(
+        &format!("urn:tachirust:opds:manga:{id}"),
+        &manga.title,
+        &format!("/api/opds/v1.2/mangas/{id}"),
+    );
+
+    for ch in chapters {
+        let count_attr = ch
+            .page_count
+            .map_or_else(String::new, |c| format!(" pse:count=\"{c}\""));
+
+        xml.push_str("  <entry>\n");
+        xml.push_str(&format!(
+            "    <id>urn:tachirust:opds:chapter:{}</id>\n",
+            ch.id
+        ));
+        xml.push_str(&format!("    <title>{}</title>\n", escape(&ch.title)));
+        xml.push_str("    <updated>2026-01-01T00:00:00Z</updated>\n");
+        if let Some(ref author) = manga.author {
+            xml.push_str(&format!(
+                "    <author><name>{}</name></author>\n",
+                escape(author)
+            ));
+        }
+        if manga.cover_url.is_some() {
+            xml.push_str(&format!(
+                "    <link rel=\"http://opds-spec.org/image\" href=\"/api/v1/mangas/{id}/cover\" type=\"image/jpeg\"/>\n"
+            ));
+        }
+
+        // Full CBZ acquisition link when downloaded on disk.
+        if ch.is_downloaded {
+            xml.push_str(&format!(
+                "    <link rel=\"http://opds-spec.org/acquisition\" \
+                 href=\"/api/opds/v1.2/chapters/{}/cbz\" \
+                 type=\"application/vnd.comicbook+zip\"/>\n",
+                ch.id
+            ));
+        }
+
+        // OPDS-PSE v1.1 on-demand page streaming link (works for both local, downloaded, and remote chapters).
+        xml.push_str(&format!(
+            "    <link rel=\"http://vaemendis.net/opds-pse/stream\" \
+             href=\"/api/opds/v1.2/chapters/{}/stream?page={{pageNumber}}\" \
+             type=\"image/jpeg\"{count_attr} pse:lastRead=\"{}\"/>\n",
+            ch.id, ch.last_page_read
+        ));
+        xml.push_str("  </entry>\n");
+    }
+
+    xml.push_str("</feed>\n");
+    Ok(xml_response(xml, ACQ_MIME))
+}
+
+async fn download_chapter_cbz(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let (file_name, bytes) = state
+        .engine
+        .read_downloaded_cbz_bytes(ChapterId(id))
+        .await?;
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.comicbook+zip"),
+    );
+    let safe_disp = format!("attachment; filename=\"{}\"", file_name.replace('"', "_"));
+    if let Ok(hv) = HeaderValue::from_str(&safe_disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+    }
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct PseStreamQuery {
+    page: u32,
+    #[serde(default = "default_track")]
+    track: bool,
+}
+
+const fn default_track() -> bool {
+    true
+}
+
+async fn stream_pse_page(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+    Query(q): Query<PseStreamQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let payload = state
+        .engine
+        .stream_chapter_page(ChapterId(id), q.page, q.track)
+        .await?;
+    Ok(media_response(payload, &headers))
+}
+
+fn render_manga_list_feed(id: &str, title: &str, self_href: &str, mangas: &[Manga]) -> Response {
+    let mut xml = feed_header(id, title, self_href);
+    for m in mangas {
+        xml.push_str("  <entry>\n");
+        xml.push_str(&format!("    <id>urn:tachirust:opds:manga:{}</id>\n", m.id));
+        xml.push_str(&format!("    <title>{}</title>\n", escape(&m.title)));
+        xml.push_str("    <updated>2026-01-01T00:00:00Z</updated>\n");
+        if let Some(ref author) = m.author {
+            xml.push_str(&format!(
+                "    <author><name>{}</name></author>\n",
+                escape(author)
+            ));
+        }
+        if let Some(ref desc) = m.description {
+            xml.push_str(&format!(
+                "    <summary type=\"text\">{}</summary>\n",
+                escape(desc)
+            ));
+        }
+        if m.cover_url.is_some() {
+            xml.push_str(&format!(
+                "    <link rel=\"http://opds-spec.org/image\" href=\"/api/v1/mangas/{}/cover\" type=\"image/jpeg\"/>\n\
+                 <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/api/v1/mangas/{}/cover\" type=\"image/jpeg\"/>\n",
+                m.id, m.id
+            ));
+        }
+        xml.push_str(&format!(
+            "    <link rel=\"subsection\" href=\"/api/opds/v1.2/mangas/{}\" \
+             type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n",
+            m.id
+        ));
+        xml.push_str("  </entry>\n");
+    }
+    xml.push_str("</feed>\n");
+    xml_response(xml, ATOM_MIME)
+}
+
+fn feed_header(id: &str, title: &str, self_href: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <feed xmlns=\"http://www.w3.org/2005/Atom\" \
+               xmlns:dcterms=\"http://purl.org/dc/terms/\" \
+               xmlns:opds=\"http://opds-spec.org/2010/catalog\" \
+               xmlns:pse=\"http://vaemendis.net/opds-pse/ns\">\n\
+           <id>{}</id>\n\
+           <title>{}</title>\n\
+           <updated>2026-01-01T00:00:00Z</updated>\n\
+           <link rel=\"self\" href=\"{}\" type=\"{ATOM_MIME}\"/>\n\
+           <link rel=\"start\" href=\"/api/opds/v1.2\" type=\"{ATOM_MIME}\"/>\n\
+           <link rel=\"search\" href=\"/api/opds/v1.2/opensearch.xml\" \
+                 type=\"application/opensearchdescription+xml\"/>\n",
+        escape(id),
+        escape(title),
+        escape(self_href)
+    )
+}
+
+fn push_nav_entry(xml: &mut String, id: &str, title: &str, href: &str, summary: &str) {
+    xml.push_str("  <entry>\n");
+    xml.push_str(&format!("    <id>{}</id>\n", escape(id)));
+    xml.push_str(&format!("    <title>{}</title>\n", escape(title)));
+    xml.push_str("    <updated>2026-01-01T00:00:00Z</updated>\n");
+    xml.push_str(&format!(
+        "    <content type=\"text\">{}</content>\n",
+        escape(summary)
+    ));
+    xml.push_str(&format!(
+        "    <link rel=\"subsection\" href=\"{}\" type=\"{ATOM_MIME}\"/>\n",
+        escape(href)
+    ));
+    xml.push_str("  </entry>\n");
+}
+
+fn xml_response(xml: String, content_type: &'static str) -> Response {
+    let mut resp = (StatusCode::OK, xml).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp
+}

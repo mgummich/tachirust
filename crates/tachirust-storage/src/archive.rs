@@ -1,0 +1,486 @@
+use std::cmp::Ordering;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use bytes::Bytes;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use tachirust_domain::{DomainError, DomainResult, MediaPayload};
+use tachirust_net::media::detect_image_mime;
+use tachirust_net::{MAX_PAYLOAD_BYTES, compute_etag};
+
+use crate::comicinfo::ComicInfo;
+
+#[derive(Debug, Clone)]
+pub struct StagedPage {
+    pub index: u32,
+    pub extension: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArchiveManager {
+    downloads_dir: PathBuf,
+    staging_dir: PathBuf,
+}
+
+impl ArchiveManager {
+    pub async fn new(downloads_dir: PathBuf) -> DomainResult<Self> {
+        let staging_dir = downloads_dir.join(".staging");
+        tokio::fs::create_dir_all(&staging_dir)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed to create staging dir: {e}")))?;
+        Ok(Self {
+            downloads_dir,
+            staging_dir,
+        })
+    }
+
+    #[must_use]
+    pub fn downloads_dir(&self) -> &Path {
+        &self.downloads_dir
+    }
+
+    #[must_use]
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    /// Purges leftover temporary download directories after an unclean shutdown.
+    pub async fn cleanup_staging(&self) -> DomainResult<()> {
+        if self.staging_dir.exists() {
+            tokio::fs::remove_dir_all(&self.staging_dir)
+                .await
+                .map_err(|e| DomainError::Storage(format!("failed to clean staging dir: {e}")))?;
+        }
+        tokio::fs::create_dir_all(&self.staging_dir)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed to recreate staging dir: {e}")))?;
+        Ok(())
+    }
+
+    /// Computes a safe relative `.cbz` path: `<source>/<manga>/<chapter>.cbz`.
+    #[must_use]
+    pub fn build_relative_cbz_path(
+        source_slug: &str,
+        manga_title: &str,
+        chapter_title: &str,
+        chapter_id: i64,
+    ) -> String {
+        let src = sanitize_filename(source_slug);
+        let manga = sanitize_filename(manga_title);
+        let ch = sanitize_filename(&format!("{chapter_title}__{chapter_id}"));
+        format!("{src}/{manga}/{ch}.cbz")
+    }
+
+    /// Resolves a stored relative archive path strictly inside `downloads_dir` (preventing traversal).
+    pub fn resolve_download_path(&self, rel_path: &str) -> DomainResult<PathBuf> {
+        let rel = Path::new(rel_path);
+        if rel.is_absolute() {
+            return Err(DomainError::Validation(
+                "archive relative path must not be absolute".to_owned(),
+            ));
+        }
+        for comp in rel.components() {
+            if !matches!(comp, std::path::Component::Normal(_)) {
+                return Err(DomainError::Validation(
+                    "archive relative path contains traversal components".to_owned(),
+                ));
+            }
+        }
+        Ok(self.downloads_dir.join(rel))
+    }
+
+    /// Packages verified staged pages and `ComicInfo.xml` into a `.cbz.tmp`, `fsync`s, and atomically renames.
+    pub async fn write_cbz_atomic(
+        &self,
+        job_id: i64,
+        target_rel_path: &str,
+        comic_info: ComicInfo,
+        mut pages: Vec<StagedPage>,
+    ) -> DomainResult<u64> {
+        if pages.is_empty() {
+            return Err(DomainError::Validation(
+                "cannot package an empty chapter into CBZ".to_owned(),
+            ));
+        }
+        pages.sort_by_key(|p| p.index);
+
+        let final_path = self.resolve_download_path(target_rel_path)?;
+        let tmp_cbz = self.staging_dir.join(format!("job_{job_id}.cbz.tmp"));
+
+        let size_bytes = tokio::task::spawn_blocking(move || -> DomainResult<u64> {
+            if let Some(parent) = final_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    DomainError::Storage(format!("failed to create CBZ parent dir: {e}"))
+                })?;
+            }
+
+            {
+                let tmp_file = File::create(&tmp_cbz).map_err(|e| {
+                    DomainError::Storage(format!("failed to create temp CBZ file: {e}"))
+                })?;
+                let mut zip = ZipWriter::new(tmp_file);
+
+                // Images are already compressed; Stored avoids CPU burn and generation loss.
+                let stored_opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                for (pos, page) in pages.iter().enumerate() {
+                    let bytes = std::fs::read(&page.path).map_err(|e| {
+                        DomainError::Storage(format!(
+                            "failed reading staged page {}: {e}",
+                            page.index
+                        ))
+                    })?;
+                    // Re-verify magic bytes right before sealing the archive.
+                    let _ = detect_image_mime(&bytes)?;
+                    let entry_name = format!("{:04}.{}", pos + 1, page.extension);
+                    zip.start_file(entry_name, stored_opts)
+                        .map_err(|e| DomainError::Storage(format!("ZIP start_file error: {e}")))?;
+                    zip.write_all(&bytes)
+                        .map_err(|e| DomainError::Storage(format!("ZIP write error: {e}")))?;
+                }
+
+                let deflated_opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+                let xml = comic_info.to_xml();
+                zip.start_file("ComicInfo.xml", deflated_opts)
+                    .map_err(|e| DomainError::Storage(format!("ZIP ComicInfo error: {e}")))?;
+                zip.write_all(xml.as_bytes())
+                    .map_err(|e| DomainError::Storage(format!("ZIP ComicInfo write error: {e}")))?;
+
+                let underlying = zip
+                    .finish()
+                    .map_err(|e| DomainError::Storage(format!("ZIP finish error: {e}")))?;
+                underlying
+                    .sync_all()
+                    .map_err(|e| DomainError::Storage(format!("CBZ fsync failed: {e}")))?;
+            }
+
+            std::fs::rename(&tmp_cbz, &final_path)
+                .map_err(|e| DomainError::Storage(format!("atomic CBZ rename failed: {e}")))?;
+
+            let meta = std::fs::metadata(&final_path)
+                .map_err(|e| DomainError::Storage(format!("CBZ stat failed: {e}")))?;
+            Ok(meta.len())
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("CBZ blocking task panicked: {e}")))??;
+
+        Ok(size_bytes)
+    }
+
+    pub async fn delete_download(&self, rel_path: &str) -> DomainResult<()> {
+        let path = self.resolve_download_path(rel_path)?;
+        if path.exists() {
+            tokio::fs::remove_file(path)
+                .await
+                .map_err(|e| DomainError::Storage(format!("failed to delete CBZ: {e}")))?;
+        }
+        Ok(())
+    }
+}
+
+/// Counts sorted image entries inside any `.cbz` / `.zip` archive on disk.
+pub async fn count_cbz_pages(cbz_path: PathBuf) -> DomainResult<u32> {
+    tokio::task::spawn_blocking(move || {
+        let file = File::open(&cbz_path).map_err(|e| {
+            DomainError::NotFound(format!(
+                "CBZ archive '{}' not accessible: {e}",
+                cbz_path.display()
+            ))
+        })?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| DomainError::CorruptMedia(format!("invalid CBZ archive: {e}")))?;
+        let names = sorted_image_entries(&mut archive);
+        Ok(names.len() as u32)
+    })
+    .await
+    .map_err(|e| DomainError::Internal(format!("CBZ count task failed: {e}")))?
+}
+
+/// Reads `ComicInfo.xml` from a `.cbz` archive if present.
+pub async fn read_cbz_comic_info(cbz_path: PathBuf) -> DomainResult<Option<ComicInfo>> {
+    tokio::task::spawn_blocking(move || {
+        let file = File::open(&cbz_path)
+            .map_err(|e| DomainError::NotFound(format!("CBZ not accessible: {e}")))?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| DomainError::CorruptMedia(format!("invalid CBZ archive: {e}")))?;
+
+        let mut xml_entry_name = None;
+        for i in 0..archive.len() {
+            if let Ok(entry) = archive.by_index(i)
+                && entry
+                    .name()
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|base| base.eq_ignore_ascii_case("ComicInfo.xml"))
+            {
+                xml_entry_name = Some(entry.name().to_owned());
+                break;
+            }
+        }
+
+        let Some(entry_name) = xml_entry_name else {
+            return Ok(None);
+        };
+
+        let entry = archive
+            .by_name(&entry_name)
+            .map_err(|e| DomainError::CorruptMedia(format!("ComicInfo read error: {e}")))?;
+        let mut buf = String::new();
+        entry
+            .take(512 * 1024)
+            .read_to_string(&mut buf)
+            .map_err(|e| DomainError::CorruptMedia(format!("ComicInfo UTF-8 error: {e}")))?;
+        Ok(ComicInfo::parse_xml(&buf))
+    })
+    .await
+    .map_err(|e| DomainError::Internal(format!("CBZ ComicInfo task failed: {e}")))?
+}
+
+/// Extracts a single 0-indexed image page from a `.cbz` archive with natural entry ordering and size bounds.
+pub async fn read_cbz_page(cbz_path: PathBuf, page_index: u32) -> DomainResult<MediaPayload> {
+    tokio::task::spawn_blocking(move || {
+        let file = File::open(&cbz_path).map_err(|e| {
+            DomainError::NotFound(format!(
+                "CBZ archive '{}' not accessible: {e}",
+                cbz_path.display()
+            ))
+        })?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| DomainError::CorruptMedia(format!("invalid CBZ archive: {e}")))?;
+
+        let entries = sorted_image_entries(&mut archive);
+        let Some(target_name) = entries.get(page_index as usize) else {
+            return Err(DomainError::NotFound(format!(
+                "page index {page_index} out of bounds (total {})",
+                entries.len()
+            )));
+        };
+
+        let entry = archive
+            .by_name(target_name)
+            .map_err(|e| DomainError::CorruptMedia(format!("CBZ entry error: {e}")))?;
+
+        if entry.size() > MAX_PAYLOAD_BYTES as u64 {
+            return Err(DomainError::Validation(format!(
+                "CBZ image entry exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
+            )));
+        }
+
+        let mut buf = Vec::with_capacity(entry.size().min(4 * 1024 * 1024) as usize);
+        entry
+            .take((MAX_PAYLOAD_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| DomainError::CorruptMedia(format!("CBZ read error: {e}")))?;
+
+        if buf.len() > MAX_PAYLOAD_BYTES {
+            return Err(DomainError::Validation(
+                "CBZ image uncompressed size exceeded limit".to_owned(),
+            ));
+        }
+
+        let mime = detect_image_mime(&buf)?;
+        let etag = compute_etag(&buf);
+        Ok(MediaPayload {
+            bytes: Bytes::from(buf),
+            content_type: mime.to_owned(),
+            etag,
+        })
+    })
+    .await
+    .map_err(|e| DomainError::Internal(format!("CBZ page task failed: {e}")))?
+}
+
+fn sorted_image_entries(archive: &mut ZipArchive<File>) -> Vec<String> {
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name();
+            if is_valid_archive_image_name(name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names.sort_by(|a, b| natural_cmp(a, b));
+    names
+}
+
+#[must_use]
+pub fn is_valid_archive_image_name(name: &str) -> bool {
+    if name.starts_with("__MACOSX/") || name.contains("/__MACOSX/") {
+        return false;
+    }
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if base.starts_with('.') {
+        return false;
+    }
+    let Some((_, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "heic" | "bmp"
+    )
+}
+
+/// Sanitizes an arbitrary title into a portable single path segment without traversal characters.
+#[must_use]
+pub fn sanitize_filename(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return "unnamed".to_owned();
+    }
+    trimmed.chars().take(120).collect()
+}
+
+/// Human natural sort comparison (`"2.jpg" < "10.jpg"`).
+#[must_use]
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+
+    while let (Some(&ca), Some(&cb)) = (ia.peek(), ib.peek()) {
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let mut na = String::new();
+            while let Some(&d) = ia.peek() {
+                if d.is_ascii_digit() {
+                    na.push(d);
+                    ia.next();
+                } else {
+                    break;
+                }
+            }
+            let mut nb = String::new();
+            while let Some(&d) = ib.peek() {
+                if d.is_ascii_digit() {
+                    nb.push(d);
+                    ib.next();
+                } else {
+                    break;
+                }
+            }
+            let sa = na.trim_start_matches('0');
+            let sb = nb.trim_start_matches('0');
+            match sa.len().cmp(&sb.len()).then_with(|| sa.cmp(sb)) {
+                Ordering::Equal => continue,
+                non_eq => return non_eq,
+            }
+        }
+
+        let la = ca.to_ascii_lowercase();
+        let lb = cb.to_ascii_lowercase();
+        match la.cmp(&lb) {
+            Ordering::Equal => {
+                ia.next();
+                ib.next();
+            }
+            non_eq => return non_eq,
+        }
+    }
+
+    ia.count().cmp(&ib.count()).then_with(|| a.cmp(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order_sorts_numeric_runs_properly() {
+        let mut items = vec!["10.jpg", "2.jpg", "1.jpg", "01_extra.jpg", "20.jpg"];
+        items.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            items,
+            vec!["1.jpg", "01_extra.jpg", "2.jpg", "10.jpg", "20.jpg"]
+        );
+    }
+
+    #[test]
+    fn sanitize_prevents_traversal_dotfiles_and_empty_segments() {
+        let escaped = sanitize_filename("../../etc/passwd");
+        assert_eq!(escaped, "_.._etc_passwd");
+        assert!(!escaped.starts_with('.'));
+        assert!(!escaped.contains('/'));
+        assert_eq!(sanitize_filename("..."), "unnamed");
+        assert_eq!(sanitize_filename("One: Piece?"), "One_ Piece_");
+    }
+
+    #[tokio::test]
+    async fn atomic_cbz_roundtrip_writes_and_reads_pages_and_comicinfo() {
+        let tmp = tempfile::tempdir();
+        assert!(tmp.is_ok());
+        let Ok(dir) = tmp else { return };
+
+        let mgr_res = ArchiveManager::new(dir.path().join("downloads")).await;
+        assert!(mgr_res.is_ok());
+        let Ok(mgr) = mgr_res else { return };
+
+        let p1 = mgr.staging_dir().join("p1.png");
+        let p2 = mgr.staging_dir().join("p2.jpg");
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let jpg_bytes = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F'];
+        assert!(tokio::fs::write(&p1, png_bytes).await.is_ok());
+        assert!(tokio::fs::write(&p2, jpg_bytes).await.is_ok());
+
+        let rel = ArchiveManager::build_relative_cbz_path("local", "Demo Manga", "Chapter 1", 7);
+        let info = ComicInfo {
+            title: Some("Chapter 1".to_owned()),
+            series: Some("Demo Manga".to_owned()),
+            page_count: Some(2),
+            ..ComicInfo::default()
+        };
+
+        let size = mgr
+            .write_cbz_atomic(
+                99,
+                &rel,
+                info.clone(),
+                vec![
+                    StagedPage {
+                        index: 1,
+                        extension: "jpg".to_owned(),
+                        path: p2,
+                    },
+                    StagedPage {
+                        index: 0,
+                        extension: "png".to_owned(),
+                        path: p1,
+                    },
+                ],
+            )
+            .await;
+        assert!(size.is_ok());
+
+        let cbz_path_res = mgr.resolve_download_path(&rel);
+        assert!(cbz_path_res.is_ok());
+        let Ok(cbz_path) = cbz_path_res else { return };
+
+        assert_eq!(count_cbz_pages(cbz_path.clone()).await.ok(), Some(2));
+        assert_eq!(
+            read_cbz_comic_info(cbz_path.clone()).await.ok().flatten(),
+            Some(info)
+        );
+
+        let page0 = read_cbz_page(cbz_path.clone(), 0).await;
+        assert!(page0.is_ok());
+        if let Ok(payload) = page0 {
+            assert_eq!(payload.content_type, "image/png");
+            assert_eq!(payload.bytes.as_ref(), &png_bytes);
+        }
+    }
+}

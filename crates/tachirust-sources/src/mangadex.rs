@@ -1,0 +1,389 @@
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+
+use tachirust_domain::{
+    ContentRating, DomainError, DomainResult, DriverKind, FilterValue, ImageRequest, ListingKind,
+    MangaDetails, MangaPage, MangaSource, MangaSummary, MediaPayload, PageRef, PublicationStatus,
+    RemoteChapter, SourceDescriptor, SourceSlug,
+};
+use tachirust_net::HardenedHttpClient;
+
+const API_BASE: &str = "https://api.mangadex.org";
+const UPLOADS_BASE: &str = "https://uploads.mangadex.org";
+const LISTING_LIMIT: u32 = 20;
+
+/// Built-in native Rust driver for the public MangaDex REST API v5.
+pub struct MangaDexSource {
+    http: HardenedHttpClient,
+    descriptor: SourceDescriptor,
+    lang: String,
+    data_saver: bool,
+}
+
+impl MangaDexSource {
+    pub fn new(http: HardenedHttpClient, lang: impl Into<String>) -> DomainResult<Self> {
+        let lang = lang.into();
+        let slug = SourceSlug::parse("native.mangadex")?;
+        let descriptor = SourceDescriptor {
+            numeric_id: slug.deterministic_numeric_id(),
+            slug,
+            driver_kind: DriverKind::Native,
+            name: "MangaDex".to_owned(),
+            lang: lang.clone(),
+            version: 1,
+            base_url: Some("https://mangadex.org".to_owned()),
+            content_rating: ContentRating::Suggestive,
+            supports_latest: true,
+        };
+
+        Ok(Self {
+            http,
+            descriptor,
+            lang,
+            data_saver: false,
+        })
+    }
+}
+
+#[async_trait]
+impl MangaSource for MangaDexSource {
+    fn descriptor(&self) -> &SourceDescriptor {
+        &self.descriptor
+    }
+
+    async fn fetch_listing(&self, kind: ListingKind, page: u32) -> DomainResult<MangaPage> {
+        let offset = page.saturating_sub(1).saturating_mul(LISTING_LIMIT);
+        let order_param = match kind {
+            ListingKind::Popular => "order[followedCount]=desc",
+            ListingKind::Latest => "order[latestUploadedChapter]=desc",
+        };
+        let url = format!(
+            "{API_BASE}/manga?limit={LISTING_LIMIT}&offset={offset}&includes[]=cover_art\
+             &contentRating[]=safe&contentRating[]=suggestive&{order_param}"
+        );
+        let resp: MdCollection<MdMangaData> = self.http.get_json(&url, &BTreeMap::new()).await?;
+        Ok(to_manga_page(resp, &self.lang))
+    }
+
+    async fn search(
+        &self,
+        query: &str,
+        _filters: &[FilterValue],
+        page: u32,
+    ) -> DomainResult<MangaPage> {
+        let offset = page.saturating_sub(1).saturating_mul(LISTING_LIMIT);
+        let encoded_q: String =
+            url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect();
+        let url = format!(
+            "{API_BASE}/manga?limit={LISTING_LIMIT}&offset={offset}&includes[]=cover_art\
+             &contentRating[]=safe&contentRating[]=suggestive&title={encoded_q}"
+        );
+        let resp: MdCollection<MdMangaData> = self.http.get_json(&url, &BTreeMap::new()).await?;
+        Ok(to_manga_page(resp, &self.lang))
+    }
+
+    async fn fetch_manga_details(&self, manga_key: &str) -> DomainResult<MangaDetails> {
+        validate_md_id(manga_key)?;
+        let url = format!(
+            "{API_BASE}/manga/{manga_key}?includes[]=author&includes[]=artist&includes[]=cover_art"
+        );
+        let resp: MdEntityResponse<MdMangaData> =
+            self.http.get_json(&url, &BTreeMap::new()).await?;
+        let d = resp.data;
+
+        let title = pick_localized(&d.attributes.title, &self.lang).unwrap_or_else(|| d.id.clone());
+        let description = pick_localized(&d.attributes.description, &self.lang);
+
+        let mut authors = Vec::new();
+        let mut artists = Vec::new();
+        let mut cover_file = None;
+
+        for rel in &d.relationships {
+            match rel.rel_type.as_str() {
+                "author" => {
+                    if let Some(name) = rel.attributes.as_ref().and_then(|a| a.name.clone()) {
+                        authors.push(name);
+                    }
+                }
+                "artist" => {
+                    if let Some(name) = rel.attributes.as_ref().and_then(|a| a.name.clone()) {
+                        artists.push(name);
+                    }
+                }
+                "cover_art" if cover_file.is_none() => {
+                    cover_file = rel.attributes.as_ref().and_then(|a| a.file_name.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let genres = d
+            .attributes
+            .tags
+            .iter()
+            .filter_map(|t| pick_localized(&t.attributes.name, "en"))
+            .collect();
+
+        let status = match d.attributes.status.as_deref() {
+            Some("ongoing") => PublicationStatus::Ongoing,
+            Some("completed") => PublicationStatus::Completed,
+            Some("cancelled") => PublicationStatus::Cancelled,
+            Some("hiatus") => PublicationStatus::OnHiatus,
+            _ => PublicationStatus::Unknown,
+        };
+
+        let cover_url = cover_file.map(|f| format!("{UPLOADS_BASE}/covers/{}/{f}.512.jpg", d.id));
+
+        Ok(MangaDetails {
+            source_key: d.id,
+            title,
+            author: (!authors.is_empty()).then(|| authors.join(", ")),
+            artist: (!artists.is_empty()).then(|| artists.join(", ")),
+            description,
+            genres,
+            status,
+            cover_url,
+        })
+    }
+
+    async fn fetch_chapters(&self, manga_key: &str) -> DomainResult<Vec<RemoteChapter>> {
+        validate_md_id(manga_key)?;
+        let mut out = Vec::new();
+        let mut offset = 0_u32;
+        let page_limit = 100_u32;
+
+        // Bound maximum paginated requests (15 pages = 1,500 chapters) for safety.
+        for _ in 0..15 {
+            let url = format!(
+                "{API_BASE}/manga/{manga_key}/feed?limit={page_limit}&offset={offset}\
+                 &translatedLanguage[]={}&includes[]=scanlation_group\
+                 &contentRating[]=safe&contentRating[]=suggestive\
+                 &order[volume]=asc&order[chapter]=asc",
+                self.lang
+            );
+            let feed: MdCollection<MdChapterData> =
+                self.http.get_json(&url, &BTreeMap::new()).await?;
+
+            let count = feed.data.len() as u32;
+            for ch in feed.data {
+                if ch.attributes.external_url.is_some() {
+                    continue;
+                }
+                let ch_num = ch
+                    .attributes
+                    .chapter
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok());
+                let vol_num = ch
+                    .attributes
+                    .volume
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok());
+
+                let label = match (&ch.attributes.chapter, &ch.attributes.title) {
+                    (Some(num), Some(t)) if !t.trim().is_empty() => format!("Ch. {num} - {t}"),
+                    (Some(num), _) => format!("Chapter {num}"),
+                    (None, Some(t)) if !t.trim().is_empty() => t.clone(),
+                    (None, _) => "Oneshot".to_owned(),
+                };
+
+                let groups: Vec<String> = ch
+                    .relationships
+                    .iter()
+                    .filter(|r| r.rel_type == "scanlation_group")
+                    .filter_map(|r| r.attributes.as_ref().and_then(|a| a.name.clone()))
+                    .collect();
+
+                out.push(RemoteChapter {
+                    source_key: ch.id.clone(),
+                    url: Some(format!("https://mangadex.org/chapter/{}", ch.id)),
+                    title: label,
+                    chapter_number: ch_num,
+                    volume_number: vol_num,
+                    scanlator: (!groups.is_empty()).then(|| groups.join(", ")),
+                    uploaded_at: None,
+                });
+            }
+
+            offset = offset.saturating_add(count);
+            if count < page_limit || offset >= feed.total {
+                break;
+            }
+        }
+
+        Ok(out)
+    }
+
+    async fn fetch_page_list(
+        &self,
+        _manga_key: &str,
+        chapter_key: &str,
+    ) -> DomainResult<Vec<PageRef>> {
+        validate_md_id(chapter_key)?;
+        let url = format!("{API_BASE}/at-home/server/{chapter_key}");
+        let resp: MdAtHomeResponse = self.http.get_json(&url, &BTreeMap::new()).await?;
+
+        let (quality_segment, files) = if self.data_saver && !resp.chapter.data_saver.is_empty() {
+            ("data-saver", resp.chapter.data_saver)
+        } else {
+            ("data", resp.chapter.data)
+        };
+
+        let base = resp.base_url.trim_end_matches('/');
+        let hash = resp.chapter.hash;
+        Ok(files
+            .into_iter()
+            .enumerate()
+            .map(|(idx, file)| PageRef {
+                index: idx as u32,
+                locator: format!("{base}/{quality_segment}/{hash}/{file}"),
+                headers: BTreeMap::new(),
+            })
+            .collect())
+    }
+
+    async fn fetch_image(&self, req: &ImageRequest) -> DomainResult<MediaPayload> {
+        self.http
+            .get_verified_image(&req.locator, &req.headers)
+            .await
+    }
+}
+
+fn validate_md_id(id: &str) -> DomainResult<()> {
+    let ok =
+        !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    if !ok {
+        return Err(DomainError::Validation(format!(
+            "invalid MangaDex identifier '{id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn pick_localized(map: &BTreeMap<String, String>, preferred: &str) -> Option<String> {
+    map.get(preferred)
+        .or_else(|| map.get("en"))
+        .or_else(|| map.values().next())
+        .cloned()
+}
+
+fn to_manga_page(resp: MdCollection<MdMangaData>, lang: &str) -> MangaPage {
+    let has_next_page = resp.offset.saturating_add(resp.limit) < resp.total;
+    let entries = resp
+        .data
+        .into_iter()
+        .map(|d| {
+            let title = pick_localized(&d.attributes.title, lang).unwrap_or_else(|| d.id.clone());
+            let cover_url = d
+                .relationships
+                .iter()
+                .find(|r| r.rel_type == "cover_art")
+                .and_then(|r| r.attributes.as_ref().and_then(|a| a.file_name.as_ref()))
+                .map(|file| format!("{UPLOADS_BASE}/covers/{}/{file}.256.jpg", d.id));
+            MangaSummary {
+                source_key: d.id,
+                title,
+                cover_url,
+            }
+        })
+        .collect();
+    MangaPage {
+        entries,
+        has_next_page,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MdCollection<T> {
+    data: Vec<T>,
+    #[serde(default)]
+    limit: u32,
+    #[serde(default)]
+    offset: u32,
+    #[serde(default)]
+    total: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdEntityResponse<T> {
+    data: T,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdMangaData {
+    id: String,
+    attributes: MdMangaAttributes,
+    #[serde(default)]
+    relationships: Vec<MdRelationship>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdMangaAttributes {
+    #[serde(default)]
+    title: BTreeMap<String, String>,
+    #[serde(default)]
+    description: BTreeMap<String, String>,
+    status: Option<String>,
+    #[serde(default)]
+    tags: Vec<MdTag>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdTag {
+    attributes: MdTagAttributes,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdTagAttributes {
+    #[serde(default)]
+    name: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdRelationship {
+    #[serde(rename = "type")]
+    rel_type: String,
+    attributes: Option<MdRelAttributes>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdRelAttributes {
+    name: Option<String>,
+    #[serde(rename = "fileName")]
+    file_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdChapterData {
+    id: String,
+    attributes: MdChapterAttributes,
+    #[serde(default)]
+    relationships: Vec<MdRelationship>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdChapterAttributes {
+    title: Option<String>,
+    volume: Option<String>,
+    chapter: Option<String>,
+    #[serde(rename = "externalUrl")]
+    external_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdAtHomeResponse {
+    #[serde(rename = "baseUrl")]
+    base_url: String,
+    chapter: MdAtHomeChapter,
+}
+
+#[derive(Debug, Deserialize)]
+struct MdAtHomeChapter {
+    hash: String,
+    #[serde(default)]
+    data: Vec<String>,
+    #[serde(rename = "dataSaver", default)]
+    data_saver: Vec<String>,
+}

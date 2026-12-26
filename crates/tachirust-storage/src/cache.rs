@@ -1,0 +1,111 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+
+use tachirust_domain::{DomainError, DomainResult, MediaPayload};
+use tachirust_net::compute_etag;
+use tachirust_net::media::detect_image_mime;
+
+/// Content-addressed disk cache for remote manga pages and cover images with bounded quota enforcement.
+pub struct DiskPageCache {
+    root: PathBuf,
+    max_bytes: u64,
+    writes_since_sweep: AtomicU64,
+}
+
+impl DiskPageCache {
+    pub async fn new(root: PathBuf, max_mib: u64) -> DomainResult<Self> {
+        tokio::fs::create_dir_all(&root)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed to create page cache dir: {e}")))?;
+        Ok(Self {
+            root,
+            max_bytes: max_mib.saturating_mul(1024 * 1024),
+            writes_since_sweep: AtomicU64::new(0),
+        })
+    }
+
+    #[must_use]
+    fn key_path(&self, cache_key: &str) -> PathBuf {
+        let digest = hex::encode(Sha256::digest(cache_key.as_bytes()));
+        self.root.join(format!("{digest}.img"))
+    }
+
+    pub async fn get(&self, cache_key: &str) -> Option<MediaPayload> {
+        let path = self.key_path(cache_key);
+        let raw = tokio::fs::read(&path).await.ok()?;
+        let mime = detect_image_mime(&raw).ok()?;
+        let etag = compute_etag(&raw);
+        Some(MediaPayload {
+            bytes: Bytes::from(raw),
+            content_type: mime.to_owned(),
+            etag,
+        })
+    }
+
+    pub async fn put(&self, cache_key: &str, bytes: &[u8]) -> DomainResult<()> {
+        if self.max_bytes == 0 {
+            return Ok(());
+        }
+        let _ = detect_image_mime(bytes)?;
+        let final_path = self.key_path(cache_key);
+        let tmp_path = final_path.with_extension("img.tmp");
+        tokio::fs::write(&tmp_path, bytes)
+            .await
+            .map_err(|e| DomainError::Storage(format!("cache write failed: {e}")))?;
+        tokio::fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| DomainError::Storage(format!("cache atomic rename failed: {e}")))?;
+
+        let count = self.writes_since_sweep.fetch_add(1, Ordering::Relaxed) + 1;
+        if count % 32 == 0 {
+            let _ = self.enforce_quota().await;
+        }
+        Ok(())
+    }
+
+    pub async fn enforce_quota(&self) -> DomainResult<()> {
+        let mut entries = Vec::new();
+        let mut total_size = 0_u64;
+        let mut dir = tokio::fs::read_dir(&self.root)
+            .await
+            .map_err(|e| DomainError::Storage(format!("cache read_dir failed: {e}")))?;
+
+        while let Some(entry) = dir
+            .next_entry()
+            .await
+            .map_err(|e| DomainError::Storage(format!("cache entry read failed: {e}")))?
+        {
+            if let Ok(meta) = entry.metadata().await
+                && meta.is_file()
+            {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                total_size = total_size.saturating_add(meta.len());
+                entries.push((mtime, meta.len(), entry.path()));
+            }
+        }
+
+        if total_size <= self.max_bytes {
+            return Ok(());
+        }
+
+        // Evict oldest files first until below 85% of quota.
+        entries.sort_by_key(|(mtime, _, _)| *mtime);
+        let target = (self.max_bytes * 85) / 100;
+        for (_, len, path) in entries {
+            if total_size <= target {
+                break;
+            }
+            if tokio::fs::remove_file(&path).await.is_ok() {
+                total_size = total_size.saturating_sub(len);
+            }
+        }
+        Ok(())
+    }
+}

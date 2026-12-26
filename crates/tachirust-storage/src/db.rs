@@ -1,0 +1,1288 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Row, SqlitePool};
+
+use tachirust_domain::{
+    Category, CategoryId, CategoryPatch, Chapter, ChapterId, ChapterPatch, ContentRating,
+    CreateCategory, DomainError, DomainResult, DownloadJob, DownloadJobId, DownloadState,
+    DriverKind, Manga, MangaDetails, MangaFilter, MangaId, MangaPatch, PublicationStatus,
+    RemoteChapter, SourceDescriptor, SourceNumericId, SourceSlug, UpdateStrategy,
+};
+
+const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
+
+#[derive(Debug, Clone)]
+pub struct DataPaths {
+    pub root: PathBuf,
+    pub db_file: PathBuf,
+    pub local_dir: PathBuf,
+    pub downloads_dir: PathBuf,
+    pub page_cache_dir: PathBuf,
+    pub cover_cache_dir: PathBuf,
+    pub plugins_dir: PathBuf,
+    pub backups_dir: PathBuf,
+}
+
+impl DataPaths {
+    pub async fn initialize(root: impl AsRef<Path>) -> DomainResult<Self> {
+        let root = root.as_ref().to_path_buf();
+        let db_dir = root.join("db");
+        let local_dir = root.join("local");
+        let downloads_dir = root.join("downloads");
+        let page_cache_dir = root.join("cache").join("pages");
+        let cover_cache_dir = root.join("cache").join("covers");
+        let plugins_dir = root.join("plugins");
+        let backups_dir = root.join("backups");
+
+        for dir in [
+            &db_dir,
+            &local_dir,
+            &downloads_dir,
+            &page_cache_dir,
+            &cover_cache_dir,
+            &plugins_dir,
+            &backups_dir,
+        ] {
+            tokio::fs::create_dir_all(dir).await.map_err(|e| {
+                DomainError::Storage(format!(
+                    "failed creating directory '{}': {e}",
+                    dir.display()
+                ))
+            })?;
+        }
+
+        Ok(Self {
+            root,
+            db_file: db_dir.join("tachirust.sqlite"),
+            local_dir,
+            downloads_dir,
+            page_cache_dir,
+            cover_cache_dir,
+            plugins_dir,
+            backups_dir,
+        })
+    }
+}
+
+/// Split SQLite WAL storage: 1 serialized writer connection + `N` concurrent read-only connections.
+#[derive(Clone)]
+pub struct SqliteStorage {
+    writer: SqlitePool,
+    reader: SqlitePool,
+}
+
+impl SqliteStorage {
+    pub async fn open(db_path: &Path, read_connections: u32) -> DomainResult<Self> {
+        if let Some(parent) = db_path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                DomainError::Storage(format!("failed creating DB parent directory: {e}"))
+            })?;
+        }
+
+        let write_opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("temp_store", "MEMORY")
+            .pragma("mmap_size", "33554432");
+
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(write_opts)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed opening SQLite writer pool: {e}")))?;
+
+        sqlx::raw_sql(MIGRATION_0001)
+            .execute(&writer)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed running SQLite migrations: {e}")))?;
+
+        let read_opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .read_only(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("query_only", "ON")
+            .pragma("temp_store", "MEMORY")
+            .pragma("mmap_size", "33554432");
+
+        let reader = SqlitePoolOptions::new()
+            .max_connections(read_connections.clamp(1, 32))
+            .connect_with(read_opts)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed opening SQLite reader pool: {e}")))?;
+
+        Ok(Self { writer, reader })
+    }
+
+    pub async fn close(&self) {
+        self.reader.close().await;
+        self.writer.close().await;
+    }
+
+    // -------------------------------------------------------------------------
+    // Sources
+    // -------------------------------------------------------------------------
+
+    pub async fn upsert_source(&self, desc: &SourceDescriptor) -> DomainResult<()> {
+        let now = unix_now();
+        sqlx::query(
+            "INSERT INTO sources (slug, numeric_id, driver_kind, name, lang, version, base_url, content_rating, installed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(slug) DO UPDATE SET
+                driver_kind = excluded.driver_kind,
+                name = excluded.name,
+                lang = excluded.lang,
+                version = excluded.version,
+                base_url = excluded.base_url,
+                content_rating = excluded.content_rating",
+        )
+        .bind(desc.slug.as_str())
+        .bind(desc.numeric_id.get())
+        .bind(desc.driver_kind.as_str())
+        .bind(&desc.name)
+        .bind(&desc.lang)
+        .bind(i64::from(desc.version))
+        .bind(&desc.base_url)
+        .bind(desc.content_rating as i64)
+        .bind(now)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Mangas & Library
+    // -------------------------------------------------------------------------
+
+    pub async fn upsert_manga(
+        &self,
+        source: &SourceDescriptor,
+        details: &MangaDetails,
+        add_to_library: bool,
+    ) -> DomainResult<Manga> {
+        let now = unix_now();
+        let genres_json =
+            serde_json::to_string(&details.genres).unwrap_or_else(|_| "[]".to_owned());
+        let in_lib_flag = i64::from(add_to_library);
+        let in_lib_at = if add_to_library { Some(now) } else { None };
+
+        sqlx::query(
+            "INSERT INTO mangas (
+                source_slug, source_numeric_id, source_key, title, author, artist,
+                description, genres_json, status, cover_url, in_library, in_library_at,
+                details_initialized, updated_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+             ON CONFLICT(source_numeric_id, source_key) DO UPDATE SET
+                source_slug = excluded.source_slug,
+                title = excluded.title,
+                author = COALESCE(excluded.author, mangas.author),
+                artist = COALESCE(excluded.artist, mangas.artist),
+                description = COALESCE(excluded.description, mangas.description),
+                genres_json = CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE mangas.genres_json END,
+                status = CASE WHEN excluded.status != 0 THEN excluded.status ELSE mangas.status END,
+                cover_url = COALESCE(excluded.cover_url, mangas.cover_url),
+                in_library = CASE WHEN excluded.in_library = 1 THEN 1 ELSE mangas.in_library END,
+                in_library_at = COALESCE(mangas.in_library_at, excluded.in_library_at),
+                details_initialized = 1,
+                updated_at = excluded.updated_at",
+        )
+        .bind(source.slug.as_str())
+        .bind(source.numeric_id.get())
+        .bind(&details.source_key)
+        .bind(&details.title)
+        .bind(&details.author)
+        .bind(&details.artist)
+        .bind(&details.description)
+        .bind(&genres_json)
+        .bind(details.status as i64)
+        .bind(&details.cover_url)
+        .bind(in_lib_flag)
+        .bind(in_lib_at)
+        .bind(now)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let row =
+            sqlx::query("SELECT id FROM mangas WHERE source_numeric_id = ? AND source_key = ?")
+                .bind(source.numeric_id.get())
+                .bind(&details.source_key)
+                .fetch_one(&self.writer)
+                .await
+                .map_err(map_sqlx_err)?;
+
+        let id = MangaId(row.get::<i64, _>("id"));
+
+        // Assign default categories when newly added to library and uncategorized.
+        if add_to_library {
+            sqlx::query(
+                "INSERT OR IGNORE INTO manga_categories (manga_id, category_id)
+                 SELECT ?, id FROM categories WHERE is_default = 1
+                 AND NOT EXISTS (SELECT 1 FROM manga_categories WHERE manga_id = ?)",
+            )
+            .bind(id.get())
+            .bind(id.get())
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        self.get_manga_with_pool(&self.writer, id).await
+    }
+
+    pub async fn get_manga(&self, id: MangaId) -> DomainResult<Manga> {
+        self.get_manga_with_pool(&self.reader, id).await
+    }
+
+    async fn get_manga_with_pool(&self, pool: &SqlitePool, id: MangaId) -> DomainResult<Manga> {
+        let row = sqlx::query(
+            "SELECT m.*,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id) AS chapter_count,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0) AS unread_count,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_downloaded = 1) AS downloaded_count
+             FROM mangas m
+             WHERE m.id = ?",
+        )
+        .bind(id.get())
+        .fetch_optional(pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| DomainError::NotFound(format!("manga {id} not found")))?;
+
+        let cat_rows = sqlx::query(
+            "SELECT category_id FROM manga_categories WHERE manga_id = ? ORDER BY category_id ASC",
+        )
+        .bind(id.get())
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let category_ids = cat_rows
+            .into_iter()
+            .map(|r| CategoryId(r.get::<i64, _>("category_id")))
+            .collect();
+
+        decode_manga_row(&row, category_ids)
+    }
+
+    pub async fn list_mangas(&self, filter: &MangaFilter) -> DomainResult<Vec<Manga>> {
+        let fts_match = filter.query.as_deref().and_then(build_safe_fts_query);
+
+        let mut sql = String::from(
+            "SELECT m.*,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id) AS chapter_count,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0) AS unread_count,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_downloaded = 1) AS downloaded_count
+             FROM mangas m WHERE 1 = 1",
+        );
+
+        if filter.in_library.is_some() {
+            sql.push_str(" AND m.in_library = ?");
+        }
+        if fts_match.is_some() {
+            sql.push_str(" AND m.id IN (SELECT rowid FROM mangas_fts WHERE mangas_fts MATCH ?)");
+        }
+        if let Some(cat_id) = filter.category_id {
+            if cat_id == 0 {
+                sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM manga_categories mc WHERE mc.manga_id = m.id)",
+                );
+            } else {
+                sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM manga_categories mc WHERE mc.manga_id = m.id AND mc.category_id = ?)",
+                );
+            }
+        }
+        if filter.unread_only {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0)",
+            );
+        }
+
+        sql.push_str(" ORDER BY m.title COLLATE NOCASE ASC");
+
+        let mut q = sqlx::query(&sql);
+        if let Some(in_lib) = filter.in_library {
+            q = q.bind(i64::from(in_lib));
+        }
+        if let Some(ref fts) = fts_match {
+            q = q.bind(fts);
+        }
+        if let Some(cat_id) = filter.category_id
+            && cat_id != 0
+        {
+            q = q.bind(cat_id);
+        }
+
+        let rows = q.fetch_all(&self.reader).await.map_err(map_sqlx_err)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Batch-load category bindings in a single query (zero N+1 queries).
+        let cat_rows =
+            sqlx::query("SELECT manga_id, category_id FROM manga_categories ORDER BY category_id")
+                .fetch_all(&self.reader)
+                .await
+                .map_err(map_sqlx_err)?;
+        let mut cat_map: HashMap<i64, Vec<CategoryId>> = HashMap::new();
+        for r in cat_rows {
+            cat_map
+                .entry(r.get::<i64, _>("manga_id"))
+                .or_default()
+                .push(CategoryId(r.get::<i64, _>("category_id")));
+        }
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mid = r.get::<i64, _>("id");
+            let cats = cat_map.remove(&mid).unwrap_or_default();
+            out.push(decode_manga_row(&r, cats)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn patch_manga(&self, id: MangaId, patch: &MangaPatch) -> DomainResult<Manga> {
+        let existing = self.get_manga_with_pool(&self.writer, id).await?;
+        let now = unix_now();
+        let in_lib = patch.in_library.unwrap_or(existing.in_library);
+        let in_lib_at = match (existing.in_library, in_lib) {
+            (false, true) => Some(now),
+            (_, false) => None,
+            (true, true) => existing.in_library_at.or(Some(now)),
+        };
+        let strategy = patch.update_strategy.unwrap_or(existing.update_strategy);
+        let r_flags = patch.reader_flags.unwrap_or(existing.reader_flags);
+        let c_flags = patch.chapter_flags.unwrap_or(existing.chapter_flags);
+
+        sqlx::query(
+            "UPDATE mangas
+             SET in_library = ?, in_library_at = ?, update_strategy = ?, reader_flags = ?, chapter_flags = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(i64::from(in_lib))
+        .bind(in_lib_at)
+        .bind(strategy as i64)
+        .bind(r_flags)
+        .bind(c_flags)
+        .bind(now)
+        .bind(id.get())
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        self.get_manga_with_pool(&self.writer, id).await
+    }
+
+    pub async fn count_library_mangas(&self) -> DomainResult<i64> {
+        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM mangas WHERE in_library = 1")
+            .fetch_one(&self.reader)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(row.get::<i64, _>("cnt"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Chapters (Non-Destructive Merge & Progress Tracking)
+    // -------------------------------------------------------------------------
+
+    /// Upserts remote chapters inside a single transaction while preserving read/bookmark/download state.
+    pub async fn sync_chapters(
+        &self,
+        manga_id: MangaId,
+        remote: &[RemoteChapter],
+    ) -> DomainResult<Vec<Chapter>> {
+        let now = unix_now();
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+
+        let total = remote.len();
+        for (idx, ch) in remote.iter().enumerate() {
+            // Preserve source order: first element in descending source list gets highest order,
+            // or ascending gets natural index. Remote drivers return oldest->newest (0..N).
+            let source_order = (idx as i64) + 1;
+            let _ = total;
+            sqlx::query(
+                "INSERT INTO chapters (
+                    manga_id, source_key, url, title, chapter_number, volume_number,
+                    source_order, scanlator, uploaded_at, fetched_at
+                 )
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(manga_id, source_key) DO UPDATE SET
+                    url = COALESCE(excluded.url, chapters.url),
+                    title = excluded.title,
+                    chapter_number = COALESCE(excluded.chapter_number, chapters.chapter_number),
+                    volume_number = COALESCE(excluded.volume_number, chapters.volume_number),
+                    source_order = excluded.source_order,
+                    scanlator = COALESCE(excluded.scanlator, chapters.scanlator),
+                    uploaded_at = COALESCE(excluded.uploaded_at, chapters.uploaded_at)",
+            )
+            .bind(manga_id.get())
+            .bind(&ch.source_key)
+            .bind(&ch.url)
+            .bind(&ch.title)
+            .bind(ch.chapter_number)
+            .bind(ch.volume_number)
+            .bind(source_order)
+            .bind(&ch.scanlator)
+            .bind(ch.uploaded_at)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        sqlx::query("UPDATE mangas SET chapters_last_fetched_at = ?, updated_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(now)
+            .bind(manga_id.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        self.list_chapters_with_pool(&self.writer, manga_id).await
+    }
+
+    pub async fn list_chapters(&self, manga_id: MangaId) -> DomainResult<Vec<Chapter>> {
+        self.list_chapters_with_pool(&self.reader, manga_id).await
+    }
+
+    async fn list_chapters_with_pool(
+        &self,
+        pool: &SqlitePool,
+        manga_id: MangaId,
+    ) -> DomainResult<Vec<Chapter>> {
+        let rows = sqlx::query(
+            "SELECT * FROM chapters WHERE manga_id = ? ORDER BY source_order DESC, id DESC",
+        )
+        .bind(manga_id.get())
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        rows.iter().map(decode_chapter_row).collect()
+    }
+
+    pub async fn get_chapter(&self, chapter_id: ChapterId) -> DomainResult<Chapter> {
+        self.get_chapter_with_pool(&self.reader, chapter_id).await
+    }
+
+    async fn get_chapter_with_pool(
+        &self,
+        pool: &SqlitePool,
+        chapter_id: ChapterId,
+    ) -> DomainResult<Chapter> {
+        let row = sqlx::query("SELECT * FROM chapters WHERE id = ?")
+            .bind(chapter_id.get())
+            .fetch_optional(pool)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| DomainError::NotFound(format!("chapter {chapter_id} not found")))?;
+        decode_chapter_row(&row)
+    }
+
+    pub async fn patch_chapter(
+        &self,
+        chapter_id: ChapterId,
+        patch: &ChapterPatch,
+    ) -> DomainResult<Chapter> {
+        let current = self.get_chapter_with_pool(&self.writer, chapter_id).await?;
+        let now = unix_now();
+
+        let is_read = patch.is_read.unwrap_or(current.is_read);
+        let last_page = patch.last_page_read.unwrap_or(current.last_page_read);
+        let is_bookmarked = patch.is_bookmarked.unwrap_or(current.is_bookmarked);
+        let last_read_at = if patch.is_read.is_some() || patch.last_page_read.is_some() {
+            Some(now)
+        } else {
+            current.last_read_at
+        };
+
+        sqlx::query(
+            "UPDATE chapters
+             SET is_read = ?, last_page_read = ?, last_read_at = ?, is_bookmarked = ?
+             WHERE id = ?",
+        )
+        .bind(i64::from(is_read))
+        .bind(i64::from(last_page))
+        .bind(last_read_at)
+        .bind(i64::from(is_bookmarked))
+        .bind(chapter_id.get())
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        self.get_chapter_with_pool(&self.writer, chapter_id).await
+    }
+
+    pub async fn batch_update_chapters(
+        &self,
+        chapter_ids: &[ChapterId],
+        is_read: Option<bool>,
+        is_bookmarked: Option<bool>,
+    ) -> DomainResult<u64> {
+        if chapter_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = unix_now();
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+        let mut updated = 0_u64;
+
+        for cid in chapter_ids {
+            if let Some(read) = is_read {
+                let res =
+                    sqlx::query("UPDATE chapters SET is_read = ?, last_read_at = ? WHERE id = ?")
+                        .bind(i64::from(read))
+                        .bind(now)
+                        .bind(cid.get())
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(map_sqlx_err)?;
+                updated = updated.saturating_add(res.rows_affected());
+            }
+            if let Some(bm) = is_bookmarked {
+                let res = sqlx::query("UPDATE chapters SET is_bookmarked = ? WHERE id = ?")
+                    .bind(i64::from(bm))
+                    .bind(cid.get())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+                if is_read.is_none() {
+                    updated = updated.saturating_add(res.rows_affected());
+                }
+            }
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(updated)
+    }
+
+    pub async fn set_chapter_page_count(
+        &self,
+        chapter_id: ChapterId,
+        page_count: u32,
+    ) -> DomainResult<()> {
+        sqlx::query("UPDATE chapters SET page_count = ? WHERE id = ?")
+            .bind(i64::from(page_count))
+            .bind(chapter_id.get())
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn mark_chapter_downloaded(
+        &self,
+        chapter_id: ChapterId,
+        rel_path: &str,
+        size_bytes: u64,
+        page_count: u32,
+    ) -> DomainResult<()> {
+        sqlx::query(
+            "UPDATE chapters
+             SET is_downloaded = 1, archive_rel_path = ?, archive_size_bytes = ?, page_count = ?
+             WHERE id = ?",
+        )
+        .bind(rel_path)
+        .bind(size_bytes as i64)
+        .bind(i64::from(page_count))
+        .bind(chapter_id.get())
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn clear_chapter_download(&self, chapter_id: ChapterId) -> DomainResult<()> {
+        sqlx::query(
+            "UPDATE chapters
+             SET is_downloaded = 0, archive_rel_path = NULL, archive_size_bytes = NULL
+             WHERE id = ?",
+        )
+        .bind(chapter_id.get())
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Categories
+    // -------------------------------------------------------------------------
+
+    pub async fn list_categories(&self) -> DomainResult<Vec<Category>> {
+        self.list_categories_with_pool(&self.reader).await
+    }
+
+    async fn list_categories_with_pool(&self, pool: &SqlitePool) -> DomainResult<Vec<Category>> {
+        let rows = sqlx::query(
+            "SELECT c.*,
+                (SELECT COUNT(*) FROM manga_categories mc
+                 JOIN mangas m ON m.id = mc.manga_id
+                 WHERE mc.category_id = c.id AND m.in_library = 1) AS manga_count
+             FROM categories c
+             ORDER BY c.sort_order ASC, c.id ASC",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(rows.iter().map(decode_category_row).collect())
+    }
+
+    pub async fn create_category(&self, input: &CreateCategory) -> DomainResult<Category> {
+        let trimmed = input.name.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::Validation(
+                "category name must not be empty".to_owned(),
+            ));
+        }
+
+        let max_row = sqlx::query("SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM categories")
+            .fetch_one(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        let next_order = max_row.get::<i64, _>("max_ord") + 1;
+
+        let res = sqlx::query(
+            "INSERT INTO categories (name, sort_order, is_default, include_update, auto_download)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(trimmed)
+        .bind(next_order)
+        .bind(i64::from(input.is_default))
+        .bind(i64::from(input.include_update))
+        .bind(i64::from(input.auto_download))
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let id = CategoryId(res.last_insert_rowid());
+        self.get_category_with_pool(&self.writer, id).await
+    }
+
+    async fn get_category_with_pool(
+        &self,
+        pool: &SqlitePool,
+        id: CategoryId,
+    ) -> DomainResult<Category> {
+        let row = sqlx::query(
+            "SELECT c.*,
+                (SELECT COUNT(*) FROM manga_categories mc
+                 JOIN mangas m ON m.id = mc.manga_id
+                 WHERE mc.category_id = c.id AND m.in_library = 1) AS manga_count
+             FROM categories c WHERE c.id = ?",
+        )
+        .bind(id.get())
+        .fetch_optional(pool)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| DomainError::NotFound(format!("category {id} not found")))?;
+        Ok(decode_category_row(&row))
+    }
+
+    pub async fn patch_category(
+        &self,
+        id: CategoryId,
+        patch: &CategoryPatch,
+    ) -> DomainResult<Category> {
+        let current = self.get_category_with_pool(&self.writer, id).await?;
+        let name = match patch.name.as_deref() {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    return Err(DomainError::Validation(
+                        "category name must not be empty".to_owned(),
+                    ));
+                }
+                t.to_owned()
+            }
+            None => current.name,
+        };
+
+        sqlx::query(
+            "UPDATE categories
+             SET name = ?, sort_order = ?, is_default = ?, include_update = ?, auto_download = ?
+             WHERE id = ?",
+        )
+        .bind(name)
+        .bind(patch.sort_order.unwrap_or(current.sort_order))
+        .bind(i64::from(patch.is_default.unwrap_or(current.is_default)))
+        .bind(i64::from(
+            patch.include_update.unwrap_or(current.include_update),
+        ))
+        .bind(i64::from(
+            patch.auto_download.unwrap_or(current.auto_download),
+        ))
+        .bind(id.get())
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        self.get_category_with_pool(&self.writer, id).await
+    }
+
+    pub async fn delete_category(&self, id: CategoryId) -> DomainResult<()> {
+        let res = sqlx::query("DELETE FROM categories WHERE id = ?")
+            .bind(id.get())
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound(format!("category {id} not found")));
+        }
+        Ok(())
+    }
+
+    pub async fn set_manga_categories(
+        &self,
+        manga_id: MangaId,
+        category_ids: &[CategoryId],
+    ) -> DomainResult<()> {
+        let _ = self.get_manga_with_pool(&self.writer, manga_id).await?;
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+        sqlx::query("DELETE FROM manga_categories WHERE manga_id = ?")
+            .bind(manga_id.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        for cid in category_ids {
+            sqlx::query(
+                "INSERT OR IGNORE INTO manga_categories (manga_id, category_id) VALUES (?, ?)",
+            )
+            .bind(manga_id.get())
+            .bind(cid.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Crash-Safe Persistent Download Queue
+    // -------------------------------------------------------------------------
+
+    /// Resets interrupted `downloading`/`packaging` jobs back to `queued` on startup recovery.
+    pub async fn recover_interrupted_downloads(&self) -> DomainResult<u64> {
+        let now = unix_now();
+        let res = sqlx::query(
+            "UPDATE download_jobs
+             SET state = 'queued', pages_done = 0, updated_at = ?
+             WHERE state IN ('downloading', 'packaging')",
+        )
+        .bind(now)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn enqueue_downloads(
+        &self,
+        chapter_ids: &[ChapterId],
+    ) -> DomainResult<Vec<DownloadJob>> {
+        let now = unix_now();
+        let mut created_ids = Vec::new();
+
+        for cid in chapter_ids {
+            let ch = self.get_chapter_with_pool(&self.writer, *cid).await?;
+            if ch.is_downloaded {
+                continue;
+            }
+            let max_row =
+                sqlx::query("SELECT COALESCE(MAX(priority), 0) AS max_p FROM download_jobs")
+                    .fetch_one(&self.writer)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            let next_p = max_row.get::<i64, _>("max_p") + 1;
+
+            sqlx::query(
+                "INSERT INTO download_jobs (chapter_id, priority, state, pages_done, retry_count, created_at, updated_at)
+                 VALUES (?, ?, 'queued', 0, 0, ?, ?)
+                 ON CONFLICT(chapter_id) DO UPDATE SET
+                    state = CASE WHEN download_jobs.state = 'failed' THEN 'queued' ELSE download_jobs.state END,
+                    last_error = NULL,
+                    updated_at = excluded.updated_at",
+            )
+            .bind(cid.get())
+            .bind(next_p)
+            .bind(now)
+            .bind(now)
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let row = sqlx::query("SELECT id FROM download_jobs WHERE chapter_id = ?")
+                .bind(cid.get())
+                .fetch_one(&self.writer)
+                .await
+                .map_err(map_sqlx_err)?;
+            created_ids.push(DownloadJobId(row.get::<i64, _>("id")));
+        }
+
+        let all = self.list_download_jobs_with_pool(&self.writer).await?;
+        Ok(all
+            .into_iter()
+            .filter(|j| created_ids.contains(&j.id))
+            .collect())
+    }
+
+    pub async fn list_download_jobs(&self) -> DomainResult<Vec<DownloadJob>> {
+        self.list_download_jobs_with_pool(&self.reader).await
+    }
+
+    async fn list_download_jobs_with_pool(
+        &self,
+        pool: &SqlitePool,
+    ) -> DomainResult<Vec<DownloadJob>> {
+        let rows = sqlx::query(
+            "SELECT dj.*, c.manga_id, c.title AS chapter_title, m.title AS manga_title
+             FROM download_jobs dj
+             JOIN chapters c ON c.id = dj.chapter_id
+             JOIN mangas m ON m.id = c.manga_id
+             ORDER BY dj.priority ASC, dj.id ASC",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(rows.iter().map(decode_download_job_row).collect())
+    }
+
+    /// Atomically claims the highest-priority `queued` download job for a worker.
+    pub async fn claim_next_download_job(&self) -> DomainResult<Option<DownloadJob>> {
+        let now = unix_now();
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+
+        let next_row = sqlx::query(
+            "SELECT id FROM download_jobs WHERE state = 'queued' ORDER BY priority ASC, id ASC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(r) = next_row else {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(None);
+        };
+        let jid = r.get::<i64, _>("id");
+
+        sqlx::query(
+            "UPDATE download_jobs SET state = 'downloading', pages_done = 0, last_error = NULL, updated_at = ? WHERE id = ?",
+        )
+        .bind(now)
+        .bind(jid)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let full = sqlx::query(
+            "SELECT dj.*, c.manga_id, c.title AS chapter_title, m.title AS manga_title
+             FROM download_jobs dj
+             JOIN chapters c ON c.id = dj.chapter_id
+             JOIN mangas m ON m.id = c.manga_id
+             WHERE dj.id = ?",
+        )
+        .bind(jid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(Some(decode_download_job_row(&full)))
+    }
+
+    pub async fn update_download_progress(
+        &self,
+        job_id: DownloadJobId,
+        state: DownloadState,
+        pages_done: u32,
+        pages_total: u32,
+    ) -> DomainResult<()> {
+        let now = unix_now();
+        sqlx::query(
+            "UPDATE download_jobs
+             SET state = ?, pages_done = ?, pages_total = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(state.as_str())
+        .bind(i64::from(pages_done))
+        .bind(i64::from(pages_total))
+        .bind(now)
+        .bind(job_id.get())
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn complete_download_job(
+        &self,
+        job_id: DownloadJobId,
+        chapter_id: ChapterId,
+        rel_path: &str,
+        size_bytes: u64,
+        page_count: u32,
+    ) -> DomainResult<()> {
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+        sqlx::query(
+            "UPDATE chapters
+             SET is_downloaded = 1, archive_rel_path = ?, archive_size_bytes = ?, page_count = ?
+             WHERE id = ?",
+        )
+        .bind(rel_path)
+        .bind(size_bytes as i64)
+        .bind(i64::from(page_count))
+        .bind(chapter_id.get())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query("DELETE FROM download_jobs WHERE id = ?")
+            .bind(job_id.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn fail_download_job(
+        &self,
+        job_id: DownloadJobId,
+        err_msg: &str,
+    ) -> DomainResult<()> {
+        let now = unix_now();
+        sqlx::query(
+            "UPDATE download_jobs
+             SET state = 'failed', retry_count = retry_count + 1, last_error = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(err_msg)
+        .bind(now)
+        .bind(job_id.get())
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn retry_download_job(&self, job_id: DownloadJobId) -> DomainResult<()> {
+        let now = unix_now();
+        let res = sqlx::query(
+            "UPDATE download_jobs
+             SET state = 'queued', pages_done = 0, last_error = NULL, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(now)
+        .bind(job_id.get())
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound(format!(
+                "download job {job_id} not found"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn delete_download_job(&self, job_id: DownloadJobId) -> DomainResult<()> {
+        let res = sqlx::query("DELETE FROM download_jobs WHERE id = ?")
+            .bind(job_id.get())
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound(format!(
+                "download job {job_id} not found"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn decode_manga_row(
+    row: &sqlx::sqlite::SqliteRow,
+    category_ids: Vec<CategoryId>,
+) -> DomainResult<Manga> {
+    let raw_slug: String = row.get("source_slug");
+    let slug = SourceSlug::parse(raw_slug)?;
+    let genres_raw: String = row.get("genres_json");
+    let genres: Vec<String> = serde_json::from_str(&genres_raw).unwrap_or_default();
+
+    Ok(Manga {
+        id: MangaId(row.get("id")),
+        source_slug: slug,
+        source_numeric_id: SourceNumericId(row.get("source_numeric_id")),
+        source_key: row.get("source_key"),
+        title: row.get("title"),
+        author: row.get("author"),
+        artist: row.get("artist"),
+        description: row.get("description"),
+        genres,
+        status: PublicationStatus::from_i64(row.get("status")),
+        cover_url: row.get("cover_url"),
+        in_library: row.get::<i64, _>("in_library") != 0,
+        in_library_at: row.get("in_library_at"),
+        update_strategy: UpdateStrategy::from_i64(row.get("update_strategy")),
+        reader_flags: row.get("reader_flags"),
+        chapter_flags: row.get("chapter_flags"),
+        details_initialized: row.get::<i64, _>("details_initialized") != 0,
+        chapters_last_fetched_at: row.get("chapters_last_fetched_at"),
+        updated_at: row.get("updated_at"),
+        unread_count: row.get("unread_count"),
+        downloaded_count: row.get("downloaded_count"),
+        chapter_count: row.get("chapter_count"),
+        category_ids,
+    })
+}
+
+fn decode_chapter_row(row: &sqlx::sqlite::SqliteRow) -> DomainResult<Chapter> {
+    let page_count = row
+        .get::<Option<i64>, _>("page_count")
+        .and_then(|v| u32::try_from(v).ok());
+    let last_page = u32::try_from(row.get::<i64, _>("last_page_read")).unwrap_or(0);
+
+    Ok(Chapter {
+        id: ChapterId(row.get("id")),
+        manga_id: MangaId(row.get("manga_id")),
+        source_key: row.get("source_key"),
+        url: row.get("url"),
+        title: row.get("title"),
+        chapter_number: row.get("chapter_number"),
+        volume_number: row.get("volume_number"),
+        source_order: row.get("source_order"),
+        scanlator: row.get("scanlator"),
+        uploaded_at: row.get("uploaded_at"),
+        fetched_at: row.get("fetched_at"),
+        page_count,
+        is_read: row.get::<i64, _>("is_read") != 0,
+        last_page_read: last_page,
+        last_read_at: row.get("last_read_at"),
+        is_bookmarked: row.get::<i64, _>("is_bookmarked") != 0,
+        is_downloaded: row.get::<i64, _>("is_downloaded") != 0,
+        archive_rel_path: row.get("archive_rel_path"),
+        archive_size_bytes: row.get("archive_size_bytes"),
+    })
+}
+
+fn decode_category_row(row: &sqlx::sqlite::SqliteRow) -> Category {
+    Category {
+        id: CategoryId(row.get("id")),
+        name: row.get("name"),
+        sort_order: row.get("sort_order"),
+        is_default: row.get::<i64, _>("is_default") != 0,
+        include_update: row.get::<i64, _>("include_update") != 0,
+        auto_download: row.get::<i64, _>("auto_download") != 0,
+        manga_count: row.get("manga_count"),
+    }
+}
+
+fn decode_download_job_row(row: &sqlx::sqlite::SqliteRow) -> DownloadJob {
+    let pages_total = row
+        .get::<Option<i64>, _>("pages_total")
+        .and_then(|v| u32::try_from(v).ok());
+    let pages_done = u32::try_from(row.get::<i64, _>("pages_done")).unwrap_or(0);
+    let retry_count = u32::try_from(row.get::<i64, _>("retry_count")).unwrap_or(0);
+    let state_raw: String = row.get("state");
+
+    DownloadJob {
+        id: DownloadJobId(row.get("id")),
+        chapter_id: ChapterId(row.get("chapter_id")),
+        manga_id: MangaId(row.get("manga_id")),
+        manga_title: row.get("manga_title"),
+        chapter_title: row.get("chapter_title"),
+        priority: row.get("priority"),
+        state: DownloadState::from_db(&state_raw),
+        pages_total,
+        pages_done,
+        retry_count,
+        last_error: row.get("last_error"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+/// Sanitizes arbitrary user search input into safe FTS5 prefix tokens (`"one"* "punch"*`).
+fn build_safe_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .take(12)
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect();
+
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn map_sqlx_err(err: sqlx::Error) -> DomainError {
+    if let sqlx::Error::Database(ref db_err) = err
+        && db_err.is_unique_violation()
+    {
+        return DomainError::Conflict(db_err.message().to_owned());
+    }
+    let _ = ContentRating::Safe;
+    let _ = DriverKind::Local;
+    DomainError::Storage(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn split_wal_storage_preserves_progress_and_supports_fts_and_crash_recovery() {
+        let tmp = tempfile::tempdir();
+        assert!(tmp.is_ok());
+        let Ok(dir) = tmp else { return };
+
+        let db_res = SqliteStorage::open(&dir.path().join("test.sqlite"), 4).await;
+        assert!(db_res.is_ok());
+        let Ok(db) = db_res else { return };
+
+        let Ok(slug) = SourceSlug::parse("local") else {
+            return;
+        };
+        let src = SourceDescriptor {
+            numeric_id: slug.deterministic_numeric_id(),
+            slug,
+            driver_kind: DriverKind::Local,
+            name: "Local Manga".to_owned(),
+            lang: "multi".to_owned(),
+            version: 1,
+            base_url: None,
+            content_rating: ContentRating::Safe,
+            supports_latest: true,
+        };
+        assert!(db.upsert_source(&src).await.is_ok());
+
+        // Create default category
+        let cat = db
+            .create_category(&CreateCategory {
+                name: "Favorites".to_owned(),
+                is_default: true,
+                include_update: true,
+                auto_download: false,
+            })
+            .await;
+        assert!(cat.is_ok());
+
+        // Upsert manga into library -> should auto-bind default category and populate FTS5
+        let manga_res = db
+            .upsert_manga(
+                &src,
+                &MangaDetails {
+                    source_key: "ferris-quest".to_owned(),
+                    title: "Ferris the Crab: Safe Concurrency".to_owned(),
+                    author: Some("Graydon".to_owned()),
+                    artist: None,
+                    description: Some("Zero-cost abstractions adventure".to_owned()),
+                    genres: vec!["Adventure".to_owned(), "Systems".to_owned()],
+                    status: PublicationStatus::Ongoing,
+                    cover_url: None,
+                },
+                true,
+            )
+            .await;
+        assert!(manga_res.is_ok());
+        let Ok(manga) = manga_res else { return };
+        assert_eq!(manga.category_ids.len(), 1);
+
+        // FTS5 search with punctuation/operators must not error and must match
+        let found = db
+            .list_mangas(&MangaFilter {
+                in_library: Some(true),
+                query: Some("Ferris: \"Concurrency\" * -".to_owned()),
+                ..MangaFilter::default()
+            })
+            .await;
+        assert_eq!(found.map(|v| v.len()).ok(), Some(1));
+
+        // Sync chapters, mark progress, then re-sync chapters and verify progress is preserved!
+        let chapters_res = db
+            .sync_chapters(
+                manga.id,
+                &[RemoteChapter {
+                    source_key: "ch-1".to_owned(),
+                    url: None,
+                    title: "Chapter 1".to_owned(),
+                    chapter_number: Some(1.0),
+                    volume_number: Some(1.0),
+                    scanlator: Some("Rustaceans".to_owned()),
+                    uploaded_at: Some(1_700_000_000),
+                }],
+            )
+            .await;
+        assert!(chapters_res.is_ok());
+        let Ok(chapters) = chapters_res else { return };
+        assert_eq!(chapters.len(), 1);
+        let ch_id = chapters[0].id;
+
+        let patched = db
+            .patch_chapter(
+                ch_id,
+                &ChapterPatch {
+                    is_read: Some(true),
+                    last_page_read: Some(15),
+                    is_bookmarked: Some(true),
+                },
+            )
+            .await;
+        assert!(patched.is_ok());
+
+        // Re-sync with updated title -> read & bookmark progress MUST survive
+        let resynced = db
+            .sync_chapters(
+                manga.id,
+                &[RemoteChapter {
+                    source_key: "ch-1".to_owned(),
+                    url: None,
+                    title: "Chapter 1 (Remastered)".to_owned(),
+                    chapter_number: Some(1.0),
+                    volume_number: Some(1.0),
+                    scanlator: Some("Rustaceans".to_owned()),
+                    uploaded_at: Some(1_700_000_000),
+                }],
+            )
+            .await;
+        assert!(resynced.is_ok());
+        if let Ok(list) = resynced {
+            assert_eq!(list[0].title, "Chapter 1 (Remastered)");
+            assert!(list[0].is_read);
+            assert_eq!(list[0].last_page_read, 15);
+            assert!(list[0].is_bookmarked);
+        }
+
+        // Enqueue, claim, simulate crash, and recover
+        assert!(db.enqueue_downloads(&[ch_id]).await.is_ok());
+        let claimed = db.claim_next_download_job().await;
+        assert!(claimed.as_ref().is_ok_and(Option::is_some));
+        assert_eq!(db.recover_interrupted_downloads().await.ok(), Some(1));
+    }
+}

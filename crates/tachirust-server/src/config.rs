@@ -1,0 +1,188 @@
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use tachirust_domain::{DomainError, DomainResult};
+
+pub(crate) enum CliAction {
+    PrintHelp,
+    PrintVersion,
+    Run(AppConfig),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct AppConfig {
+    pub(crate) server: ServerSection,
+    pub(crate) auth: AuthSection,
+    pub(crate) storage: StorageSection,
+    pub(crate) network: NetworkSection,
+    pub(crate) downloads: DownloadsSection,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(crate) struct ServerSection {
+    pub(crate) bind_addr: String,
+    pub(crate) data_dir: String,
+    pub(crate) log_level: String,
+}
+
+impl Default for ServerSection {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:4567".to_owned(),
+            data_dir: "./data".to_owned(),
+            log_level: "info".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct AuthSection {
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(crate) struct StorageSection {
+    pub(crate) sqlite_read_connections: u32,
+    pub(crate) page_cache_max_mib: u64,
+}
+
+impl Default for StorageSection {
+    fn default() -> Self {
+        Self {
+            sqlite_read_connections: 8,
+            page_cache_max_mib: 512,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(crate) struct NetworkSection {
+    pub(crate) user_agent: String,
+    pub(crate) request_timeout_secs: u64,
+    pub(crate) min_host_interval_ms: u64,
+    pub(crate) allow_private_ips: bool,
+}
+
+impl Default for NetworkSection {
+    fn default() -> Self {
+        Self {
+            user_agent: format!("TachiRust/{}", env!("CARGO_PKG_VERSION")),
+            request_timeout_secs: 30,
+            min_host_interval_ms: 250,
+            allow_private_ips: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(crate) struct DownloadsSection {
+    pub(crate) concurrent_chapters: usize,
+    pub(crate) delete_after_read: bool,
+}
+
+impl Default for DownloadsSection {
+    fn default() -> Self {
+        Self {
+            concurrent_chapters: 2,
+            delete_after_read: false,
+        }
+    }
+}
+
+pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
+    let mut args = std::env::args().skip(1);
+    let mut explicit_config_path: Option<PathBuf> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::PrintHelp),
+            "-V" | "--version" => return Ok(CliAction::PrintVersion),
+            "-c" | "--config" => {
+                let p = args.next().ok_or_else(|| {
+                    DomainError::Validation("missing file path after --config".to_owned())
+                })?;
+                explicit_config_path = Some(PathBuf::from(p));
+            }
+            other => {
+                return Err(DomainError::Validation(format!(
+                    "unrecognized CLI argument '{other}' (try --help)"
+                )));
+            }
+        }
+    }
+
+    if explicit_config_path.is_none()
+        && let Ok(env_cfg) = std::env::var("TACHIRUST_CONFIG")
+        && !env_cfg.trim().is_empty()
+    {
+        explicit_config_path = Some(PathBuf::from(env_cfg));
+    }
+
+    let mut cfg = match explicit_config_path {
+        Some(ref path) => load_toml_file(path)?,
+        None => {
+            let default_path = Path::new("config.toml");
+            if default_path.is_file() {
+                load_toml_file(default_path)?
+            } else {
+                AppConfig::default()
+            }
+        }
+    };
+
+    apply_env_overrides(&mut cfg)?;
+    Ok(CliAction::Run(cfg))
+}
+
+fn load_toml_file(path: &Path) -> DomainResult<AppConfig> {
+    let content = std::fs::read_to_string(path).map_err(|e| {
+        DomainError::Validation(format!("failed reading config '{}': {e}", path.display()))
+    })?;
+    toml::from_str(&content)
+        .map_err(|e| DomainError::Validation(format!("invalid TOML in '{}': {e}", path.display())))
+}
+
+fn apply_env_overrides(cfg: &mut AppConfig) -> DomainResult<()> {
+    if let Ok(v) = std::env::var("TACHIRUST_BIND_ADDR")
+        && !v.is_empty()
+    {
+        cfg.server.bind_addr = v;
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_DATA_DIR")
+        && !v.is_empty()
+    {
+        cfg.server.data_dir = v;
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_LOG_LEVEL")
+        && !v.is_empty()
+    {
+        cfg.server.log_level = v;
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_AUTH_USERNAME") {
+        cfg.auth.username = (!v.is_empty()).then_some(v);
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_AUTH_PASSWORD") {
+        cfg.auth.password = (!v.is_empty()).then_some(v);
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_CONCURRENT_DOWNLOADS")
+        && !v.is_empty()
+    {
+        cfg.downloads.concurrent_chapters = v.parse().map_err(|_| {
+            DomainError::Validation(format!("invalid TACHIRUST_CONCURRENT_DOWNLOADS='{v}'"))
+        })?;
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_ALLOW_PRIVATE_IPS")
+        && !v.is_empty()
+    {
+        cfg.network.allow_private_ips = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+    }
+    Ok(())
+}

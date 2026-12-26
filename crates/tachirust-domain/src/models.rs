@@ -1,0 +1,346 @@
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{CategoryId, ChapterId, DownloadJobId, MangaId, SourceNumericId, SourceSlug};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverKind {
+    Local,
+    Native,
+    Declarative,
+    WasmWit,
+    WasmAix,
+}
+
+impl DriverKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Native => "native",
+            Self::Declarative => "declarative",
+            Self::WasmWit => "wasm_wit",
+            Self::WasmAix => "wasm_aix",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "local" => Self::Local,
+            "declarative" => Self::Declarative,
+            "wasm_wit" => Self::WasmWit,
+            "wasm_aix" => Self::WasmAix,
+            _ => Self::Native,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentRating {
+    Safe = 0,
+    Suggestive = 1,
+    Nsfw = 2,
+}
+
+impl ContentRating {
+    #[must_use]
+    pub const fn from_i64(v: i64) -> Self {
+        match v {
+            1 => Self::Suggestive,
+            2 => Self::Nsfw,
+            _ => Self::Safe,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceDescriptor {
+    pub slug: SourceSlug,
+    pub numeric_id: SourceNumericId,
+    pub driver_kind: DriverKind,
+    pub name: String,
+    pub lang: String,
+    pub version: u32,
+    pub base_url: Option<String>,
+    pub content_rating: ContentRating,
+    pub supports_latest: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingKind {
+    Popular,
+    Latest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterValue {
+    pub id: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationStatus {
+    Unknown = 0,
+    Ongoing = 1,
+    Completed = 2,
+    Licensed = 3,
+    PublishingFinished = 4,
+    Cancelled = 5,
+    OnHiatus = 6,
+}
+
+impl PublicationStatus {
+    #[must_use]
+    pub const fn from_i64(v: i64) -> Self {
+        match v {
+            1 => Self::Ongoing,
+            2 => Self::Completed,
+            3 => Self::Licensed,
+            4 => Self::PublishingFinished,
+            5 => Self::Cancelled,
+            6 => Self::OnHiatus,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStrategy {
+    AlwaysUpdate = 0,
+    OnlyFetchOnce = 1,
+}
+
+impl UpdateStrategy {
+    #[must_use]
+    pub const fn from_i64(v: i64) -> Self {
+        match v {
+            1 => Self::OnlyFetchOnce,
+            _ => Self::AlwaysUpdate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MangaSummary {
+    pub source_key: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MangaPage {
+    pub entries: Vec<MangaSummary>,
+    pub has_next_page: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MangaDetails {
+    pub source_key: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub artist: Option<String>,
+    pub description: Option<String>,
+    pub genres: Vec<String>,
+    pub status: PublicationStatus,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manga {
+    pub id: MangaId,
+    pub source_slug: SourceSlug,
+    pub source_numeric_id: SourceNumericId,
+    pub source_key: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub artist: Option<String>,
+    pub description: Option<String>,
+    pub genres: Vec<String>,
+    pub status: PublicationStatus,
+    pub cover_url: Option<String>,
+    pub in_library: bool,
+    pub in_library_at: Option<i64>,
+    pub update_strategy: UpdateStrategy,
+    pub reader_flags: i64,
+    pub chapter_flags: i64,
+    pub details_initialized: bool,
+    pub chapters_last_fetched_at: Option<i64>,
+    pub updated_at: i64,
+    pub unread_count: i64,
+    pub downloaded_count: i64,
+    pub chapter_count: i64,
+    pub category_ids: Vec<CategoryId>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MangaFilter {
+    pub in_library: Option<bool>,
+    pub query: Option<String>,
+    pub category_id: Option<i64>,
+    pub unread_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MangaPatch {
+    pub in_library: Option<bool>,
+    pub update_strategy: Option<UpdateStrategy>,
+    pub reader_flags: Option<i64>,
+    pub chapter_flags: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteChapter {
+    pub source_key: String,
+    pub url: Option<String>,
+    pub title: String,
+    pub chapter_number: Option<f64>,
+    pub volume_number: Option<f64>,
+    pub scanlator: Option<String>,
+    pub uploaded_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Chapter {
+    pub id: ChapterId,
+    pub manga_id: MangaId,
+    pub source_key: String,
+    pub url: Option<String>,
+    pub title: String,
+    pub chapter_number: Option<f64>,
+    pub volume_number: Option<f64>,
+    pub source_order: i64,
+    pub scanlator: Option<String>,
+    pub uploaded_at: Option<i64>,
+    pub fetched_at: i64,
+    pub page_count: Option<u32>,
+    pub is_read: bool,
+    pub last_page_read: u32,
+    pub last_read_at: Option<i64>,
+    pub is_bookmarked: bool,
+    pub is_downloaded: bool,
+    pub archive_rel_path: Option<String>,
+    pub archive_size_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChapterPatch {
+    pub is_read: Option<bool>,
+    pub last_page_read: Option<u32>,
+    pub is_bookmarked: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Category {
+    pub id: CategoryId,
+    pub name: String,
+    pub sort_order: i64,
+    pub is_default: bool,
+    pub include_update: bool,
+    pub auto_download: bool,
+    pub manga_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCategory {
+    pub name: String,
+    pub is_default: bool,
+    pub include_update: bool,
+    pub auto_download: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CategoryPatch {
+    pub name: Option<String>,
+    pub sort_order: Option<i64>,
+    pub is_default: Option<bool>,
+    pub include_update: Option<bool>,
+    pub auto_download: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageRef {
+    pub index: u32,
+    /// Either a remote HTTP(S) URL or a local source relative locator.
+    pub locator: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageRequest {
+    pub locator: String,
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaPayload {
+    pub bytes: Bytes,
+    pub content_type: String,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    Queued,
+    Downloading,
+    Packaging,
+    Failed,
+}
+
+impl DownloadState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Downloading => "downloading",
+            Self::Packaging => "packaging",
+            Self::Failed => "failed",
+        }
+    }
+
+    #[must_use]
+    pub fn from_db(raw: &str) -> Self {
+        match raw {
+            "downloading" => Self::Downloading,
+            "packaging" => Self::Packaging,
+            "failed" => Self::Failed,
+            _ => Self::Queued,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadJob {
+    pub id: DownloadJobId,
+    pub chapter_id: ChapterId,
+    pub manga_id: MangaId,
+    pub manga_title: String,
+    pub chapter_title: String,
+    pub priority: i64,
+    pub state: DownloadState,
+    pub pages_total: Option<u32>,
+    pub pages_done: u32,
+    pub retry_count: u32,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerHealth {
+    pub status: &'static str,
+    pub version: &'static str,
+    pub registered_sources: usize,
+    pub library_mangas: i64,
+    pub queued_downloads: usize,
+    pub downloads_paused: bool,
+}
