@@ -177,6 +177,47 @@ impl AppEngine {
         self.sources.list()
     }
 
+    /// Resolves a source either by canonical slug (`native.mangadex`) or deterministic 63-bit numeric string (`"0"`).
+    pub fn find_source_descriptor(&self, id_or_slug: &str) -> DomainResult<SourceDescriptor> {
+        let all = self.sources.list()?;
+        if let Ok(num) = id_or_slug.parse::<i64>()
+            && let Some(found) = all.iter().find(|d| d.numeric_id.get() == num)
+        {
+            return Ok(found.clone());
+        }
+        all.into_iter()
+            .find(|d| d.slug.as_str() == id_or_slug)
+            .ok_or_else(|| DomainError::NotFound(format!("source '{id_or_slug}' not found")))
+    }
+
+    /// Browses or searches a source and persists catalog stub rows so legacy clients get integer `MangaId`s immediately.
+    pub async fn browse_and_persist_catalog(
+        &self,
+        id_or_slug: &str,
+        listing: Option<ListingKind>,
+        search_query: Option<&str>,
+        filters: &[FilterValue],
+        page: u32,
+    ) -> DomainResult<(Vec<Manga>, bool)> {
+        let desc = self.find_source_descriptor(id_or_slug)?;
+        let page_res = if let Some(kind) = listing {
+            self.source_listing(desc.slug.as_str(), kind, page).await?
+        } else {
+            self.source_search(
+                desc.slug.as_str(),
+                search_query.unwrap_or_default(),
+                filters,
+                page,
+            )
+            .await?
+        };
+        let persisted = self
+            .db
+            .upsert_catalog_summaries(&desc, &page_res.entries)
+            .await?;
+        Ok((persisted, page_res.has_next_page))
+    }
+
     pub async fn register_source(
         &self,
         source: Arc<dyn tachirust_domain::MangaSource>,

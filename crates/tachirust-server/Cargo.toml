@@ -15,8 +15,14 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["embedded-ui", "compat-suwayomi"]
+embedded-ui = ["tachirust-api/embedded-ui"]
+compat-suwayomi = ["dep:tachirust-compat-suwayomi"]
+
 [dependencies]
-tachirust-api.workspace = true
+tachirust-api = { workspace = true, default-features = false }
+tachirust-compat-suwayomi = { workspace = true, optional = true }
 tachirust-domain.workspace = true
 tachirust-engine.workspace = true
 tachirust-net.workspace = true

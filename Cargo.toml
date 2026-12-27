@@ -7,13 +7,14 @@ members = [
   "crates/tachirust-sources",
   "crates/tachirust-engine",
   "crates/tachirust-api",
+  "crates/tachirust-compat-suwayomi",
   "crates/tachirust-server",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 authors = ["Moreno Gummich <github@tacolove.de>"]
 repository = "https://github.com/moreno/tachirust"
@@ -35,9 +36,11 @@ tachirust-storage = { path = "crates/tachirust-storage" }
 tachirust-sources = { path = "crates/tachirust-sources" }
 tachirust-engine = { path = "crates/tachirust-engine" }
 tachirust-api = { path = "crates/tachirust-api" }
+tachirust-compat-suwayomi = { path = "crates/tachirust-compat-suwayomi" }
 
+async-graphql = "7.2"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "ws"] }
 base64 = "0.22"
 bytes = "1.9"
 futures-util = "0.3"

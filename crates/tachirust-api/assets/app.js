@@ -1,0 +1,762 @@
+(() => {
+  "use strict";
+
+  const state = {
+    tab: "library",
+    categories: [],
+    selectedCat: null,
+    sources: [],
+    browsePage: 1,
+    browseHasNext: false,
+    currentManga: null,
+    currentChapters: [],
+    downloadsPaused: false,
+    reader: {
+      chapter: null,
+      pages: [],
+      pageIndex: 0,
+      mode: localStorage.getItem("tr_reader_mode") || "webtoon",
+      fit: localStorage.getItem("tr_reader_fit") || "fit-width",
+      observer: null,
+    },
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === null || v === undefined) continue;
+      if (k === "className") node.className = v;
+      else if (k === "text") node.textContent = String(v);
+      else if (k.startsWith("on") && typeof v === "function") {
+        node.addEventListener(k.slice(2).toLowerCase(), v);
+      } else {
+        node.setAttribute(k, String(v));
+      }
+    }
+    for (const child of children) {
+      if (child === null || child === undefined) continue;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+
+  function toast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => t.classList.add("hidden"), 3200);
+  }
+
+  async function api(path, opts = {}) {
+    const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    if (opts.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(opts.json);
+    }
+    const resp = await fetch(path, Object.assign({}, opts, { headers }));
+    if (resp.status === 204) return null;
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.detail || data.title || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tab);
+    });
+    for (const name of ["library", "browse", "detail", "downloads", "plugins"]) {
+      $(`view-${name}`).classList.toggle("hidden", name !== tab);
+    }
+    if (tab === "library") loadLibrary();
+    if (tab === "browse") loadSourcesAndBrowse();
+    if (tab === "downloads") loadDownloads();
+    if (tab === "plugins") loadPluginsTab();
+  }
+
+  async function refreshHealth() {
+    try {
+      const h = await api("/api/v1/health");
+      $("health-badge").textContent = `v${h.version} • ${h.registered_sources} sources`;
+      $("nav-dl-count").textContent = String(h.queued_downloads);
+    } catch {
+      $("health-badge").textContent = "Offline";
+    }
+  }
+
+  // ---------------- LIBRARY ----------------
+  async function loadCategories() {
+    state.categories = await api("/api/v1/categories");
+    const bar = $("cat-bar");
+    bar.replaceChildren();
+    const mkChip = (id, label) =>
+      el("button", {
+        className: `chip ${state.selectedCat === id ? "active" : ""}`,
+        type: "button",
+        text: label,
+        onClick: () => {
+          state.selectedCat = id;
+          loadCategories();
+          loadLibrary();
+        },
+      });
+
+    bar.appendChild(mkChip(null, "All"));
+    for (const c of state.categories) {
+      bar.appendChild(mkChip(c.id, `${c.name} (${c.manga_count})`));
+    }
+    bar.appendChild(mkChip(0, "Uncategorized"));
+  }
+
+  async function loadLibrary() {
+    await loadCategories();
+    const params = new URLSearchParams({ in_library: "true" });
+    const q = $("lib-search").value.trim();
+    if (q) params.set("q", q);
+    if (state.selectedCat !== null) params.set("category_id", String(state.selectedCat));
+    if ($("lib-unread").checked) params.set("unread_only", "true");
+
+    const mangas = await api(`/api/v1/mangas?${params}`);
+    const grid = $("library-grid");
+    grid.replaceChildren();
+    if (mangas.length === 0) {
+      grid.appendChild(el("p", { className: "muted", text: "No library series matched. Browse sources to add manga!" }));
+      return;
+    }
+    for (const m of mangas) {
+      const cover = el("div", { className: "cover-wrap" });
+      if (m.cover_url) {
+        const img = el("img", { src: `/api/v1/mangas/${m.id}/cover`, loading: "lazy", alt: m.title });
+        img.addEventListener("error", () => img.replaceWith(el("div", { className: "cover-fallback", text: m.title })));
+        cover.appendChild(img);
+      } else {
+        cover.appendChild(el("div", { className: "cover-fallback", text: m.title }));
+      }
+      if (m.unread_count > 0) {
+        cover.appendChild(el("span", { className: "badge-top", text: `${m.unread_count} unread` }));
+      }
+      grid.appendChild(
+        el("article", { className: "manga-card", onClick: () => openMangaDetail(m.id) }, [
+          cover,
+          el("div", { className: "card-title", text: m.title }),
+        ])
+      );
+    }
+  }
+
+  // ---------------- BROWSE ----------------
+  async function loadSourcesAndBrowse() {
+    state.sources = await api("/api/v1/sources");
+    const sel = $("browse-source");
+    const prev = sel.value;
+    sel.replaceChildren();
+    for (const s of state.sources) {
+      sel.appendChild(el("option", { value: s.slug, text: `${s.name} [${s.lang}] (${s.driver_kind})` }));
+    }
+    if (prev && state.sources.some((s) => s.slug === prev)) sel.value = prev;
+    await runBrowse(1);
+  }
+
+  async function runBrowse(page) {
+    const slug = $("browse-source").value;
+    if (!slug) return;
+    state.browsePage = Math.max(1, page);
+    const mode = $("browse-mode").value;
+    const q = $("browse-query").value.trim();
+
+    let res;
+    if (mode === "search" || q) {
+      const p = new URLSearchParams({ q, page: String(state.browsePage) });
+      res = await api(`/api/v1/sources/${encodeURIComponent(slug)}/search?${p}`);
+    } else {
+      res = await api(`/api/v1/sources/${encodeURIComponent(slug)}/listings/${mode}?page=${state.browsePage}`);
+    }
+
+    state.browseHasNext = Boolean(res.has_next_page);
+    $("browse-page-label").textContent = `Page ${state.browsePage}`;
+    $("btn-page-prev").disabled = state.browsePage <= 1;
+    $("btn-page-next").disabled = !state.browseHasNext;
+
+    const grid = $("browse-grid");
+    grid.replaceChildren();
+    for (const item of res.entries) {
+      const cover = el("div", { className: "cover-wrap" });
+      if (item.cover_url && item.cover_url.startsWith("http")) {
+        cover.appendChild(el("img", { src: item.cover_url, loading: "lazy", referrerpolicy: "no-referrer" }));
+      } else {
+        cover.appendChild(el("div", { className: "cover-fallback", text: item.title }));
+      }
+      cover.appendChild(el("span", { className: "badge-top", text: "+ Import" }));
+      grid.appendChild(
+        el(
+          "article",
+          {
+            className: "manga-card",
+            onClick: async () => {
+              try {
+                toast(`Importing ${item.title}…`);
+                const m = await api(`/api/v1/sources/${encodeURIComponent(slug)}/import`, {
+                  method: "POST",
+                  json: { source_key: item.source_key, add_to_library: true },
+                });
+                openMangaDetail(m.id);
+              } catch (e) {
+                toast(`Import failed: ${e.message}`);
+              }
+            },
+          },
+          [cover, el("div", { className: "card-title", text: item.title })]
+        )
+      );
+    }
+  }
+
+  // ---------------- SERIES DETAIL ----------------
+  async function openMangaDetail(mangaId) {
+    for (const name of ["library", "browse", "downloads", "plugins"]) {
+      $(`view-${name}`).classList.add("hidden");
+    }
+    $("view-detail").classList.remove("hidden");
+
+    const [manga, chapters] = await Promise.all([
+      api(`/api/v1/mangas/${mangaId}`),
+      api(`/api/v1/mangas/${mangaId}/chapters`),
+    ]);
+    state.currentManga = manga;
+    state.currentChapters = chapters;
+
+    const hdr = $("detail-header");
+    hdr.replaceChildren();
+    const coverImg = manga.cover_url
+      ? el("img", { className: "detail-cover", src: `/api/v1/mangas/${manga.id}/cover`, alt: manga.title })
+      : el("div", { className: "detail-cover cover-fallback", text: manga.title });
+
+    const info = el("div", {}, [
+      el("h2", { style: "margin:0 0 6px", text: manga.title }),
+      el("div", {
+        className: "muted",
+        text: [manga.source_slug, manga.author, manga.status].filter(Boolean).join(" • "),
+      }),
+      el("p", { text: manga.description || "No description available." }),
+      el("div", { className: "chip-bar" }, (manga.genres || []).map((g) => el("span", { className: "pill", text: g }))),
+      el("div", { className: "detail-actions" }, [
+        el("button", {
+          className: `btn ${manga.in_library ? "secondary" : "primary"}`,
+          type: "button",
+          text: manga.in_library ? "Remove from Library" : "+ Add to Library",
+          onClick: async () => {
+            await api(`/api/v1/mangas/${manga.id}`, {
+              method: "PATCH",
+              json: { in_library: !manga.in_library },
+            });
+            openMangaDetail(manga.id);
+          },
+        }),
+        el("button", {
+          className: "btn secondary",
+          type: "button",
+          text: "Refresh Chapters",
+          onClick: async () => {
+            toast("Refreshing from source…");
+            await api(`/api/v1/mangas/${manga.id}/refresh`, { method: "POST" });
+            openMangaDetail(manga.id);
+          },
+        }),
+        el("button", {
+          className: "btn secondary",
+          type: "button",
+          text: "Download Unread",
+          onClick: async () => {
+            const unreadIds = chapters.filter((c) => !c.is_read && !c.is_downloaded).map((c) => c.id);
+            if (unreadIds.length === 0) return toast("All unread chapters already downloaded");
+            await api("/api/v1/downloads", { method: "POST", json: { chapter_ids: unreadIds } });
+            toast(`Queued ${unreadIds.length} chapter(s)`);
+            refreshHealth();
+          },
+        }),
+        el("button", {
+          className: "btn secondary",
+          type: "button",
+          text: "Mark All Read",
+          onClick: async () => {
+            await api("/api/v1/chapters/batch", {
+              method: "POST",
+              json: { chapter_ids: chapters.map((c) => c.id), is_read: true },
+            });
+            openMangaDetail(manga.id);
+          },
+        }),
+      ]),
+    ]);
+    hdr.append(coverImg, info);
+
+    const list = $("detail-chapters");
+    list.replaceChildren();
+    for (const ch of chapters) {
+      const metaParts = [];
+      if (ch.scanlator) metaParts.push(ch.scanlator);
+      if (ch.last_page_read > 0 && !ch.is_read) metaParts.push(`Page ${ch.last_page_read + 1}`);
+      if (ch.is_downloaded) metaParts.push("CBZ Ready");
+
+      list.appendChild(
+        el("div", { className: `chapter-row ${ch.is_read ? "read" : ""}` }, [
+          el("div", {}, [
+            el("div", { style: "font-weight:600", text: ch.title }),
+            el("div", { className: "muted", style: "font-size:12px", text: metaParts.join(" • ") }),
+          ]),
+          el("div", { className: "row-actions" }, [
+            el("button", {
+              className: "btn primary",
+              type: "button",
+              text: "Read",
+              onClick: () => openReader(ch),
+            }),
+            el("button", {
+              className: "btn secondary",
+              type: "button",
+              text: ch.is_read ? "Unread" : "Read ✓",
+              onClick: async () => {
+                await api(`/api/v1/chapters/${ch.id}`, {
+                  method: "PATCH",
+                  json: { is_read: !ch.is_read },
+                });
+                openMangaDetail(manga.id);
+              },
+            }),
+            ch.is_downloaded
+              ? el("button", {
+                  className: "btn danger",
+                  type: "button",
+                  text: "Delete CBZ",
+                  onClick: async () => {
+                    await api(`/api/v1/chapters/${ch.id}/download`, { method: "DELETE" });
+                    openMangaDetail(manga.id);
+                  },
+                })
+              : el("button", {
+                  className: "btn secondary",
+                  type: "button",
+                  text: "↓ CBZ",
+                  onClick: async () => {
+                    await api("/api/v1/downloads", { method: "POST", json: { chapter_ids: [ch.id] } });
+                    toast(`Queued ${ch.title}`);
+                    refreshHealth();
+                  },
+                }),
+          ]),
+        ])
+      );
+    }
+  }
+
+  // ---------------- READER ----------------
+  async function openReader(chapter) {
+    try {
+      const info = await api(`/api/v1/chapters/${chapter.id}/pages`);
+      state.reader.chapter = chapter;
+      state.reader.pages = info.pages;
+      state.reader.pageIndex = Math.min(chapter.last_page_read || 0, Math.max(0, info.pages.length - 1));
+
+      $("reader-mode").value = state.reader.mode;
+      $("reader-fit").value = state.reader.fit;
+      $("reader-title").textContent = `${state.currentManga ? state.currentManga.title + " — " : ""}${chapter.title}`;
+      $("reader-overlay").classList.remove("hidden");
+      renderReaderStage();
+    } catch (e) {
+      toast(`Failed loading pages: ${e.message}`);
+    }
+  }
+
+  function closeReader() {
+    if (state.reader.observer) {
+      state.reader.observer.disconnect();
+      state.reader.observer = null;
+    }
+    $("reader-overlay").classList.add("hidden");
+    if (state.currentManga) openMangaDetail(state.currentManga.id);
+  }
+
+  async function saveReaderProgress(idx) {
+    const ch = state.reader.chapter;
+    if (!ch || state.reader.pages.length === 0) return;
+    const isLast = idx + 1 >= state.reader.pages.length;
+    $("reader-page-indicator").textContent = `${idx + 1} / ${state.reader.pages.length}`;
+    await api(`/api/v1/chapters/${ch.id}`, {
+      method: "PATCH",
+      json: { last_page_read: idx, is_read: isLast ? true : undefined },
+    }).catch(() => {});
+  }
+
+  function renderReaderStage() {
+    if (state.reader.observer) {
+      state.reader.observer.disconnect();
+      state.reader.observer = null;
+    }
+    const stage = $("reader-stage");
+    stage.replaceChildren();
+    const { pages, mode, fit } = state.reader;
+    stage.classList.toggle("paged", mode !== "webtoon");
+
+    if (pages.length === 0) {
+      stage.appendChild(el("p", { className: "muted", text: "Chapter contains 0 pages." }));
+      return;
+    }
+
+    if (mode === "webtoon") {
+      state.reader.observer = new IntersectionObserver(
+        (entries) => {
+          for (const ent of entries) {
+            if (ent.isIntersecting) {
+              const idx = Number(ent.target.dataset.index || 0);
+              state.reader.pageIndex = idx;
+              saveReaderProgress(idx);
+            }
+          }
+        },
+        { root: stage, threshold: 0.45 }
+      );
+
+      for (const p of pages) {
+        const img = el("img", {
+          className: `reader-img ${fit}`,
+          src: p.url,
+          loading: "lazy",
+          "data-index": p.index,
+        });
+        stage.appendChild(img);
+        state.reader.observer.observe(img);
+      }
+      const target = stage.children[state.reader.pageIndex];
+      if (target) target.scrollIntoView();
+    } else {
+      const current = pages[state.reader.pageIndex];
+      const img = el("img", {
+        className: `reader-img ${fit}`,
+        src: current.url,
+        onClick: (ev) => {
+          const rect = stage.getBoundingClientRect();
+          const clickedRight = ev.clientX - rect.left >= rect.width / 2;
+          const forward = mode === "rtl" ? !clickedRight : clickedRight;
+          stepPage(forward ? 1 : -1);
+        },
+      });
+      stage.appendChild(img);
+      saveReaderProgress(state.reader.pageIndex);
+    }
+  }
+
+  function stepPage(delta) {
+    const next = state.reader.pageIndex + delta;
+    if (next < 0 || next >= state.reader.pages.length) return;
+    state.reader.pageIndex = next;
+    renderReaderStage();
+  }
+
+  function stepChapter(delta) {
+    if (!state.reader.chapter || state.currentChapters.length === 0) return;
+    // currentChapters is descending (newest first), so "Next Chapter" is idx - 1
+    const idx = state.currentChapters.findIndex((c) => c.id === state.reader.chapter.id);
+    const target = state.currentChapters[idx - delta];
+    if (target) openReader(target);
+    else toast("No more chapters in that direction");
+  }
+
+  // ---------------- DOWNLOADS & LIVE SSE ----------------
+  async function loadDownloads() {
+    const res = await api("/api/v1/downloads");
+    state.downloadsPaused = res.paused;
+    $("dl-state-pill").textContent = res.paused ? "Paused" : "Active";
+    $("btn-dl-toggle").textContent = res.paused ? "Resume Queue" : "Pause Queue";
+    $("nav-dl-count").textContent = String(res.jobs.length);
+
+    const list = $("downloads-list");
+    list.replaceChildren();
+    if (res.jobs.length === 0) {
+      list.appendChild(el("p", { className: "muted", text: "Download queue is empty." }));
+      return;
+    }
+    for (const j of res.jobs) {
+      const pct = j.pages_total ? Math.round((j.pages_done / j.pages_total) * 100) : 0;
+      list.appendChild(
+        el("div", { className: "list-row", id: `dl-job-${j.id}` }, [
+          el("div", {}, [
+            el("div", { style: "font-weight:600", text: `${j.manga_title} — ${j.chapter_title}` }),
+            el("div", {
+              className: "muted",
+              id: `dl-meta-${j.id}`,
+              text: `${j.state} • ${j.pages_done}/${j.pages_total || "?"} pages${j.last_error ? " • " + j.last_error : ""}`,
+            }),
+          ]),
+          el("div", { className: "row-actions" }, [
+            el("div", { className: "progress-track" }, [
+              el("div", { className: "progress-fill", id: `dl-bar-${j.id}`, style: `width:${pct}%` }),
+            ]),
+            j.state === "failed"
+              ? el("button", {
+                  className: "btn secondary",
+                  type: "button",
+                  text: "Retry",
+                  onClick: async () => {
+                    await api(`/api/v1/downloads/${j.id}/retry`, { method: "POST" });
+                    loadDownloads();
+                  },
+                })
+              : null,
+            el("button", {
+              className: "btn danger",
+              type: "button",
+              text: "Cancel",
+              onClick: async () => {
+                await api(`/api/v1/downloads/${j.id}`, { method: "DELETE" });
+                loadDownloads();
+              },
+            }),
+          ]),
+        ])
+      );
+    }
+  }
+
+  function startSseStream() {
+    if (typeof EventSource === "undefined") return;
+    const es = new EventSource("/api/v1/events");
+    es.addEventListener("download.progress", (ev) => {
+      const msg = JSON.parse(ev.data || "{}");
+      const d = msg.data || {};
+      const bar = $(`dl-bar-${d.job_id}`);
+      const meta = $(`dl-meta-${d.job_id}`);
+      if (bar && d.pages_total) bar.style.width = `${Math.round((d.pages_done / d.pages_total) * 100)}%`;
+      if (meta) meta.textContent = `downloading • ${d.pages_done}/${d.pages_total} pages`;
+    });
+    for (const evName of ["download.queued", "download.completed", "download.failed", "download.queue_state"]) {
+      es.addEventListener(evName, () => {
+        refreshHealth();
+        if (state.tab === "downloads") loadDownloads();
+      });
+    }
+  }
+
+  // ---------------- PLUGINS & OPDS ----------------
+  async function loadPluginsTab() {
+    $("opds-url-box").textContent = `${window.location.origin}/api/opds/v1.2`;
+    const [sources, repos] = await Promise.all([api("/api/v1/sources"), api("/api/v1/plugins/repos")]);
+
+    const srcList = $("installed-sources-list");
+    srcList.replaceChildren();
+    for (const s of sources) {
+      const removable = s.driver_kind !== "local" && s.driver_kind !== "native";
+      srcList.appendChild(
+        el("div", { className: "list-row" }, [
+          el("div", {}, [
+            el("div", { style: "font-weight:600", text: `${s.name} (${s.slug})` }),
+            el("div", { className: "muted", text: `${s.driver_kind} • v${s.version} • ID ${s.numeric_id}` }),
+          ]),
+          removable
+            ? el("button", {
+                className: "btn danger",
+                type: "button",
+                text: "Uninstall",
+                onClick: async () => {
+                  await api(`/api/v1/plugins/${encodeURIComponent(s.slug)}`, { method: "DELETE" });
+                  toast(`Uninstalled ${s.slug}`);
+                  loadPluginsTab();
+                  refreshHealth();
+                },
+              })
+            : el("span", { className: "pill", text: "Built-in" }),
+        ])
+      );
+    }
+
+    const rList = $("repos-list");
+    rList.replaceChildren();
+    for (const r of repos) {
+      rList.appendChild(
+        el("div", { className: "list-row" }, [
+          el("div", {}, [
+            el("div", { style: "font-weight:600", text: r.name }),
+            el("div", { className: "muted", text: r.url }),
+          ]),
+          el("button", {
+            className: "btn danger",
+            type: "button",
+            text: "Remove",
+            onClick: async () => {
+              await api("/api/v1/plugins/repos", { method: "DELETE", json: { url: r.url } });
+              loadPluginsTab();
+            },
+          }),
+        ])
+      );
+    }
+  }
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let binary = "";
+    for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary);
+  }
+
+  async function sha256Hex(buf) {
+    if (!window.crypto || !window.crypto.subtle) return undefined;
+    const hash = await window.crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(hash))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  // ---------------- WIRE EVENTS ----------------
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.addEventListener("click", () => switchTab(b.dataset.tab));
+  });
+  $("lib-search").addEventListener("input", () => loadLibrary());
+  $("lib-unread").addEventListener("change", () => loadLibrary());
+  $("btn-new-cat").addEventListener("click", async () => {
+    const name = window.prompt("New category name:");
+    if (!name || !name.trim()) return;
+    await api("/api/v1/categories", {
+      method: "POST",
+      json: { name: name.trim(), is_default: false, include_update: true, auto_download: false },
+    });
+    loadLibrary();
+  });
+
+  $("btn-browse-go").addEventListener("click", () => runBrowse(1));
+  $("btn-page-prev").addEventListener("click", () => runBrowse(state.browsePage - 1));
+  $("btn-page-next").addEventListener("click", () => runBrowse(state.browsePage + 1));
+  $("btn-detail-back").addEventListener("click", () => switchTab(state.tab));
+
+  $("btn-dl-toggle").addEventListener("click", async () => {
+    await api(state.downloadsPaused ? "/api/v1/downloads/resume" : "/api/v1/downloads/pause", {
+      method: "POST",
+    });
+    loadDownloads();
+  });
+
+  $("btn-upload-plugin").addEventListener("click", async () => {
+    const file = $("upload-file").files[0];
+    if (!file) return toast("Choose a .aix, .wasm, or .toml file first");
+    try {
+      const buf = await file.arrayBuffer();
+      const b64 = arrayBufferToBase64(buf);
+      const sha = await sha256Hex(buf);
+      const res = await api("/api/v1/plugins/install", {
+        method: "POST",
+        json: { driver_kind: $("upload-kind").value, package_base64: b64, sha256: sha },
+      });
+      toast(`Installed ${res.name} (${res.slug})`);
+      loadPluginsTab();
+      refreshHealth();
+    } catch (e) {
+      toast(`Install failed: ${e.message}`);
+    }
+  });
+
+  $("btn-add-madara").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/v1/plugins/declarative", {
+        method: "POST",
+        json: {
+          madara: {
+            slug: $("madara-slug").value.trim(),
+            name: $("madara-name").value.trim(),
+            base_url: $("madara-url").value.trim(),
+            lang: "en",
+          },
+        },
+      });
+      toast(`Installed ${res.name}`);
+      loadPluginsTab();
+      refreshHealth();
+    } catch (e) {
+      toast(`Madara install failed: ${e.message}`);
+    }
+  });
+
+  $("btn-add-repo").addEventListener("click", async () => {
+    try {
+      await api("/api/v1/plugins/repos", {
+        method: "POST",
+        json: { name: $("repo-name").value.trim(), url: $("repo-url").value.trim() },
+      });
+      $("repo-name").value = "";
+      $("repo-url").value = "";
+      loadPluginsTab();
+    } catch (e) {
+      toast(`Repo error: ${e.message}`);
+    }
+  });
+
+  $("btn-sync-catalog").addEventListener("click", async () => {
+    try {
+      const entries = await api("/api/v1/plugins/catalog");
+      const box = $("catalog-list");
+      box.replaceChildren();
+      for (const p of entries) {
+        box.appendChild(
+          el("div", { className: "list-row" }, [
+            el("div", {}, [
+              el("div", { style: "font-weight:600", text: `${p.name} [${p.lang}] v${p.version}` }),
+              el("div", { className: "muted", text: `${p.slug} • ${p.driver_kind}` }),
+            ]),
+            el("button", {
+              className: "btn primary",
+              type: "button",
+              text: p.installed_version ? `Update (v${p.installed_version})` : "Install",
+              onClick: async () => {
+                await api("/api/v1/plugins/install", {
+                  method: "POST",
+                  json: {
+                    driver_kind: p.driver_kind,
+                    download_url: p.download_url,
+                    sha256: p.sha256,
+                    repo_url: p.repo_url,
+                  },
+                });
+                toast(`Installed ${p.name}`);
+                loadPluginsTab();
+                refreshHealth();
+              },
+            }),
+          ])
+        );
+      }
+    } catch (e) {
+      toast(`Catalog sync failed: ${e.message}`);
+    }
+  });
+
+  $("btn-reader-close").addEventListener("click", closeReader);
+  $("reader-mode").addEventListener("change", (ev) => {
+    state.reader.mode = ev.target.value;
+    localStorage.setItem("tr_reader_mode", state.reader.mode);
+    renderReaderStage();
+  });
+  $("reader-fit").addEventListener("change", (ev) => {
+    state.reader.fit = ev.target.value;
+    localStorage.setItem("tr_reader_fit", state.reader.fit);
+    renderReaderStage();
+  });
+  $("btn-ch-prev").addEventListener("click", () => stepChapter(-1));
+  $("btn-ch-next").addEventListener("click", () => stepChapter(1));
+
+  window.addEventListener("keydown", (ev) => {
+    if ($("reader-overlay").classList.contains("hidden")) return;
+    if (ev.key === "Escape") closeReader();
+    else if (ev.key === "ArrowRight" && state.reader.mode !== "webtoon") {
+      stepPage(state.reader.mode === "rtl" ? -1 : 1);
+    } else if (ev.key === "ArrowLeft" && state.reader.mode !== "webtoon") {
+      stepPage(state.reader.mode === "rtl" ? 1 : -1);
+    }
+  });
+
+  refreshHealth();
+  loadLibrary();
+  startSseStream();
+})();

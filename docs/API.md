@@ -196,3 +196,15 @@ Deletes a chapter's downloaded `.cbz` archive from disk and clears `is_downloade
 | `GET /api/opds/v1.2/mangas/{id}` | Acquisition | Chapter entries with `.cbz` download + OPDS-PSE stream link |
 | `GET /api/opds/v1.2/chapters/{id}/cbz` | Binary | `application/vnd.comicbook+zip` download |
 | `GET /api/opds/v1.2/chapters/{id}/stream?page={n}` | Image | OPDS-PSE 0-based page stream (updates `last_page_read`) |
+
+---
+
+## 7. Embedded WebUI & Optional Suwayomi Compatibility Adapter
+
+### Embedded Lightweight WebUI (Feature `embedded-ui`)
+- `GET /` — Single-binary embedded SPA (`< 35 KB` uncompressed, zero external CDN dependencies) providing Library search, Categories, Catalog Browse, 3-mode Reader (Vertical Webtoon, Paged LTR, Manga RTL), live SSE Download Queue, and `.wasm`/`.aix`/Madara Plugin Installer.
+
+### Optional Suwayomi Compatibility Layer (Crate `tachirust-compat-suwayomi`, Feature `compat-suwayomi`)
+- `POST /api/graphql` — GraphQL queries & mutations (`aboutServer`, `mangas`, `manga`, `chapters`, `categories`, `sources`, `extensions`, `downloadStatus`, `fetchSourceManga`, `fetchMangaAndChapters`, `fetchChapterPages`, `updateManga`, `updateChapter`, `updateChapters`, `createCategory`, `enqueueChapterDownloads`, `startDownloader`, `stopDownloader`).
+- `GET /api/graphql` — Negotiates `graphql-transport-ws` / `graphql-ws` WebSocket subscriptions (`downloadChanged`, `downloadStatusChanged`), or serves interactive GraphiQL IDE in browsers.
+- `GET /api/v1/settings/about`, `GET /api/v1/manga/{id}/thumbnail`, `GET /api/v1/manga/{mangaId}/chapter/{chapterIndex}/page/{page}` — Legacy media and server info compatibility routes.

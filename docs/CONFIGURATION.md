@@ -20,6 +20,12 @@ data_dir = "./data"
 # Structured log filter (error, warn, info, debug, trace, or per-crate e.g. "info,tachirust_engine=debug").
 log_level = "info"
 
+# Serve the built-in zero-dependency lightweight WebUI at `/`.
+enable_embedded_ui = true
+
+# Enable `/api/graphql` (HTTP + WebSocket subscriptions) and legacy singular `/api/v1/manga/*` routes.
+enable_suwayomi_compat = true
+
 [auth]
 # Optional HTTP Basic authentication protecting both /api/v1/* and /api/opds/v1.2/*.
 # Leave omitted or empty to disable authentication on localhost.
@@ -78,6 +84,8 @@ epoch_deadline_secs = 20
 | `TACHIRUST_AUTH_PASSWORD` | `auth.password` | `s3cr3t-p4ssw0rd` |
 | `TACHIRUST_CONCURRENT_DOWNLOADS` | `downloads.concurrent_chapters` | `3` |
 | `TACHIRUST_ALLOW_PRIVATE_IPS` | `network.allow_private_ips` | `false` |
+| `TACHIRUST_ENABLE_EMBEDDED_UI` | `server.enable_embedded_ui` | `true` |
+| `TACHIRUST_ENABLE_SUWAYOMI_COMPAT` | `server.enable_suwayomi_compat` | `true` |
 
 ---
 

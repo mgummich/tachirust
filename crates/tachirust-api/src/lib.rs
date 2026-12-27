@@ -1,9 +1,12 @@
-//! Clean Core HTTP Transport (`tachirust-api`): REST v1, Server-Sent Events, OPDS 1.2 + OPDS-PSE, and Basic Auth.
+//! Clean Core HTTP Transport (`tachirust-api`): REST v1, Server-Sent Events, OPDS 1.2 + OPDS-PSE,
+//! Basic Auth, and optional embedded lightweight WebUI (`embedded-ui`).
 
 pub mod auth;
 pub mod error;
 pub mod opds;
 pub mod rest;
+#[cfg(feature = "embedded-ui")]
+pub mod webui;
 
 use std::sync::Arc;
 
@@ -24,19 +27,39 @@ pub struct ApiState {
 }
 
 pub fn build_router(engine: Arc<AppEngine>, auth: Option<BasicAuthCredentials>) -> Router {
+    build_router_with_extra(engine, auth, true, Router::new())
+}
+
+pub fn build_router_with_extra(
+    engine: Arc<AppEngine>,
+    auth: Option<BasicAuthCredentials>,
+    enable_embedded_ui: bool,
+    extra_protected_routes: Router,
+) -> Router {
     let state = ApiState {
         engine,
         auth: auth.map(Arc::new),
     };
 
-    Router::new()
+    let app = Router::new()
         .nest("/api/v1", rest::router())
-        .nest("/api/opds/v1.2", opds::router())
+        .nest("/api/opds/v1.2", opds::router());
+
+    #[cfg(feature = "embedded-ui")]
+    let app = if enable_embedded_ui {
+        app.merge(webui::router())
+    } else {
+        app
+    };
+    #[cfg(not(feature = "embedded-ui"))]
+    let _ = enable_embedded_ui;
+
+    app.with_state(state.clone())
+        .merge(extra_protected_routes)
         .route_layer(middleware::from_fn_with_state(
-            state.clone(),
+            state,
             auth::require_basic_auth,
         ))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
-        .with_state(state)
 }

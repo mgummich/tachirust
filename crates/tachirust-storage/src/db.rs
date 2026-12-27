@@ -8,7 +8,7 @@ use sqlx::{Row, SqlitePool};
 use tachirust_domain::{
     Category, CategoryId, CategoryPatch, Chapter, ChapterId, ChapterPatch, ContentRating,
     CreateCategory, DomainError, DomainResult, DownloadJob, DownloadJobId, DownloadState,
-    DriverKind, Manga, MangaDetails, MangaFilter, MangaId, MangaPatch, PluginRepo,
+    DriverKind, Manga, MangaDetails, MangaFilter, MangaId, MangaPatch, MangaSummary, PluginRepo,
     PublicationStatus, RemoteChapter, SourceDescriptor, SourceNumericId, SourceSlug,
     UpdateStrategy,
 };
@@ -416,6 +416,60 @@ impl SqliteStorage {
         }
 
         self.get_manga_with_pool(&self.writer, id).await
+    }
+
+    /// Upserts lightweight catalog browse entries inside a single transaction without clobbering existing details or library flags.
+    pub async fn upsert_catalog_summaries(
+        &self,
+        source: &SourceDescriptor,
+        entries: &[MangaSummary],
+    ) -> DomainResult<Vec<Manga>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = unix_now();
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+        let mut ids = Vec::with_capacity(entries.len());
+
+        for item in entries {
+            sqlx::query(
+                "INSERT INTO mangas (
+                    source_slug, source_numeric_id, source_key, title, cover_url,
+                    in_library, details_initialized, updated_at
+                 )
+                 VALUES (?, ?, ?, ?, ?, 0, 0, ?)
+                 ON CONFLICT(source_numeric_id, source_key) DO UPDATE SET
+                    source_slug = excluded.source_slug,
+                    title = CASE WHEN mangas.details_initialized = 1 THEN mangas.title ELSE excluded.title END,
+                    cover_url = COALESCE(mangas.cover_url, excluded.cover_url)",
+            )
+            .bind(source.slug.as_str())
+            .bind(source.numeric_id.get())
+            .bind(&item.source_key)
+            .bind(&item.title)
+            .bind(&item.cover_url)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+            let r =
+                sqlx::query("SELECT id FROM mangas WHERE source_numeric_id = ? AND source_key = ?")
+                    .bind(source.numeric_id.get())
+                    .bind(&item.source_key)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            ids.push(MangaId(r.get("id")));
+        }
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.get_manga_with_pool(&self.writer, id).await?);
+        }
+        Ok(out)
     }
 
     pub async fn get_manga(&self, id: MangaId) -> DomainResult<Manga> {

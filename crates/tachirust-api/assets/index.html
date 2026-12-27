@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TachiRust</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+  <div id="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">TR</span>
+        <div>
+          <div class="brand-title">TachiRust</div>
+          <div class="brand-sub" id="health-badge">Connecting…</div>
+        </div>
+      </div>
+      <nav class="nav-list">
+        <button class="nav-btn active" data-tab="library" type="button">Library</button>
+        <button class="nav-btn" data-tab="browse" type="button">Browse Sources</button>
+        <button class="nav-btn" data-tab="downloads" type="button">
+          Downloads <span class="pill" id="nav-dl-count">0</span>
+        </button>
+        <button class="nav-btn" data-tab="plugins" type="button">Plugins &amp; OPDS</button>
+      </nav>
+    </aside>
+
+    <main class="main-area">
+      <!-- LIBRARY VIEW -->
+      <section id="view-library" class="view">
+        <header class="toolbar">
+          <input id="lib-search" class="input" type="search" placeholder="Search library (FTS5)…" />
+          <label class="chk-label">
+            <input id="lib-unread" type="checkbox" />
+            <span>Unread only</span>
+          </label>
+          <button id="btn-new-cat" class="btn secondary" type="button">+ Category</button>
+        </header>
+        <div id="cat-bar" class="chip-bar"></div>
+        <div id="library-grid" class="manga-grid"></div>
+      </section>
+
+      <!-- BROWSE VIEW -->
+      <section id="view-browse" class="view hidden">
+        <header class="toolbar">
+          <select id="browse-source" class="select"></select>
+          <select id="browse-mode" class="select">
+            <option value="popular">Popular</option>
+            <option value="latest">Latest</option>
+            <option value="search">Search</option>
+          </select>
+          <input id="browse-query" class="input" type="search" placeholder="Search catalog…" />
+          <button id="btn-browse-go" class="btn primary" type="button">Fetch</button>
+        </header>
+        <div id="browse-grid" class="manga-grid"></div>
+        <footer class="pager">
+          <button id="btn-page-prev" class="btn secondary" type="button">Previous</button>
+          <span id="browse-page-label">Page 1</span>
+          <button id="btn-page-next" class="btn secondary" type="button">Next</button>
+        </footer>
+      </section>
+
+      <!-- SERIES DETAIL VIEW -->
+      <section id="view-detail" class="view hidden">
+        <div class="detail-top">
+          <button id="btn-detail-back" class="btn secondary" type="button">← Back</button>
+        </div>
+        <div id="detail-header" class="detail-card"></div>
+        <div id="detail-chapters" class="chapter-list"></div>
+      </section>
+
+      <!-- DOWNLOADS VIEW -->
+      <section id="view-downloads" class="view hidden">
+        <header class="toolbar">
+          <h2 class="section-title">Download Queue</h2>
+          <span id="dl-state-pill" class="pill">Active</span>
+          <div class="spacer"></div>
+          <button id="btn-dl-toggle" class="btn secondary" type="button">Pause Queue</button>
+        </header>
+        <div id="downloads-list" class="stack-list"></div>
+      </section>
+
+      <!-- PLUGINS & OPDS VIEW -->
+      <section id="view-plugins" class="view hidden">
+        <div class="panel-grid">
+          <div class="card">
+            <h3>OPDS 1.2 &amp; OPDS-PSE Feed</h3>
+            <p class="muted">Connect KOReader, Panels, or any OPDS-PSE reader for on-demand page streaming:</p>
+            <code id="opds-url-box" class="code-box"></code>
+          </div>
+
+          <div class="card">
+            <h3>Upload Sandboxed Plugin (<code>.wasm</code> / Aidoku <code>.aix</code>)</h3>
+            <div class="form-row">
+              <select id="upload-kind" class="select">
+                <option value="wasm_aix">Aidoku Package (.aix)</option>
+                <option value="wasm_wit">TachiRust Native (.wasm)</option>
+                <option value="declarative">Declarative Scraper (.toml)</option>
+              </select>
+              <input id="upload-file" class="input" type="file" accept=".aix,.wasm,.toml" />
+              <button id="btn-upload-plugin" class="btn primary" type="button">Hot-Install</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Quick-Add WordPress Madara Site</h3>
+            <div class="form-stack">
+              <input id="madara-slug" class="input" placeholder="Slug (e.g. decl.mysite)" />
+              <input id="madara-name" class="input" placeholder="Display Name" />
+              <input id="madara-url" class="input" placeholder="Base URL (https://…)" />
+              <button id="btn-add-madara" class="btn primary" type="button">Install Madara Source</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Plugin Repositories</h3>
+            <div class="form-row">
+              <input id="repo-name" class="input" placeholder="Repo Name" />
+              <input id="repo-url" class="input" placeholder="Index JSON URL (https://…)" />
+              <button id="btn-add-repo" class="btn secondary" type="button">Add Repo</button>
+            </div>
+            <div id="repos-list" class="stack-list compact"></div>
+            <button id="btn-sync-catalog" class="btn secondary" type="button">Refresh Remote Catalog</button>
+            <div id="catalog-list" class="stack-list compact"></div>
+          </div>
+
+          <div class="card full-span">
+            <h3>Installed Sources</h3>
+            <div id="installed-sources-list" class="stack-list compact"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- FULLSCREEN READER OVERLAY -->
+  <div id="reader-overlay" class="reader-overlay hidden">
+    <header class="reader-bar">
+      <button id="btn-reader-close" class="btn secondary" type="button">✕ Close</button>
+      <span id="reader-title" class="reader-title"></span>
+      <div class="spacer"></div>
+      <select id="reader-mode" class="select compact">
+        <option value="webtoon">Vertical Webtoon</option>
+        <option value="ltr">Single Page (LTR)</option>
+        <option value="rtl">Manga (RTL)</option>
+      </select>
+      <select id="reader-fit" class="select compact">
+        <option value="fit-width">Fit Width</option>
+        <option value="fit-height">Fit Height</option>
+        <option value="fit-orig">Original</option>
+      </select>
+      <span id="reader-page-indicator" class="pill">0 / 0</span>
+      <button id="btn-ch-prev" class="btn secondary" type="button">Prev Ch</button>
+      <button id="btn-ch-next" class="btn secondary" type="button">Next Ch</button>
+    </header>
+    <div id="reader-stage" class="reader-stage"></div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/assets/app.js"></script>
+</body>
+</html>

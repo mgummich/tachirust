@@ -27,6 +27,8 @@ pub(crate) struct ServerSection {
     pub(crate) bind_addr: String,
     pub(crate) data_dir: String,
     pub(crate) log_level: String,
+    pub(crate) enable_embedded_ui: bool,
+    pub(crate) enable_suwayomi_compat: bool,
 }
 
 impl Default for ServerSection {
@@ -35,6 +37,8 @@ impl Default for ServerSection {
             bind_addr: "127.0.0.1:4567".to_owned(),
             data_dir: "./data".to_owned(),
             log_level: "info".to_owned(),
+            enable_embedded_ui: true,
+            enable_suwayomi_compat: true,
         }
     }
 }
@@ -202,6 +206,16 @@ fn apply_env_overrides(cfg: &mut AppConfig) -> DomainResult<()> {
         && !v.is_empty()
     {
         cfg.network.allow_private_ips = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_ENABLE_EMBEDDED_UI")
+        && !v.is_empty()
+    {
+        cfg.server.enable_embedded_ui = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_ENABLE_SUWAYOMI_COMPAT")
+        && !v.is_empty()
+    {
+        cfg.server.enable_suwayomi_compat = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
     }
     Ok(())
 }

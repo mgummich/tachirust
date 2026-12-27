@@ -341,8 +341,35 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
     assert!(slugs.contains(&"wasm.hot".to_owned()));
     assert!(slugs.contains(&"decl.madara1".to_owned()));
 
-    // 8. Hot-uninstall `wasm.hot`
+    // 8. Verify Embedded Lightweight WebUI assets & Content-Security-Policy header
     let app2 = build_router(Arc::clone(&engine2), None);
+    for (route, expected_ct) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/assets/style.css", "text/css; charset=utf-8"),
+        ("/assets/app.js", "application/javascript; charset=utf-8"),
+        ("/favicon.svg", "image/svg+xml; charset=utf-8"),
+    ] {
+        if let Ok(ui_req) = Request::builder().uri(route).body(Body::empty()) {
+            let Ok(ui_resp) = app2.clone().oneshot(ui_req).await;
+            assert_eq!(ui_resp.status(), StatusCode::OK);
+            assert_eq!(
+                ui_resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_ct)
+            );
+            if route == "/" {
+                assert!(
+                    ui_resp
+                        .headers()
+                        .contains_key(header::CONTENT_SECURITY_POLICY)
+                );
+            }
+        }
+    }
+
+    // 9. Hot-uninstall `wasm.hot`
     if let Ok(del_wasm) = Request::builder()
         .method("DELETE")
         .uri("/api/v1/plugins/wasm.hot")

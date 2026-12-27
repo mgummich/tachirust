@@ -60,7 +60,7 @@ impl DiskPageCache {
             .map_err(|e| DomainError::Storage(format!("cache atomic rename failed: {e}")))?;
 
         let count = self.writes_since_sweep.fetch_add(1, Ordering::Relaxed) + 1;
-        if count % 32 == 0 {
+        if count.is_multiple_of(32) {
             let _ = self.enforce_quota().await;
         }
         Ok(())

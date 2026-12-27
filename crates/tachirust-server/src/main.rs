@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use tachirust_api::{BasicAuthCredentials, build_router};
+use tachirust_api::{BasicAuthCredentials, build_router_with_extra};
 use tachirust_domain::{DomainError, DomainResult};
 use tachirust_engine::{AppEngine, EngineConfig};
 use tachirust_net::{HardenedHttpClient, NetworkConfig};
@@ -118,7 +118,13 @@ async fn run() -> DomainResult<()> {
     )
     .await?;
 
-    let router = build_router(Arc::clone(&engine), basic_auth);
+    let compat_routes = build_optional_compat_router(&engine, cfg.server.enable_suwayomi_compat);
+    let router = build_router_with_extra(
+        Arc::clone(&engine),
+        basic_auth,
+        cfg.server.enable_embedded_ui,
+        compat_routes,
+    );
     let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
         DomainError::Network(format!("failed binding TCP listener on {bind_addr}: {e}"))
     })?;
@@ -127,8 +133,10 @@ async fn run() -> DomainResult<()> {
         version = env!("CARGO_PKG_VERSION"),
         %bind_addr,
         data_dir = %cfg.server.data_dir,
+        web_ui = %format!("http://{bind_addr}/"),
         rest_api = %format!("http://{bind_addr}/api/v1/health"),
         opds_feed = %format!("http://{bind_addr}/api/opds/v1.2"),
+        suwayomi_graphql = cfg.server.enable_suwayomi_compat && cfg!(feature = "compat-suwayomi"),
         "TachiRust server listening"
     );
 
@@ -168,4 +176,14 @@ async fn shutdown_signal() {
         () = ctrl_c => {}
         () = terminate => {}
     }
+}
+
+fn build_optional_compat_router(engine: &Arc<AppEngine>, enabled: bool) -> axum::Router {
+    #[cfg(feature = "compat-suwayomi")]
+    if enabled {
+        return tachirust_compat_suwayomi::build_compat_router(Arc::clone(engine));
+    }
+    #[cfg(not(feature = "compat-suwayomi"))]
+    let _ = (engine, enabled);
+    axum::Router::new()
 }

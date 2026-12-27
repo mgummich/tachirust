@@ -5,6 +5,8 @@
 bind_addr = "127.0.0.1:4567"
 data_dir = "./data"
 log_level = "info"
+enable_embedded_ui = true
+enable_suwayomi_compat = true
 
 [auth]
 # Uncomment to require HTTP Basic Auth across REST, SSE, and OPDS endpoints:

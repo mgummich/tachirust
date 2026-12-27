@@ -11,6 +11,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["embedded-ui"]
+embedded-ui = []
+
 [dependencies]
 tachirust-domain.workspace = true
 tachirust-engine.workspace = true

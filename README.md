@@ -32,7 +32,8 @@ Traditional self-hosted manga servers embed a full JVM + Android DEX translation
 | `crates/tachirust-storage` | Split SQLite WAL pools, FTS5 migrations, `ComicInfo.xml` codec, crash-atomic `.cbz` packager/extractor, LRU page cache |
 | `crates/tachirust-sources` | Thread-safe `SourceRegistry`, `LocalSource` (folders + `.cbz`), `MangaDexSource` (API v5), and WASM plugin boundary |
 | `crates/tachirust-engine` | Library & category orchestration, non-destructive chapter merge, unified page pipeline, persistent download worker, `EventBus` |
-| `crates/tachirust-api` | Axum REST v1 (RFC 9457 Problem Details), live SSE stream, OPDS 1.2 + OPDS-PSE v1.1 XML feeds, HTTP Basic Auth |
+| `crates/tachirust-api` | Axum REST v1 (RFC 9457 Problem Details), live SSE stream, OPDS 1.2 + OPDS-PSE v1.1 XML feeds, HTTP Basic Auth, and embedded lightweight WebUI (`embedded-ui`) |
+| `crates/tachirust-compat-suwayomi` | Optional clean-room Suwayomi GraphQL (`/api/graphql` + WebSocket subscriptions) & legacy media adapter (`compat-suwayomi`) |
 | `crates/tachirust-server` | Single-binary entrypoint, TOML + `TACHIRUST_*` environment config loader, structured `tracing`, graceful shutdown |
 
 ---
@@ -46,7 +47,7 @@ cargo build --release
 ./target/release/tachirust
 ```
 
-By default, TachiRust binds to `http://127.0.0.1:4567` and initializes its runtime directory at `./data`.
+By default, TachiRust binds to `http://127.0.0.1:4567` (serving the embedded lightweight WebUI at `/`, REST + SSE at `/api/v1/*`, OPDS-PSE at `/api/opds/v1.2`, and the optional Suwayomi-compatible GraphQL endpoint + GraphiQL IDE at `/api/graphql`) and initializes its runtime directory at `./data`.
 
 ### 2. Custom Configuration
 
