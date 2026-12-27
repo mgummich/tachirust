@@ -19,6 +19,7 @@
       </div>
       <nav class="nav-list">
         <button class="nav-btn active" data-tab="library" type="button">Library</button>
+        <button class="nav-btn" data-tab="history" type="button">History</button>
         <button class="nav-btn" data-tab="browse" type="button">Browse Sources</button>
         <button class="nav-btn" data-tab="downloads" type="button">
           Downloads <span class="pill" id="nav-dl-count">0</span>
@@ -32,6 +33,13 @@
       <section id="view-library" class="view">
         <header class="toolbar">
           <input id="lib-search" class="input" type="search" placeholder="Search library (FTS5)…" />
+          <select id="lib-sort" class="select">
+            <option value="title:false">Sort: Title (A–Z)</option>
+            <option value="unread_count:true">Sort: Unread Count</option>
+            <option value="last_read:true">Sort: Last Read</option>
+            <option value="latest_upload:true">Sort: Latest Upload</option>
+            <option value="date_added:true">Sort: Date Added</option>
+          </select>
           <label class="chk-label">
             <input id="lib-unread" type="checkbox" />
             <span>Unread only</span>
@@ -40,6 +48,14 @@
         </header>
         <div id="cat-bar" class="chip-bar"></div>
         <div id="library-grid" class="manga-grid"></div>
+      </section>
+
+      <!-- READING HISTORY VIEW -->
+      <section id="view-history" class="view hidden">
+        <header class="toolbar">
+          <h2 class="section-title">Continue Reading</h2>
+        </header>
+        <div id="history-list" class="stack-list"></div>
       </section>
 
       <!-- BROWSE VIEW -->
@@ -77,6 +93,7 @@
           <h2 class="section-title">Download Queue</h2>
           <span id="dl-state-pill" class="pill">Active</span>
           <div class="spacer"></div>
+          <button id="btn-dl-clear" class="btn danger" type="button">Clear Queue</button>
           <button id="btn-dl-toggle" class="btn secondary" type="button">Pause Queue</button>
         </header>
         <div id="downloads-list" class="stack-list"></div>

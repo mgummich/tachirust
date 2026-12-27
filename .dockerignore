@@ -1,0 +1,11 @@
+/target
+/data
+/.git
+/.github
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.cbz
+*.tachibk
+*.proto.gz
+.DS_Store

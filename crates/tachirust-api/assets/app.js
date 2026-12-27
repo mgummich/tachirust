@@ -70,10 +70,11 @@
     document.querySelectorAll(".nav-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tab);
     });
-    for (const name of ["library", "browse", "detail", "downloads", "plugins"]) {
+    for (const name of ["library", "history", "browse", "detail", "downloads", "plugins"]) {
       $(`view-${name}`).classList.toggle("hidden", name !== tab);
     }
     if (tab === "library") loadLibrary();
+    if (tab === "history") loadHistory();
     if (tab === "browse") loadSourcesAndBrowse();
     if (tab === "downloads") loadDownloads();
     if (tab === "plugins") loadPluginsTab();
@@ -120,6 +121,9 @@
     if (q) params.set("q", q);
     if (state.selectedCat !== null) params.set("category_id", String(state.selectedCat));
     if ($("lib-unread").checked) params.set("unread_only", "true");
+    const [sortBy, sortDesc] = ($("lib-sort").value || "title:false").split(":");
+    params.set("sort_by", sortBy);
+    params.set("sort_desc", sortDesc);
 
     const mangas = await api(`/api/v1/mangas?${params}`);
     const grid = $("library-grid");
@@ -130,7 +134,7 @@
     }
     for (const m of mangas) {
       const cover = el("div", { className: "cover-wrap" });
-      if (m.cover_url) {
+      if (m.cover_url || m.has_custom_cover) {
         const img = el("img", { src: `/api/v1/mangas/${m.id}/cover`, loading: "lazy", alt: m.title });
         img.addEventListener("error", () => img.replaceWith(el("div", { className: "cover-fallback", text: m.title })));
         cover.appendChild(img);
@@ -218,7 +222,7 @@
 
   // ---------------- SERIES DETAIL ----------------
   async function openMangaDetail(mangaId) {
-    for (const name of ["library", "browse", "downloads", "plugins"]) {
+    for (const name of ["library", "history", "browse", "downloads", "plugins"]) {
       $(`view-${name}`).classList.add("hidden");
     }
     $("view-detail").classList.remove("hidden");
@@ -640,10 +644,52 @@
   }
 
   // ---------------- WIRE EVENTS ----------------
+  async function loadHistory() {
+    const entries = await api("/api/v1/history?limit=50");
+    const box = $("history-list");
+    box.replaceChildren();
+    if (entries.length === 0) {
+      box.appendChild(el("p", { className: "muted", text: "No reading history yet." }));
+      return;
+    }
+    for (const h of entries) {
+      box.appendChild(
+        el("div", { className: "list-row" }, [
+          el("div", {}, [
+            el("div", { style: "font-weight:600", text: `${h.manga_title} — ${h.chapter_title}` }),
+            el("div", {
+              className: "muted",
+              text: `${h.is_read ? "Completed" : `Page ${h.last_page_read + 1}`}`,
+            }),
+          ]),
+          el("div", { className: "row-actions" }, [
+            el("button", {
+              className: "btn secondary",
+              type: "button",
+              text: "Series",
+              onClick: () => openMangaDetail(h.manga_id),
+            }),
+            el("button", {
+              className: "btn primary",
+              type: "button",
+              text: "Continue",
+              onClick: async () => {
+                await openMangaDetail(h.manga_id);
+                const ch = state.currentChapters.find((c) => c.id === h.chapter_id);
+                if (ch) openReader(ch);
+              },
+            }),
+          ]),
+        ])
+      );
+    }
+  }
+
   document.querySelectorAll(".nav-btn").forEach((b) => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
   $("lib-search").addEventListener("input", () => loadLibrary());
+  $("lib-sort").addEventListener("change", () => loadLibrary());
   $("lib-unread").addEventListener("change", () => loadLibrary());
   $("btn-new-cat").addEventListener("click", async () => {
     const name = window.prompt("New category name:");
@@ -665,6 +711,11 @@
       method: "POST",
     });
     loadDownloads();
+  });
+  $("btn-dl-clear").addEventListener("click", async () => {
+    await api("/api/v1/downloads", { method: "DELETE" });
+    loadDownloads();
+    refreshHealth();
   });
 
   $("btn-upload-plugin").addEventListener("click", async () => {

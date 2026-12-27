@@ -817,3 +817,55 @@ pub struct CreateBackupPayload {
     pub client_mutation_id: Option<String>,
     pub url: String,
 }
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateCategoryPatchInput {
+    pub name: Option<String>,
+    pub default: Option<bool>,
+    pub order: Option<i64>,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateCategoryInput {
+    pub client_mutation_id: Option<String>,
+    pub id: i32,
+    pub patch: UpdateCategoryPatchInput,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct DeleteCategoryInput {
+    pub client_mutation_id: Option<String>,
+    pub category_id: i32,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct DeleteCategoryPayload {
+    pub client_mutation_id: Option<String>,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateMangaCategoriesPatchInput {
+    pub add_to_categories: Option<Vec<i32>>,
+    pub remove_from_categories: Option<Vec<i32>>,
+    pub clear_categories: Option<bool>,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateMangaCategoriesInput {
+    pub client_mutation_id: Option<String>,
+    pub id: i32,
+    pub patch: UpdateMangaCategoriesPatchInput,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct DeleteDownloadedChapterInput {
+    pub client_mutation_id: Option<String>,
+    pub id: i32,
+}

@@ -95,6 +95,7 @@ async fn run() -> DomainResult<()> {
         min_host_interval: Duration::from_millis(cfg.network.min_host_interval_ms),
         allow_private_ips: cfg.network.allow_private_ips,
         flaresolverr_url: cfg.network.flaresolverr_url,
+        proxy_url: cfg.network.proxy_url,
     })?;
 
     let registry = SourceRegistry::new();

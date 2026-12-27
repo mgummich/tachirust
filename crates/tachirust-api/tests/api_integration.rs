@@ -532,6 +532,59 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
         assert_eq!(rest_resp.status(), StatusCode::OK);
     }
 
+    // 6b. Phase 5 checks: Prometheus metrics, Library sorting, Custom Cover override, History, and OPDS latest/continue
+    if let Ok(met_req) = Request::builder()
+        .uri("/api/v1/metrics")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+    {
+        let Ok(met_resp) = app.clone().oneshot(met_req).await;
+        assert_eq!(met_resp.status(), StatusCode::OK);
+        let m_bytes = met_resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        assert!(String::from_utf8_lossy(&m_bytes).contains("tachirust_library_mangas 1"));
+    }
+
+    if let Ok(cov_put) = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/mangas/1/cover")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(rgb_png.clone()))
+    {
+        let Ok(cov_resp) = app.clone().oneshot(cov_put).await;
+        assert_eq!(cov_resp.status(), StatusCode::OK);
+    }
+
+    for uri in [
+        "/api/v1/mangas?sort_by=unread_count&sort_desc=true",
+        "/api/v1/history?limit=10",
+        "/api/opds/v1.2/latest",
+        "/api/opds/v1.2/continue",
+    ] {
+        if let Ok(r) = Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, &bearer)
+            .body(Body::empty())
+        {
+            let Ok(resp) = app.clone().oneshot(r).await;
+            assert_eq!(resp.status(), StatusCode::OK, "failed route {uri}");
+        }
+    }
+
+    if let Ok(cov_del) = Request::builder()
+        .method("DELETE")
+        .uri("/api/v1/mangas/1/cover")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+    {
+        let Ok(cov_resp) = app.clone().oneshot(cov_del).await;
+        assert_eq!(cov_resp.status(), StatusCode::OK);
+    }
+
     // 7. Logout revokes Bearer token immediately -> subsequent call returns 401
     if let Ok(out_req) = Request::builder()
         .method("POST")

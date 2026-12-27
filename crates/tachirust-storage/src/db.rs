@@ -8,9 +8,9 @@ use sqlx::{Row, SqlitePool};
 use tachirust_domain::{
     Category, CategoryId, CategoryPatch, Chapter, ChapterId, ChapterPatch, ContentRating,
     CreateCategory, DomainError, DomainResult, DownloadJob, DownloadJobId, DownloadState,
-    DriverKind, Manga, MangaDetails, MangaFilter, MangaId, MangaPatch, MangaSummary, MangaTrack,
-    PluginRepo, PublicationStatus, RemoteChapter, SourceDescriptor, SourceNumericId, SourceSlug,
-    UpdateStrategy, UpsertMangaTrack,
+    DriverKind, Manga, MangaDetails, MangaFilter, MangaId, MangaPatch, MangaSortField,
+    MangaSummary, MangaTrack, PluginRepo, PublicationStatus, ReadingHistoryEntry, RemoteChapter,
+    SourceDescriptor, SourceNumericId, SourceSlug, UpdateStrategy, UpsertMangaTrack,
 };
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
@@ -551,7 +551,32 @@ impl SqliteStorage {
             );
         }
 
-        sql.push_str(" ORDER BY m.title COLLATE NOCASE ASC");
+        let dir = if filter.sort_desc { "DESC" } else { "ASC" };
+        match filter.sort_by.unwrap_or_default() {
+            MangaSortField::Title => {
+                sql.push_str(&format!(" ORDER BY m.title COLLATE NOCASE {dir}"));
+            }
+            MangaSortField::UnreadCount => {
+                sql.push_str(&format!(
+                    " ORDER BY unread_count {dir}, m.title COLLATE NOCASE ASC"
+                ));
+            }
+            MangaSortField::LastRead => {
+                sql.push_str(&format!(
+                    " ORDER BY (SELECT COALESCE(MAX(c.last_read_at), 0) FROM chapters c WHERE c.manga_id = m.id) {dir}, m.title COLLATE NOCASE ASC"
+                ));
+            }
+            MangaSortField::LatestUpload => {
+                sql.push_str(&format!(
+                    " ORDER BY (SELECT COALESCE(MAX(COALESCE(c.uploaded_at, c.fetched_at)), 0) FROM chapters c WHERE c.manga_id = m.id) {dir}, m.title COLLATE NOCASE ASC"
+                ));
+            }
+            MangaSortField::DateAdded => {
+                sql.push_str(&format!(
+                    " ORDER BY COALESCE(m.in_library_at, 0) {dir}, m.title COLLATE NOCASE ASC"
+                ));
+            }
+        }
 
         let mut q = sqlx::query(&sql);
         if let Some(in_lib) = filter.in_library {
@@ -632,6 +657,70 @@ impl SqliteStorage {
             .await
             .map_err(map_sqlx_err)?;
         Ok(row.get::<i64, _>("cnt"))
+    }
+
+    pub async fn set_custom_cover_path(
+        &self,
+        id: MangaId,
+        custom_path: Option<&str>,
+    ) -> DomainResult<Manga> {
+        let now = unix_now();
+        let res =
+            sqlx::query("UPDATE mangas SET custom_cover_path = ?, updated_at = ? WHERE id = ?")
+                .bind(custom_path)
+                .bind(now)
+                .bind(id.get())
+                .execute(&self.writer)
+                .await
+                .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound(format!("manga {id} not found")));
+        }
+        self.get_manga_with_pool(&self.writer, id).await
+    }
+
+    pub async fn get_custom_cover_path(&self, id: MangaId) -> DomainResult<Option<String>> {
+        let row = sqlx::query("SELECT custom_cover_path FROM mangas WHERE id = ?")
+            .bind(id.get())
+            .fetch_optional(&self.reader)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| DomainError::NotFound(format!("manga {id} not found")))?;
+        Ok(row.get::<Option<String>, _>("custom_cover_path"))
+    }
+
+    pub async fn list_reading_history(&self, limit: u32) -> DomainResult<Vec<ReadingHistoryEntry>> {
+        let rows = sqlx::query(
+            "SELECT c.id AS chapter_id, c.manga_id, m.title AS manga_title,
+                    c.title AS chapter_title, c.chapter_number, c.last_page_read,
+                    c.page_count, c.is_read, c.last_read_at
+             FROM chapters c
+             JOIN mangas m ON m.id = c.manga_id
+             WHERE c.last_read_at IS NOT NULL
+             ORDER BY c.last_read_at DESC, c.id DESC
+             LIMIT ?",
+        )
+        .bind(i64::from(limit.clamp(1, 500)))
+        .fetch_all(&self.reader)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ReadingHistoryEntry {
+                chapter_id: ChapterId(r.get("chapter_id")),
+                manga_id: MangaId(r.get("manga_id")),
+                manga_title: r.get("manga_title"),
+                chapter_title: r.get("chapter_title"),
+                chapter_number: r.get("chapter_number"),
+                last_page_read: u32::try_from(r.get::<i64, _>("last_page_read")).unwrap_or(0),
+                page_count: r
+                    .get::<Option<i64>, _>("page_count")
+                    .and_then(|v| u32::try_from(v).ok()),
+                is_read: r.get::<i64, _>("is_read") != 0,
+                last_read_at: r.get::<Option<i64>, _>("last_read_at").unwrap_or(0),
+            })
+            .collect())
     }
 
     // -------------------------------------------------------------------------
@@ -1257,6 +1346,46 @@ impl SqliteStorage {
         Ok(())
     }
 
+    pub async fn clear_download_queue(&self) -> DomainResult<u64> {
+        let res = sqlx::query("DELETE FROM download_jobs WHERE state IN ('queued', 'failed')")
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn reorder_download_job(
+        &self,
+        job_id: DownloadJobId,
+        new_priority: i64,
+    ) -> DomainResult<DownloadJob> {
+        let now = unix_now();
+        let res = sqlx::query("UPDATE download_jobs SET priority = ?, updated_at = ? WHERE id = ?")
+            .bind(new_priority)
+            .bind(now)
+            .bind(job_id.get())
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound(format!(
+                "download job {job_id} not found"
+            )));
+        }
+        let full = sqlx::query(
+            "SELECT dj.*, c.manga_id, c.title AS chapter_title, m.title AS manga_title
+             FROM download_jobs dj
+             JOIN chapters c ON c.id = dj.chapter_id
+             JOIN mangas m ON m.id = c.manga_id
+             WHERE dj.id = ?",
+        )
+        .bind(job_id.get())
+        .fetch_one(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(decode_download_job_row(&full))
+    }
+
     // -------------------------------------------------------------------------
     // Phase 4: Backup Helpers & External Tracker Persistence
     // -------------------------------------------------------------------------
@@ -1567,6 +1696,9 @@ fn decode_manga_row(
         genres,
         status: PublicationStatus::from_i64(row.get("status")),
         cover_url: row.get("cover_url"),
+        has_custom_cover: row
+            .get::<Option<String>, _>("custom_cover_path")
+            .is_some_and(|s| !s.is_empty()),
         in_library: row.get::<i64, _>("in_library") != 0,
         in_library_at: row.get("in_library_at"),
         update_strategy: UpdateStrategy::from_i64(row.get("update_strategy")),

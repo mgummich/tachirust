@@ -1,0 +1,33 @@
+[Unit]
+Description=TachiRust — Safe-Rust Manga Library, Downloader & OPDS-PSE Server
+Documentation=https://github.com/moreno/tachirust
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=tachirust
+ConfigurationDirectory=tachirust
+ExecStart=/usr/local/bin/tachirust
+Environment=TACHIRUST_BIND_ADDR=127.0.0.1:4567
+Environment=TACHIRUST_DATA_DIR=/var/lib/tachirust
+Environment=TACHIRUST_LOG_LEVEL=info
+Restart=on-failure
+RestartSec=3
+
+# Resource & Sandboxing Hardening
+MemoryMax=128M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

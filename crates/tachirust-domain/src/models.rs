@@ -166,6 +166,7 @@ pub struct Manga {
     pub genres: Vec<String>,
     pub status: PublicationStatus,
     pub cover_url: Option<String>,
+    pub has_custom_cover: bool,
     pub in_library: bool,
     pub in_library_at: Option<i64>,
     pub update_strategy: UpdateStrategy,
@@ -180,12 +181,26 @@ pub struct Manga {
     pub category_ids: Vec<CategoryId>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MangaSortField {
+    #[default]
+    Title,
+    UnreadCount,
+    LastRead,
+    LatestUpload,
+    DateAdded,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MangaFilter {
     pub in_library: Option<bool>,
     pub query: Option<String>,
     pub category_id: Option<i64>,
     pub unread_only: bool,
+    pub sort_by: Option<MangaSortField>,
+    #[serde(default)]
+    pub sort_desc: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -462,6 +477,19 @@ pub struct UpdaterStatus {
     pub completed: usize,
     pub new_chapters_found: usize,
     pub last_finished_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadingHistoryEntry {
+    pub chapter_id: ChapterId,
+    pub manga_id: MangaId,
+    pub manga_title: String,
+    pub chapter_title: String,
+    pub chapter_number: Option<f64>,
+    pub last_page_read: u32,
+    pub page_count: Option<u32>,
+    pub is_read: bool,
+    pub last_read_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

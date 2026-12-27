@@ -8,7 +8,7 @@ use axum::routing::get;
 use quick_xml::escape::escape;
 use serde::Deserialize;
 
-use tachirust_domain::{ChapterId, Manga, MangaFilter, MangaId};
+use tachirust_domain::{ChapterId, Manga, MangaFilter, MangaId, MangaSortField};
 
 use crate::rest::media_response;
 use crate::{ApiError, ApiState};
@@ -22,6 +22,8 @@ pub fn router() -> Router<ApiState> {
         .route("/opensearch.xml", get(opensearch_descriptor))
         .route("/library", get(library_feed))
         .route("/unread", get(unread_feed))
+        .route("/latest", get(latest_feed))
+        .route("/continue", get(continue_reading_feed))
         .route("/categories", get(categories_feed))
         .route("/categories/{id}", get(category_mangas_feed))
         .route("/mangas/{id}", get(manga_acquisition_feed))
@@ -48,6 +50,20 @@ async fn root_feed() -> Response {
         "Unread Series",
         "/api/opds/v1.2/unread",
         "Series with unread chapters remaining",
+    );
+    push_nav_entry(
+        &mut xml,
+        "urn:tachirust:opds:continue",
+        "Continue Reading",
+        "/api/opds/v1.2/continue",
+        "Recently read series ordered by last reading timestamp",
+    );
+    push_nav_entry(
+        &mut xml,
+        "urn:tachirust:opds:latest",
+        "Latest Updates",
+        "/api/opds/v1.2/latest",
+        "Library series ordered by latest chapter upload",
     );
     push_nav_entry(
         &mut xml,
@@ -115,6 +131,44 @@ async fn unread_feed(State(state): State<ApiState>) -> Result<Response, ApiError
         "urn:tachirust:opds:unread",
         "Unread Series",
         "/api/opds/v1.2/unread",
+        &mangas,
+    ))
+}
+
+async fn latest_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    let mangas = state
+        .engine
+        .list_mangas(&MangaFilter {
+            in_library: Some(true),
+            sort_by: Some(MangaSortField::LatestUpload),
+            sort_desc: true,
+            ..MangaFilter::default()
+        })
+        .await?;
+
+    Ok(render_manga_list_feed(
+        "urn:tachirust:opds:latest",
+        "Latest Updates",
+        "/api/opds/v1.2/latest",
+        &mangas,
+    ))
+}
+
+async fn continue_reading_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    let mangas = state
+        .engine
+        .list_mangas(&MangaFilter {
+            in_library: Some(true),
+            sort_by: Some(MangaSortField::LastRead),
+            sort_desc: true,
+            ..MangaFilter::default()
+        })
+        .await?;
+
+    Ok(render_manga_list_feed(
+        "urn:tachirust:opds:continue",
+        "Continue Reading",
+        "/api/opds/v1.2/continue",
         &mangas,
     ))
 }

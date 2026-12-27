@@ -18,6 +18,12 @@ All core JSON endpoints live under `/api/v1`. Errors follow **RFC 9457 Problem D
 ### `GET /api/v1/health`
 Returns server liveness, version, source count, library count, and download queue summary.
 
+### `GET /api/v1/metrics`
+Prometheus / OpenMetrics (`text/plain; version=0.0.4`) exposition endpoint exporting library, source, queue, and updater gauges.
+
+### `GET /api/v1/history?limit=50`
+Lists recently read chapters ordered by `last_read_at DESC` for Continue Reading views.
+
 ### `GET /api/v1/events`
 Server-Sent Events (`text/event-stream`) feed emitting real-time JSON events:
 - `library.updated` — `{ "manga_id": 1, "in_library": true }`
@@ -92,6 +98,8 @@ Query parameters:
 - `q` (SQLite FTS5 full-text search across title, author, artist, description, genres)
 - `category_id` (filter by category ID; `0` returns uncategorized library items)
 - `unread_only` (`true` | `false`)
+- `sort_by` (`title` | `unread_count` | `last_read` | `latest_upload` | `date_added`)
+- `sort_desc` (`true` | `false`)
 
 ### `GET /api/v1/mangas/{id}`
 Returns full manga record including `unread_count`, `downloaded_count`, `chapter_count`, and assigned `category_ids`.
@@ -107,8 +115,8 @@ Updates `in_library`, `reader_flags`, `chapter_flags`, or `update_strategy`.
 ### `POST /api/v1/mangas/{id}/refresh`
 Refreshes manga metadata and chapters from its upstream source non-destructively (preserving read/bookmark/download state).
 
-### `GET /api/v1/mangas/{id}/cover`
-Streams the manga cover image (custom override -> local cover -> cached upstream cover) with `ETag` caching.
+### `GET /api/v1/mangas/{id}/cover` | `PUT /api/v1/mangas/{id}/cover` | `DELETE /api/v1/mangas/{id}/cover`
+Streams the manga cover image (custom override -> local cover -> cached upstream cover) with `ETag` caching, uploads a custom magic-byte-verified cover override, or resets to the source cover.
 
 ### `GET /api/v1/categories` | `POST /api/v1/categories`
 Lists or creates library categories (`name`, `is_default`, `include_update`, `auto_download`).
@@ -213,6 +221,8 @@ Deletes a chapter's downloaded `.cbz` archive from disk and clears `is_downloade
 | `GET /api/opds/v1.2/categories` | Navigation | Categories navigation feed |
 | `GET /api/opds/v1.2/categories/{id}` | Navigation | Mangas in category (`0` = Uncategorized) |
 | `GET /api/opds/v1.2/unread` | Navigation | Library series with unread chapters |
+| `GET /api/opds/v1.2/continue` | Navigation | Continue Reading feed ordered by recent reading activity |
+| `GET /api/opds/v1.2/latest` | Navigation | Library series ordered by latest chapter upload |
 | `GET /api/opds/v1.2/mangas/{id}` | Acquisition | Chapter entries with `.cbz` download + OPDS-PSE stream link |
 | `GET /api/opds/v1.2/chapters/{id}/cbz` | Binary | `application/vnd.comicbook+zip` download |
 | `GET /api/opds/v1.2/chapters/{id}/stream?page={n}` | Image | OPDS-PSE 0-based page stream (updates `last_page_read`) |

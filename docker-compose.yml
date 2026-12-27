@@ -1,0 +1,33 @@
+services:
+  tachirust:
+    build: .
+    image: ghcr.io/moreno/tachirust:latest
+    container_name: tachirust
+    restart: unless-stopped
+    ports:
+      - "4567:4567"
+    environment:
+      TACHIRUST_BIND_ADDR: "0.0.0.0:4567"
+      TACHIRUST_DATA_DIR: "/data"
+      TACHIRUST_LOG_LEVEL: "info"
+      # Set credentials before exposing on LAN/WAN:
+      # TACHIRUST_AUTH_USERNAME: "reader"
+      # TACHIRUST_AUTH_PASSWORD: "change-me-strong-password"
+      # Uncomment when running with `--profile flaresolverr`:
+      # TACHIRUST_FLARESOLVERR_URL: "http://flaresolverr:8191/v1"
+    volumes:
+      - tachirust_data:/data
+    mem_limit: 128m
+    security_opt:
+      - no-new-privileges:true
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: tachirust-flaresolverr
+    profiles: ["flaresolverr"]
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: "info"
+
+volumes:
+  tachirust_data:

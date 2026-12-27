@@ -76,6 +76,7 @@ pub(crate) struct NetworkSection {
     pub(crate) min_host_interval_ms: u64,
     pub(crate) allow_private_ips: bool,
     pub(crate) flaresolverr_url: Option<String>,
+    pub(crate) proxy_url: Option<String>,
 }
 
 impl Default for NetworkSection {
@@ -86,6 +87,7 @@ impl Default for NetworkSection {
             min_host_interval_ms: 250,
             allow_private_ips: false,
             flaresolverr_url: None,
+            proxy_url: None,
         }
     }
 }
@@ -261,6 +263,9 @@ fn apply_env_overrides(cfg: &mut AppConfig) -> DomainResult<()> {
     }
     if let Ok(v) = std::env::var("TACHIRUST_FLARESOLVERR_URL") {
         cfg.network.flaresolverr_url = (!v.trim().is_empty()).then_some(v);
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_PROXY_URL") {
+        cfg.network.proxy_url = (!v.trim().is_empty()).then_some(v);
     }
     Ok(())
 }

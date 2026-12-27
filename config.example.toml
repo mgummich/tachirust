@@ -24,6 +24,8 @@ min_host_interval_ms = 250
 allow_private_ips = false
 # Optional FlareSolverr endpoint for Cloudflare 403/503 challenges:
 # flaresolverr_url = "http://127.0.0.1:8191/v1"
+# Optional outbound HTTP/HTTPS proxy:
+# proxy_url = "http://127.0.0.1:8888"
 
 [downloads]
 concurrent_chapters = 2

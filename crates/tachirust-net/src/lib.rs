@@ -35,6 +35,7 @@ pub struct NetworkConfig {
     pub min_host_interval: Duration,
     pub allow_private_ips: bool,
     pub flaresolverr_url: Option<String>,
+    pub proxy_url: Option<String>,
 }
 
 impl Default for NetworkConfig {
@@ -45,6 +46,7 @@ impl Default for NetworkConfig {
             min_host_interval: Duration::from_millis(250),
             allow_private_ips: false,
             flaresolverr_url: None,
+            proxy_url: None,
         }
     }
 }
@@ -72,7 +74,7 @@ impl HardenedHttpClient {
 
         let resolver = Arc::new(HardenedDnsResolver::new(allow_private));
 
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(cfg.user_agent)
             .timeout(cfg.request_timeout)
             .connect_timeout(Duration::from_secs(10))
@@ -80,7 +82,20 @@ impl HardenedHttpClient {
             .pool_idle_timeout(Duration::from_secs(30))
             .cookie_store(true)
             .redirect(redirect_policy)
-            .dns_resolver(resolver)
+            .dns_resolver(resolver);
+
+        if let Some(proxy_raw) = cfg
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let proxy = reqwest::Proxy::all(proxy_raw)
+                .map_err(|e| DomainError::Validation(format!("invalid network.proxy_url: {e}")))?;
+            builder = builder.proxy(proxy);
+        }
+
+        let client = builder
             .build()
             .map_err(|e| DomainError::Network(format!("failed to initialize HTTP client: {e}")))?;
 

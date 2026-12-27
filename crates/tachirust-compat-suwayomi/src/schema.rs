@@ -51,7 +51,7 @@ impl QueryRoot {
                 in_library: cond.in_library.or(Some(true)),
                 category_id: cond.category_id.map(i64::from),
                 query: cond.query,
-                unread_only: false,
+                ..MangaFilter::default()
             })
             .await
             .map_err(gql_err)?;
@@ -462,6 +462,117 @@ impl MutationRoot {
         Ok(CreateBackupPayload {
             client_mutation_id: input.and_then(|i| i.client_mutation_id),
             url: format!("/api/v1/backups/{}", info.filename),
+        })
+    }
+
+    async fn update_category(
+        &self,
+        ctx: &Context<'_>,
+        input: UpdateCategoryInput,
+    ) -> GqlResult<CreateCategoryPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let cat = engine
+            .patch_category(
+                tachirust_domain::CategoryId(i64::from(input.id)),
+                &tachirust_domain::CategoryPatch {
+                    name: input.patch.name,
+                    sort_order: input.patch.order,
+                    is_default: input.patch.default,
+                    include_update: None,
+                    auto_download: None,
+                },
+            )
+            .await
+            .map_err(gql_err)?;
+        Ok(CreateCategoryPayload {
+            client_mutation_id: input.client_mutation_id,
+            category: CategoryType::from(cat),
+        })
+    }
+
+    async fn delete_category(
+        &self,
+        ctx: &Context<'_>,
+        input: DeleteCategoryInput,
+    ) -> GqlResult<DeleteCategoryPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        engine
+            .delete_category(tachirust_domain::CategoryId(i64::from(input.category_id)))
+            .await
+            .map_err(gql_err)?;
+        Ok(DeleteCategoryPayload {
+            client_mutation_id: input.client_mutation_id,
+        })
+    }
+
+    async fn update_manga_categories(
+        &self,
+        ctx: &Context<'_>,
+        input: UpdateMangaCategoriesInput,
+    ) -> GqlResult<UpdateMangaPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let mid = MangaId(i64::from(input.id));
+        let current = engine.get_manga(mid).await.map_err(gql_err)?;
+
+        let mut set: Vec<tachirust_domain::CategoryId> =
+            if input.patch.clear_categories.unwrap_or(false) {
+                Vec::new()
+            } else {
+                current.category_ids
+            };
+
+        if let Some(rem) = input.patch.remove_from_categories {
+            let rem_ids: Vec<tachirust_domain::CategoryId> = rem
+                .into_iter()
+                .map(|c| tachirust_domain::CategoryId(i64::from(c)))
+                .collect();
+            set.retain(|c| !rem_ids.contains(c));
+        }
+        if let Some(add) = input.patch.add_to_categories {
+            for c in add {
+                let cid = tachirust_domain::CategoryId(i64::from(c));
+                if !set.contains(&cid) {
+                    set.push(cid);
+                }
+            }
+        }
+
+        let updated = engine
+            .set_manga_categories(mid, &set)
+            .await
+            .map_err(gql_err)?;
+        Ok(UpdateMangaPayload {
+            client_mutation_id: input.client_mutation_id,
+            manga: MangaType::from(updated),
+        })
+    }
+
+    async fn clear_downloader(
+        &self,
+        ctx: &Context<'_>,
+        input: Option<DownloaderControlInput>,
+    ) -> GqlResult<EnqueueChapterDownloadsPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let _ = engine.clear_downloads().await.map_err(gql_err)?;
+        Ok(EnqueueChapterDownloadsPayload {
+            client_mutation_id: input.and_then(|i| i.client_mutation_id),
+            download_status: current_download_status(engine).await?,
+        })
+    }
+
+    async fn delete_downloaded_chapter(
+        &self,
+        ctx: &Context<'_>,
+        input: DeleteDownloadedChapterInput,
+    ) -> GqlResult<UpdateChapterPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let ch = engine
+            .delete_chapter_download(ChapterId(i64::from(input.id)))
+            .await
+            .map_err(gql_err)?;
+        Ok(UpdateChapterPayload {
+            client_mutation_id: input.client_mutation_id,
+            chapter: ChapterType::from(ch),
         })
     }
 }

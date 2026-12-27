@@ -19,11 +19,12 @@ use tachirust_domain::{
     BackupFileInfo, BackupImportReport, Category, CategoryId, CategoryPatch, Chapter, ChapterId,
     ChapterPatch, CreateCategory, DomainError, DomainEvent, DomainResult, DownloadJob,
     DownloadJobId, DownloadState, FilterValue, ImageRequest, ImageTransform, ListingKind, Manga,
-    MangaFilter, MangaId, MangaPage, MangaPatch, MangaTrack, MediaPayload, PageRef, ServerHealth,
-    SourceDescriptor, TrackerAccountInfo, TrackerSearchItem, UpsertMangaTrack,
+    MangaFilter, MangaId, MangaPage, MangaPatch, MangaTrack, MediaPayload, PageRef,
+    ReadingHistoryEntry, ServerHealth, SourceDescriptor, TrackerAccountInfo, TrackerSearchItem,
+    UpsertMangaTrack,
 };
-use tachirust_net::HardenedHttpClient;
-use tachirust_net::media::extension_for_mime;
+use tachirust_net::media::{detect_image_mime, extension_for_mime};
+use tachirust_net::{HardenedHttpClient, compute_etag};
 use tachirust_sources::{SourceRegistry, WasmSandboxLimits, WasmSandboxRuntime};
 use tachirust_storage::archive::{count_cbz_pages, read_cbz_page};
 use tachirust_storage::{
@@ -82,6 +83,7 @@ pub struct AppEngine {
     archive: ArchiveManager,
     page_cache: DiskPageCache,
     cover_cache: DiskPageCache,
+    cover_cache_dir: PathBuf,
     pub(crate) sources: SourceRegistry,
     pub(crate) http: HardenedHttpClient,
     pub(crate) wasm_runtime: Arc<WasmSandboxRuntime>,
@@ -110,6 +112,7 @@ impl AppEngine {
         let db = SqliteStorage::open(&paths.db_file, cfg.sqlite_read_connections).await?;
         let archive = ArchiveManager::new(paths.downloads_dir).await?;
         let page_cache = DiskPageCache::new(paths.page_cache_dir, cfg.page_cache_max_mib).await?;
+        let cover_cache_dir = paths.cover_cache_dir.clone();
         let cover_cache = DiskPageCache::new(paths.cover_cache_dir, 128).await?;
         Self::ensure_plugin_subdirs(&paths.plugins_dir).await?;
         let wasm_runtime = WasmSandboxRuntime::new(cfg.wasm_limits)?;
@@ -145,6 +148,7 @@ impl AppEngine {
             archive,
             page_cache,
             cover_cache,
+            cover_cache_dir,
             sources,
             http,
             wasm_runtime,
@@ -415,6 +419,18 @@ impl AppEngine {
     }
 
     pub async fn get_manga_cover(&self, id: MangaId) -> DomainResult<MediaPayload> {
+        if let Ok(Some(custom_path)) = self.db.get_custom_cover_path(id).await
+            && let Ok(raw) = tokio::fs::read(&custom_path).await
+            && let Ok(mime) = detect_image_mime(&raw)
+        {
+            let etag = compute_etag(&raw);
+            return Ok(MediaPayload {
+                bytes: bytes::Bytes::from(raw),
+                content_type: mime.to_owned(),
+                etag,
+            });
+        }
+
         let manga = self.db.get_manga(id).await?;
         let cover_url = manga
             .cover_url
@@ -442,6 +458,47 @@ impl AppEngine {
         };
 
         Ok(payload)
+    }
+
+    pub async fn set_custom_manga_cover(
+        &self,
+        id: MangaId,
+        image_bytes: &[u8],
+    ) -> DomainResult<Manga> {
+        let _ = self.db.get_manga(id).await?;
+        let mime = detect_image_mime(image_bytes)?;
+        let ext = extension_for_mime(mime);
+        let final_path = self
+            .cover_cache_dir
+            .join(format!("custom_{}.{ext}", id.get()));
+        let tmp_path = self
+            .cover_cache_dir
+            .join(format!("custom_{}.{ext}.tmp", id.get()));
+
+        tokio::fs::write(&tmp_path, image_bytes)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed writing custom cover: {e}")))?;
+        tokio::fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed renaming custom cover: {e}")))?;
+
+        self.db
+            .set_custom_cover_path(id, Some(&final_path.to_string_lossy()))
+            .await
+    }
+
+    pub async fn clear_custom_manga_cover(&self, id: MangaId) -> DomainResult<Manga> {
+        if let Some(old_path) = self.db.get_custom_cover_path(id).await? {
+            let p = PathBuf::from(old_path);
+            if p.starts_with(&self.cover_cache_dir) && p.is_file() {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+        }
+        self.db.set_custom_cover_path(id, None).await
+    }
+
+    pub async fn list_reading_history(&self, limit: u32) -> DomainResult<Vec<ReadingHistoryEntry>> {
+        self.db.list_reading_history(limit).await
     }
 
     // -------------------------------------------------------------------------
@@ -884,6 +941,18 @@ impl AppEngine {
 
     pub async fn cancel_download(&self, job_id: DownloadJobId) -> DomainResult<()> {
         self.db.delete_download_job(job_id).await
+    }
+
+    pub async fn clear_downloads(&self) -> DomainResult<u64> {
+        self.db.clear_download_queue().await
+    }
+
+    pub async fn reorder_download(
+        &self,
+        job_id: DownloadJobId,
+        priority: i64,
+    ) -> DomainResult<DownloadJob> {
+        self.db.reorder_download_job(job_id, priority).await
     }
 
     pub async fn delete_chapter_download(&self, chapter_id: ChapterId) -> DomainResult<Chapter> {

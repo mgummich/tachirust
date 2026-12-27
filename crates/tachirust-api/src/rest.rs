@@ -16,9 +16,10 @@ use tokio_stream::wrappers::BroadcastStream;
 use tachirust_domain::{
     BackupFileInfo, BackupImportReport, Category, CategoryId, CategoryPatch, Chapter, ChapterId,
     ChapterPatch, CreateCategory, DomainError, DownloadJob, DownloadJobId, DriverKind,
-    ImageTransform, ListingKind, Manga, MangaFilter, MangaId, MangaPage, MangaPatch, MangaTrack,
-    MediaPayload, OutputImageFormat, PageRef, PluginRepo, RemotePluginEntry, ServerHealth,
-    SourceDescriptor, TrackerAccountInfo, TrackerSearchItem, UpdaterStatus, UpsertMangaTrack,
+    ImageTransform, ListingKind, Manga, MangaFilter, MangaId, MangaPage, MangaPatch,
+    MangaSortField, MangaTrack, MediaPayload, OutputImageFormat, PageRef, PluginRepo,
+    ReadingHistoryEntry, RemotePluginEntry, ServerHealth, SourceDescriptor, TrackerAccountInfo,
+    TrackerSearchItem, UpdaterStatus, UpsertMangaTrack,
 };
 
 use crate::auth::{SESSION_COOKIE_NAME, extract_session_cookie};
@@ -27,6 +28,8 @@ use crate::{ApiError, ApiState};
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/health", get(get_health))
+        .route("/metrics", get(get_prometheus_metrics))
+        .route("/history", get(get_reading_history))
         .route("/events", get(sse_events))
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
@@ -51,7 +54,12 @@ pub fn router() -> Router<ApiState> {
         .route("/mangas", get(list_mangas))
         .route("/mangas/{id}", get(get_manga).patch(patch_manga))
         .route("/mangas/{id}/refresh", post(refresh_manga))
-        .route("/mangas/{id}/cover", get(get_manga_cover))
+        .route(
+            "/mangas/{id}/cover",
+            get(get_manga_cover)
+                .put(upload_custom_manga_cover)
+                .delete(reset_custom_manga_cover),
+        )
         .route("/mangas/{id}/categories", put(set_manga_categories))
         .route("/mangas/{id}/chapters", get(list_chapters))
         .route(
@@ -72,10 +80,18 @@ pub fn router() -> Router<ApiState> {
             "/categories/{id}",
             patch(patch_category).delete(delete_category),
         )
-        .route("/downloads", get(list_downloads).post(enqueue_downloads))
+        .route(
+            "/downloads",
+            get(list_downloads)
+                .post(enqueue_downloads)
+                .delete(clear_downloads),
+        )
         .route("/downloads/pause", post(pause_downloads))
         .route("/downloads/resume", post(resume_downloads))
-        .route("/downloads/{job_id}", delete(cancel_download))
+        .route(
+            "/downloads/{job_id}",
+            patch(reorder_download).delete(cancel_download),
+        )
         .route("/downloads/{job_id}/retry", post(retry_download))
         .route("/updater/status", get(get_updater_status))
         .route("/updater/run", post(run_updater))
@@ -200,6 +216,9 @@ struct ListMangasQuery {
     category_id: Option<i64>,
     #[serde(default)]
     unread_only: bool,
+    sort_by: Option<MangaSortField>,
+    #[serde(default)]
+    sort_desc: bool,
 }
 
 async fn list_mangas(
@@ -211,6 +230,8 @@ async fn list_mangas(
         query: q.q,
         category_id: q.category_id,
         unread_only: q.unread_only,
+        sort_by: q.sort_by,
+        sort_desc: q.sort_desc,
     };
     Ok(Json(state.engine.list_mangas(&filter).await?))
 }
@@ -463,6 +484,123 @@ async fn cancel_download(
 ) -> Result<StatusCode, ApiError> {
     state.engine.cancel_download(DownloadJobId(job_id)).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize)]
+struct ClearedDownloadsDto {
+    removed: u64,
+}
+
+async fn clear_downloads(
+    State(state): State<ApiState>,
+) -> Result<Json<ClearedDownloadsDto>, ApiError> {
+    let removed = state.engine.clear_downloads().await?;
+    Ok(Json(ClearedDownloadsDto { removed }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ReorderDownloadBody {
+    priority: i64,
+}
+
+async fn reorder_download(
+    State(state): State<ApiState>,
+    Path(job_id): Path<i64>,
+    Json(body): Json<ReorderDownloadBody>,
+) -> Result<Json<DownloadJob>, ApiError> {
+    Ok(Json(
+        state
+            .engine
+            .reorder_download(DownloadJobId(job_id), body.priority)
+            .await?,
+    ))
+}
+
+async fn upload_custom_manga_cover(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> Result<Json<Manga>, ApiError> {
+    if body.len() > 16 * 1024 * 1024 {
+        return Err(ApiError(DomainError::Validation(
+            "custom cover exceeds 16 MiB limit".to_owned(),
+        )));
+    }
+    Ok(Json(
+        state
+            .engine
+            .set_custom_manga_cover(MangaId(id), &body)
+            .await?,
+    ))
+}
+
+async fn reset_custom_manga_cover(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Manga>, ApiError> {
+    Ok(Json(
+        state.engine.clear_custom_manga_cover(MangaId(id)).await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    #[serde(default = "default_history_limit")]
+    limit: u32,
+}
+
+const fn default_history_limit() -> u32 {
+    50
+}
+
+async fn get_reading_history(
+    State(state): State<ApiState>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<Vec<ReadingHistoryEntry>>, ApiError> {
+    Ok(Json(state.engine.list_reading_history(q.limit).await?))
+}
+
+async fn get_prometheus_metrics(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    let health = state.engine.health().await?;
+    let updater = state.engine.updater_status().await;
+
+    let body = format!(
+        "# HELP tachirust_info Static build metadata for TachiRust.\n\
+         # TYPE tachirust_info gauge\n\
+         tachirust_info{{version=\"{}\"}} 1\n\
+         # HELP tachirust_registered_sources Number of registered content sources.\n\
+         # TYPE tachirust_registered_sources gauge\n\
+         tachirust_registered_sources {}\n\
+         # HELP tachirust_library_mangas Number of series saved in library.\n\
+         # TYPE tachirust_library_mangas gauge\n\
+         tachirust_library_mangas {}\n\
+         # HELP tachirust_download_queue_jobs Number of queued, active, or failed download jobs.\n\
+         # TYPE tachirust_download_queue_jobs gauge\n\
+         tachirust_download_queue_jobs {}\n\
+         # HELP tachirust_downloads_paused Whether the download queue is paused (1) or running (0).\n\
+         # TYPE tachirust_downloads_paused gauge\n\
+         tachirust_downloads_paused {}\n\
+         # HELP tachirust_updater_running Whether a library refresh is currently running (1/0).\n\
+         # TYPE tachirust_updater_running gauge\n\
+         tachirust_updater_running {}\n\
+         # HELP tachirust_updater_last_finished_timestamp_seconds Unix timestamp of last completed library refresh.\n\
+         # TYPE tachirust_updater_last_finished_timestamp_seconds gauge\n\
+         tachirust_updater_last_finished_timestamp_seconds {}\n",
+        health.version,
+        health.registered_sources,
+        health.library_mangas,
+        health.queued_downloads,
+        u8::from(health.downloads_paused),
+        u8::from(updater.running),
+        updater.last_finished_at.unwrap_or(0),
+    );
+
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    Ok(resp)
 }
 
 async fn get_source_settings(

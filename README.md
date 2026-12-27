@@ -86,6 +86,8 @@ OPDS-PSE clients stream individual pages on demand without downloading full `.cb
 - [System Architecture](docs/ARCHITECTURE.md) — Multi-crate dependency DAG, SQLite WAL schema, sandboxing model, and failure-mode mitigations.
 - [REST, SSE & OPDS API Reference](docs/API.md) — Complete HTTP endpoint, payload, and OPDS-PSE reference.
 - [Configuration Guide](docs/CONFIGURATION.md) — `config.toml` keys, `TACHIRUST_*` environment overrides, and filesystem layout.
+- [Production Deployment Guide](docs/DEPLOYMENT.md) — Docker Compose, FlareSolverr sidecar, hardened `systemd`, TLS reverse proxies, and Prometheus metrics.
+- [Plugin & Scraper Authoring Guide](docs/PLUGIN_DEVELOPMENT.md) — Writing Declarative `.toml` scrapers, `.wasm` sources, Aidoku `.aix` packages, and repository indexes.
 - [Contributing & Clean-Room Rules](CONTRIBUTING.md) — Mandatory clean-room attestation and Rust coding standards.
 - [Security Policy](SECURITY.md) — SSRF, sandboxing, and vulnerability disclosure guidelines.
 
