@@ -358,6 +358,112 @@ pub struct RemotePluginEntry {
     pub installed_version: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputImageFormat {
+    Webp,
+    Jpeg,
+    Png,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageTransform {
+    pub max_width: Option<u32>,
+    pub format: Option<OutputImageFormat>,
+}
+
+impl ImageTransform {
+    #[must_use]
+    pub const fn is_identity(self) -> bool {
+        self.max_width.is_none() && self.format.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerAccountInfo {
+    pub tracker_id: String,
+    pub name: String,
+    pub sync_id: i32,
+    pub connected: bool,
+    pub username: Option<String>,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerSearchItem {
+    pub remote_id: String,
+    pub title: String,
+    pub total_chapters: i32,
+    pub status_label: Option<String>,
+    pub remote_url: Option<String>,
+    pub synopsis: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MangaTrack {
+    pub id: i64,
+    pub manga_id: MangaId,
+    pub tracker_id: String,
+    pub remote_id: String,
+    pub remote_url: Option<String>,
+    pub title: String,
+    pub last_chapter_read: f64,
+    pub total_chapters: i32,
+    pub status: i32,
+    pub score: f64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub sync_pending: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertMangaTrack {
+    pub tracker_id: String,
+    pub remote_id: String,
+    pub remote_url: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub last_chapter_read: f64,
+    #[serde(default)]
+    pub total_chapters: i32,
+    #[serde(default)]
+    pub status: i32,
+    #[serde(default)]
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupFileInfo {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnmappedBackupSource {
+    pub numeric_id: SourceNumericId,
+    pub name: String,
+    pub manga_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupImportReport {
+    pub categories_restored: usize,
+    pub mangas_restored: usize,
+    pub chapters_merged: usize,
+    pub tracks_restored: usize,
+    pub unmapped_sources: Vec<UnmappedBackupSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdaterStatus {
+    pub running: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub new_chapters_found: usize,
+    pub last_finished_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerHealth {
     pub status: &'static str,

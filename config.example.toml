@@ -22,6 +22,8 @@ user_agent = "TachiRust/0.1"
 request_timeout_secs = 30
 min_host_interval_ms = 250
 allow_private_ips = false
+# Optional FlareSolverr endpoint for Cloudflare 403/503 challenges:
+# flaresolverr_url = "http://127.0.0.1:8191/v1"
 
 [downloads]
 concurrent_chapters = 2
@@ -31,3 +33,16 @@ delete_after_read = false
 max_memory_mib = 32
 fuel_budget = 50000000
 epoch_deadline_secs = 20
+
+[updater]
+# 0 = manual trigger only; e.g. 43200 = refresh library every 12 hours
+interval_secs = 0
+skip_completed = true
+skip_unread = false
+skip_unstarted = false
+auto_download_new_chapters = false
+
+[backups]
+# 0 = manual only; e.g. 86400 = automatic daily .tachibk backup
+interval_secs = 0
+max_retained = 7

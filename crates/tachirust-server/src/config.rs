@@ -19,6 +19,8 @@ pub(crate) struct AppConfig {
     pub(crate) network: NetworkSection,
     pub(crate) downloads: DownloadsSection,
     pub(crate) wasm: WasmSection,
+    pub(crate) updater: UpdaterSection,
+    pub(crate) backups: BackupsSection,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,6 +75,7 @@ pub(crate) struct NetworkSection {
     pub(crate) request_timeout_secs: u64,
     pub(crate) min_host_interval_ms: u64,
     pub(crate) allow_private_ips: bool,
+    pub(crate) flaresolverr_url: Option<String>,
 }
 
 impl Default for NetworkSection {
@@ -82,6 +85,7 @@ impl Default for NetworkSection {
             request_timeout_secs: 30,
             min_host_interval_ms: 250,
             allow_private_ips: false,
+            flaresolverr_url: None,
         }
     }
 }
@@ -116,6 +120,44 @@ impl Default for WasmSection {
             max_memory_mib: 32,
             fuel_budget: 50_000_000,
             epoch_deadline_secs: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(crate) struct UpdaterSection {
+    pub(crate) interval_secs: u64,
+    pub(crate) skip_completed: bool,
+    pub(crate) skip_unread: bool,
+    pub(crate) skip_unstarted: bool,
+    pub(crate) auto_download_new_chapters: bool,
+}
+
+impl Default for UpdaterSection {
+    fn default() -> Self {
+        Self {
+            interval_secs: 0,
+            skip_completed: true,
+            skip_unread: false,
+            skip_unstarted: false,
+            auto_download_new_chapters: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub(crate) struct BackupsSection {
+    pub(crate) interval_secs: u64,
+    pub(crate) max_retained: usize,
+}
+
+impl Default for BackupsSection {
+    fn default() -> Self {
+        Self {
+            interval_secs: 0,
+            max_retained: 7,
         }
     }
 }
@@ -216,6 +258,9 @@ fn apply_env_overrides(cfg: &mut AppConfig) -> DomainResult<()> {
         && !v.is_empty()
     {
         cfg.server.enable_suwayomi_compat = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_FLARESOLVERR_URL") {
+        cfg.network.flaresolverr_url = (!v.trim().is_empty()).then_some(v);
     }
     Ok(())
 }

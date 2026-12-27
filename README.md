@@ -30,8 +30,10 @@ Traditional self-hosted manga servers embed a full JVM + Android DEX translation
 | `crates/tachirust-domain` | Pure strongly-typed entities, deterministic 63-bit source IDs, error taxonomy, and `MangaSource` trait |
 | `crates/tachirust-net` | Hardened `reqwest` + `rustls` client, DNS/IP SSRF blocker, per-host token-bucket rate limiter, magic-byte validator |
 | `crates/tachirust-storage` | Split SQLite WAL pools, FTS5 migrations, `ComicInfo.xml` codec, crash-atomic `.cbz` packager/extractor, LRU page cache |
-| `crates/tachirust-sources` | Thread-safe `SourceRegistry`, `LocalSource` (folders + `.cbz`), `MangaDexSource` (API v5), and WASM plugin boundary |
-| `crates/tachirust-engine` | Library & category orchestration, non-destructive chapter merge, unified page pipeline, persistent download worker, `EventBus` |
+| `crates/tachirust-sources` | Thread-safe `SourceRegistry`, `LocalSource` (folders + `.cbz`), `MangaDexSource` (API v5), Declarative TOML/Madara engine, and Wasmtime `.wasm`/`.aix` sandbox |
+| `crates/tachirust-backup` | Clean-room Mihon `.tachibk` / `.proto.gz` streaming backup exporter, decompression-bounded monotonic importer, and snapshot rotation |
+| `crates/tachirust-trackers` | External progress tracker connectors (AniList, MyAnimeList, MangaUpdates) with resilient SQLite outbox sync |
+| `crates/tachirust-engine` | Library & category orchestration, automated library updater, unified page & WebP/resize pipeline, persistent download worker, `EventBus` |
 | `crates/tachirust-api` | Axum REST v1 (RFC 9457 Problem Details), live SSE stream, OPDS 1.2 + OPDS-PSE v1.1 XML feeds, HTTP Basic Auth, and embedded lightweight WebUI (`embedded-ui`) |
 | `crates/tachirust-compat-suwayomi` | Optional clean-room Suwayomi GraphQL (`/api/graphql` + WebSocket subscriptions) & legacy media adapter (`compat-suwayomi`) |
 | `crates/tachirust-server` | Single-binary entrypoint, TOML + `TACHIRUST_*` environment config loader, structured `tracing`, graceful shutdown |

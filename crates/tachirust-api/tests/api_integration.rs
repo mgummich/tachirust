@@ -381,3 +381,185 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
 
     engine2.shutdown().await;
 }
+
+#[tokio::test]
+async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_webp_transcode() {
+    let Ok(dir) = tempfile::tempdir() else { return };
+    let Ok(paths) = DataPaths::initialize(dir.path()).await else {
+        return;
+    };
+
+    // Write a valid 120x120 RGB PNG using `image` crate so transcoding & resizing can decode it
+    let series_dir = paths.local_dir.join("Phase4 Odyssey");
+    let ch1_dir = series_dir.join("Chapter 01");
+    assert!(tokio::fs::create_dir_all(&ch1_dir).await.is_ok());
+
+    let rgb_png = build_solid_png_120x120();
+    assert!(
+        tokio::fs::write(series_dir.join("cover.png"), &rgb_png)
+            .await
+            .is_ok()
+    );
+    assert!(
+        tokio::fs::write(ch1_dir.join("01.png"), &rgb_png)
+            .await
+            .is_ok()
+    );
+
+    let registry = SourceRegistry::new();
+    if let Ok(local_src) = LocalSource::new(paths.local_dir.clone()) {
+        assert!(registry.register(Arc::new(local_src)).is_ok());
+    }
+    let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
+        return;
+    };
+    let Ok(engine) = AppEngine::start(paths, EngineConfig::default(), registry, http).await else {
+        return;
+    };
+
+    let creds = BasicAuthCredentials::new("admin", "strong-phase4-pass");
+    let app = build_router(Arc::clone(&engine), Some(creds));
+
+    // 1. Exchange credentials at POST /api/v1/auth/login -> receive Argon2-verified Bearer token & Set-Cookie
+    let Ok(login_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"username":"admin","password":"strong-phase4-pass"}"#,
+        ))
+    else {
+        return;
+    };
+    let Ok(login_resp) = app.clone().oneshot(login_req).await;
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    assert!(login_resp.headers().contains_key(header::SET_COOKIE));
+    let login_bytes = login_resp
+        .into_body()
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default();
+    let login_json: serde_json::Value =
+        serde_json::from_slice(&login_bytes).unwrap_or(serde_json::Value::Null);
+    let token = login_json["token"].as_str().unwrap_or("").to_owned();
+    assert!(token.starts_with("tr_"));
+    let bearer = format!("Bearer {token}");
+
+    // 2. Import local series using Bearer token authentication
+    if let Ok(imp_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sources/local/import")
+        .header(header::AUTHORIZATION, &bearer)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"source_key":"Phase4 Odyssey","add_to_library":true}"#,
+        ))
+    {
+        let Ok(imp_resp) = app.clone().oneshot(imp_req).await;
+        assert_eq!(imp_resp.status(), StatusCode::CREATED);
+    }
+
+    // 3. Test bounded WebP + max_width=64 on-the-fly page transcoding
+    if let Ok(webp_req) = Request::builder()
+        .uri("/api/v1/chapters/1/pages/0?max_width=64&format=webp")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+    {
+        let Ok(webp_resp) = app.clone().oneshot(webp_req).await;
+        assert_eq!(webp_resp.status(), StatusCode::OK);
+        assert_eq!(
+            webp_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/webp")
+        );
+    }
+
+    // 4. Trigger automated library updater endpoint
+    if let Ok(upd_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/updater/run")
+        .header(header::AUTHORIZATION, &bearer)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+    {
+        let Ok(upd_resp) = app.clone().oneshot(upd_req).await;
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+    }
+
+    // 5. Connect AniList tracker account & bind manga track
+    if let Ok(trk_req) = Request::builder()
+        .method("PUT")
+        .uri("/api/v1/trackers/anilist/account")
+        .header(header::AUTHORIZATION, &bearer)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"username":"ferris","access_token":"test-anilist-token"}"#,
+        ))
+    {
+        let Ok(trk_resp) = app.clone().oneshot(trk_req).await;
+        assert_eq!(trk_resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    // 6. Export live `.tachibk` backup and re-import it monotonically
+    let mut backup_bytes = bytes::Bytes::new();
+    if let Ok(exp_req) = Request::builder()
+        .uri("/api/v1/backups/export")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+    {
+        let Ok(exp_resp) = app.clone().oneshot(exp_req).await;
+        assert_eq!(exp_resp.status(), StatusCode::OK);
+        backup_bytes = exp_resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        assert!(backup_bytes.len() > 10);
+    }
+
+    if let Ok(rest_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/backups/import")
+        .header(header::AUTHORIZATION, &bearer)
+        .header(header::CONTENT_TYPE, "application/gzip")
+        .body(Body::from(backup_bytes))
+    {
+        let Ok(rest_resp) = app.clone().oneshot(rest_req).await;
+        assert_eq!(rest_resp.status(), StatusCode::OK);
+    }
+
+    // 7. Logout revokes Bearer token immediately -> subsequent call returns 401
+    if let Ok(out_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/logout")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+    {
+        let Ok(out_resp) = app.clone().oneshot(out_req).await;
+        assert_eq!(out_resp.status(), StatusCode::NO_CONTENT);
+    }
+    if let Ok(after_req) = Request::builder()
+        .uri("/api/v1/health")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+    {
+        let Ok(after_resp) = app.oneshot(after_req).await;
+        assert_eq!(after_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    engine.shutdown().await;
+}
+
+fn build_solid_png_120x120() -> Vec<u8> {
+    // Minimal deterministic valid 120x120 PNG via `zip`/raw or pre-encoded? Use `image` via engine or tiny valid 1x1 PNG:
+    // Wait: let's encode a real 120x120 PNG using `png` or `image`? `tachirust-api` dev-deps can include `image`!
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+    let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(120, 120, Rgba([40, 120, 200, 255])));
+    let mut cur = std::io::Cursor::new(Vec::new());
+    let _ = img.write_to(&mut cur, ImageFormat::Png);
+    cur.into_inner()
+}

@@ -1,5 +1,7 @@
-//! Hardened outbound networking (`rustls`, SSRF DNS/IP guard, per-host token bucket, media header validation).
+//! Hardened outbound networking (`rustls`, SSRF DNS/IP guard, per-host token bucket,
+//! FlareSolverr anti-bot challenge hook, and media header validation).
 
+pub mod flaresolverr;
 pub mod media;
 pub mod ratelimit;
 pub mod ssrf;
@@ -12,11 +14,13 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
 use tachirust_domain::{DomainError, DomainResult, MediaPayload};
 
+use crate::flaresolverr::{FlareSolverrBridge, looks_like_anti_bot_challenge};
 use crate::media::detect_image_mime;
 use crate::ratelimit::HostRateLimiter;
 use crate::ssrf::{HardenedDnsResolver, validate_url_target};
@@ -30,6 +34,7 @@ pub struct NetworkConfig {
     pub request_timeout: Duration,
     pub min_host_interval: Duration,
     pub allow_private_ips: bool,
+    pub flaresolverr_url: Option<String>,
 }
 
 impl Default for NetworkConfig {
@@ -39,6 +44,7 @@ impl Default for NetworkConfig {
             request_timeout: Duration::from_secs(30),
             min_host_interval: Duration::from_millis(250),
             allow_private_ips: false,
+            flaresolverr_url: None,
         }
     }
 }
@@ -48,6 +54,7 @@ pub struct HardenedHttpClient {
     client: reqwest::Client,
     limiter: Arc<HostRateLimiter>,
     allow_private_ips: bool,
+    flaresolverr: Option<Arc<FlareSolverrBridge>>,
 }
 
 impl HardenedHttpClient {
@@ -77,14 +84,24 @@ impl HardenedHttpClient {
             .build()
             .map_err(|e| DomainError::Network(format!("failed to initialize HTTP client: {e}")))?;
 
+        let flaresolverr = match cfg
+            .flaresolverr_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) => Some(Arc::new(FlareSolverrBridge::new(url)?)),
+            None => None,
+        };
+
         Ok(Self {
             client,
             limiter: Arc::new(HostRateLimiter::new(cfg.min_host_interval)),
             allow_private_ips: allow_private,
+            flaresolverr,
         })
     }
 
-    /// Parses and validates an outbound URL against SSRF policy, then waits on the per-host rate limiter.
     async fn prepare_url(&self, raw_url: &str) -> DomainResult<url::Url> {
         let parsed = url::Url::parse(raw_url)
             .map_err(|e| DomainError::Validation(format!("invalid URL '{raw_url}': {e}")))?;
@@ -107,6 +124,95 @@ impl HardenedHttpClient {
             .map_err(|e| DomainError::Network(format!("JSON decode error from '{raw_url}': {e}")))
     }
 
+    pub async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        payload: &Req,
+    ) -> DomainResult<Resp> {
+        let url = self.prepare_url(raw_url).await?;
+        let header_map = to_header_map(headers)?;
+
+        let resp = self
+            .client
+            .post(url)
+            .headers(header_map)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_err(raw_url, &e))?;
+
+        let status = resp.status();
+        let bytes = read_bounded_body(raw_url, resp, MAX_PAYLOAD_BYTES).await?;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+            return Err(DomainError::Network(format!(
+                "HTTP {} from '{}': {preview}",
+                status.as_u16(),
+                raw_url
+            )));
+        }
+
+        serde_json::from_slice(&bytes)
+            .map_err(|e| DomainError::Network(format!("JSON decode error from '{raw_url}': {e}")))
+    }
+
+    pub async fn patch_form<Resp: DeserializeOwned>(
+        &self,
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        form_fields: &[(&str, String)],
+    ) -> DomainResult<Resp> {
+        self.send_form(reqwest::Method::PATCH, raw_url, headers, form_fields)
+            .await
+    }
+
+    pub async fn send_form<Resp: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        form_fields: &[(&str, String)],
+    ) -> DomainResult<Resp> {
+        let url = self.prepare_url(raw_url).await?;
+        let mut header_map = to_header_map(headers)?;
+        header_map.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+
+        let encoded_body = {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in form_fields {
+                serializer.append_pair(k, v);
+            }
+            serializer.finish()
+        };
+
+        let resp = self
+            .client
+            .request(method, url)
+            .headers(header_map)
+            .body(encoded_body)
+            .send()
+            .await
+            .map_err(|e| map_reqwest_err(raw_url, &e))?;
+
+        let status = resp.status();
+        let bytes = read_bounded_body(raw_url, resp, MAX_PAYLOAD_BYTES).await?;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+            return Err(DomainError::Network(format!(
+                "HTTP {} from '{}': {preview}",
+                status.as_u16(),
+                raw_url
+            )));
+        }
+
+        serde_json::from_slice(&bytes)
+            .map_err(|e| DomainError::Network(format!("JSON decode error from '{raw_url}': {e}")))
+    }
+
     pub async fn get_bytes_bounded(
         &self,
         raw_url: &str,
@@ -114,8 +220,21 @@ impl HardenedHttpClient {
         max_bytes: usize,
     ) -> DomainResult<Bytes> {
         let url = self.prepare_url(raw_url).await?;
-        let header_map = to_header_map(headers)?;
+        let host = url.host_str().map(ToOwned::to_owned);
+        let mut merged_headers = headers.clone();
 
+        if let (Some(fs), Some(h)) = (&self.flaresolverr, host.as_deref())
+            && let Some(clearance) = fs.get_clearance(h)
+        {
+            merged_headers
+                .entry("Cookie".to_owned())
+                .or_insert(clearance.cookie_header);
+            if let Some(ua) = clearance.user_agent {
+                merged_headers.entry("User-Agent".to_owned()).or_insert(ua);
+            }
+        }
+
+        let header_map = to_header_map(&merged_headers)?;
         let resp = self
             .client
             .get(url)
@@ -126,6 +245,24 @@ impl HardenedHttpClient {
 
         let status = resp.status();
         if !status.is_success() {
+            let server_hdr = resp
+                .headers()
+                .get(reqwest::header::SERVER)
+                .and_then(|v| v.to_str().ok());
+            let cf_mitigated = resp.headers().contains_key("cf-mitigated");
+
+            if let Some(ref fs) = self.flaresolverr
+                && looks_like_anti_bot_challenge(status.as_u16(), server_hdr, cf_mitigated)
+            {
+                let solved = fs.solve_get(raw_url, host.as_deref()).await?;
+                if solved.len() > max_bytes {
+                    return Err(DomainError::Validation(format!(
+                        "FlareSolverr response exceeded limit ({max_bytes} bytes)"
+                    )));
+                }
+                return Ok(Bytes::from(solved));
+            }
+
             return Err(DomainError::Network(format!(
                 "HTTP {} from '{}'",
                 status.as_u16(),
@@ -133,27 +270,7 @@ impl HardenedHttpClient {
             )));
         }
 
-        if let Some(len) = resp.content_length()
-            && len > max_bytes as u64
-        {
-            return Err(DomainError::Validation(format!(
-                "remote response size ({len} bytes) exceeds limit ({max_bytes} bytes)"
-            )));
-        }
-
-        let mut buf = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| map_reqwest_err(raw_url, &e))?;
-            if buf.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(DomainError::Validation(format!(
-                    "streaming body exceeded maximum allowed size ({max_bytes} bytes)"
-                )));
-            }
-            buf.extend_from_slice(&chunk);
-        }
-
-        Ok(Bytes::from(buf))
+        read_bounded_body(raw_url, resp, max_bytes).await
     }
 
     /// Fetches a remote image, enforces size bounds, and verifies image magic bytes (blocking HTML/error pages).
@@ -173,6 +290,34 @@ impl HardenedHttpClient {
             etag,
         })
     }
+}
+
+async fn read_bounded_body(
+    raw_url: &str,
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> DomainResult<Bytes> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(DomainError::Validation(format!(
+            "remote response size ({len} bytes) exceeds limit ({max_bytes} bytes)"
+        )));
+    }
+
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| map_reqwest_err(raw_url, &e))?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(DomainError::Validation(format!(
+                "streaming body exceeded maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(Bytes::from(buf))
 }
 
 #[must_use]

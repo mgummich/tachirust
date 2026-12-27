@@ -157,6 +157,26 @@ Streams 0-indexed page `{index}` (`0..page_count`) directly from:
 3. Bounded disk page cache
 4. Upstream source HTTP stream (verified for valid image magic bytes and cached)
 
+Optional query parameters:
+- `max_width` (`64..=4096`) — Semaphore-bounded proportional downscaling
+- `format` (`webp` | `jpeg` | `png`) — On-the-fly pure-Rust image transcoding
+
+---
+
+## 4b. Authentication, Automated Updater, `.tachibk` Backups & Trackers
+
+### `POST /api/v1/auth/login` | `POST /api/v1/auth/logout`
+Verifies username + password via **Argon2id** (supports `$argon2id$...` PHC hashes in `config.toml`), issuing a 256-bit `Bearer` token and `HttpOnly; SameSite=Lax` `tachirust_session` cookie; `/logout` revokes the session token immediately.
+
+### `GET /api/v1/updater/status` | `POST /api/v1/updater/run`
+Returns live library refresh progress or triggers a global/category update (`{ "category_id": null }`) applying skip policies and auto-download hooks.
+
+### `GET /api/v1/backups` | `POST /api/v1/backups` | `GET /api/v1/backups/export` | `POST /api/v1/backups/import`
+Lists or creates rotated `.tachibk` snapshots on disk, streams a live `.tachibk` download, or monotonically imports a `.tachibk` / `.proto.gz` archive (raw gzip body or `{ "backup_base64": "..." }`) while preserving unmapped source entries.
+
+### `GET /api/v1/trackers` | `PUT|DELETE /api/v1/trackers/{id}/account` | `GET /api/v1/trackers/{id}/search?q=` | `POST /api/v1/trackers/sync`
+Manages **AniList**, **MyAnimeList**, and **MangaUpdates** accounts, searches remote titles, and flushes pending tracker outbox entries; `GET|PUT|DELETE /api/v1/mangas/{id}/tracks` manages per-manga bindings.
+
 ---
 
 ## 5. Crash-Safe Download Queue

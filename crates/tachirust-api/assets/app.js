@@ -544,7 +544,35 @@
   // ---------------- PLUGINS & OPDS ----------------
   async function loadPluginsTab() {
     $("opds-url-box").textContent = `${window.location.origin}/api/opds/v1.2`;
-    const [sources, repos] = await Promise.all([api("/api/v1/sources"), api("/api/v1/plugins/repos")]);
+    const [sources, repos, trackers] = await Promise.all([
+      api("/api/v1/sources"),
+      api("/api/v1/plugins/repos"),
+      api("/api/v1/trackers"),
+    ]);
+
+    const tList = $("trackers-list");
+    tList.replaceChildren();
+    for (const t of trackers) {
+      tList.appendChild(
+        el("div", { className: "list-row" }, [
+          el("div", {}, [
+            el("div", { style: "font-weight:600", text: t.name }),
+            el("div", { className: "muted", text: t.connected ? "Connected" : "Not connected" }),
+          ]),
+          t.connected
+            ? el("button", {
+                className: "btn danger",
+                type: "button",
+                text: "Disconnect",
+                onClick: async () => {
+                  await api(`/api/v1/trackers/${t.tracker_id}/account`, { method: "DELETE" });
+                  loadPluginsTab();
+                },
+              })
+            : el("span", { className: "pill", text: "Idle" }),
+        ])
+      );
+    }
 
     const srcList = $("installed-sources-list");
     srcList.replaceChildren();
@@ -729,6 +757,49 @@
       }
     } catch (e) {
       toast(`Catalog sync failed: ${e.message}`);
+    }
+  });
+
+  $("btn-run-updater").addEventListener("click", async () => {
+    try {
+      toast("Running library update…");
+      const st = await api("/api/v1/updater/run", { method: "POST", json: {} });
+      toast(`Updated ${st.completed} series (${st.new_chapters_found} new chapters)`);
+    } catch (e) {
+      toast(`Updater error: ${e.message}`);
+    }
+  });
+
+  $("btn-restore-backup").addEventListener("click", async () => {
+    const file = $("backup-file").files[0];
+    if (!file) return toast("Select a .tachibk or .proto.gz file first");
+    try {
+      const buf = await file.arrayBuffer();
+      const b64 = arrayBufferToBase64(buf);
+      const rep = await api("/api/v1/backups/import", {
+        method: "POST",
+        json: { backup_base64: b64 },
+      });
+      toast(`Restored ${rep.mangas_restored} mangas & merged ${rep.chapters_merged} chapters`);
+    } catch (e) {
+      toast(`Restore failed: ${e.message}`);
+    }
+  });
+
+  $("btn-connect-tracker").addEventListener("click", async () => {
+    const id = $("tracker-id").value;
+    const tok = $("tracker-token").value.trim();
+    if (!tok) return toast("Paste an access token first");
+    try {
+      await api(`/api/v1/trackers/${id}/account`, {
+        method: "PUT",
+        json: { access_token: tok },
+      });
+      $("tracker-token").value = "";
+      toast(`Connected ${id}`);
+      loadPluginsTab();
+    } catch (e) {
+      toast(`Tracker error: ${e.message}`);
     }
   });
 

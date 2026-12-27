@@ -1,6 +1,8 @@
 //! Core application engine coordinating storage, sources, page streaming, downloads, and events.
 
 pub mod plugins;
+pub mod transcode;
+pub mod updater;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -12,11 +14,13 @@ use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
+use tachirust_backup::BackupManager;
 use tachirust_domain::{
-    Category, CategoryId, CategoryPatch, Chapter, ChapterId, ChapterPatch, CreateCategory,
-    DomainError, DomainEvent, DomainResult, DownloadJob, DownloadJobId, DownloadState, FilterValue,
-    ImageRequest, ListingKind, Manga, MangaFilter, MangaId, MangaPage, MangaPatch, MediaPayload,
-    PageRef, ServerHealth, SourceDescriptor,
+    BackupFileInfo, BackupImportReport, Category, CategoryId, CategoryPatch, Chapter, ChapterId,
+    ChapterPatch, CreateCategory, DomainError, DomainEvent, DomainResult, DownloadJob,
+    DownloadJobId, DownloadState, FilterValue, ImageRequest, ImageTransform, ListingKind, Manga,
+    MangaFilter, MangaId, MangaPage, MangaPatch, MangaTrack, MediaPayload, PageRef, ServerHealth,
+    SourceDescriptor, TrackerAccountInfo, TrackerSearchItem, UpsertMangaTrack,
 };
 use tachirust_net::HardenedHttpClient;
 use tachirust_net::media::extension_for_mime;
@@ -25,6 +29,26 @@ use tachirust_storage::archive::{count_cbz_pages, read_cbz_page};
 use tachirust_storage::{
     ArchiveManager, ComicInfo, DataPaths, DiskPageCache, SqliteStorage, StagedPage,
 };
+use tachirust_trackers::TrackerHub;
+
+pub use transcode::ImageTranscoder;
+pub use updater::UpdaterConfig;
+use updater::UpdaterProgressState;
+
+#[derive(Debug, Clone)]
+pub struct BackupConfig {
+    pub interval_secs: u64,
+    pub max_retained: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: 0,
+            max_retained: 7,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -33,6 +57,9 @@ pub struct EngineConfig {
     pub concurrent_downloads: usize,
     pub delete_after_read: bool,
     pub wasm_limits: WasmSandboxLimits,
+    pub updater: UpdaterConfig,
+    pub backup: BackupConfig,
+    pub max_concurrent_transcodes: usize,
 }
 
 impl Default for EngineConfig {
@@ -43,6 +70,9 @@ impl Default for EngineConfig {
             concurrent_downloads: 2,
             delete_after_read: false,
             wasm_limits: WasmSandboxLimits::default(),
+            updater: UpdaterConfig::default(),
+            backup: BackupConfig::default(),
+            max_concurrent_transcodes: 2,
         }
     }
 }
@@ -56,6 +86,12 @@ pub struct AppEngine {
     pub(crate) http: HardenedHttpClient,
     pub(crate) wasm_runtime: Arc<WasmSandboxRuntime>,
     pub(crate) plugins_dir: PathBuf,
+    backup_mgr: BackupManager,
+    trackers: TrackerHub,
+    transcoder: ImageTranscoder,
+    pub(crate) updater_cfg: UpdaterConfig,
+    pub(crate) updater_state: tokio::sync::Mutex<UpdaterProgressState>,
+    tracker_wake: Arc<Notify>,
     events_tx: broadcast::Sender<DomainEvent>,
     downloads_paused: Arc<AtomicBool>,
     download_wake: Arc<Notify>,
@@ -77,6 +113,9 @@ impl AppEngine {
         let cover_cache = DiskPageCache::new(paths.cover_cache_dir, 128).await?;
         Self::ensure_plugin_subdirs(&paths.plugins_dir).await?;
         let wasm_runtime = WasmSandboxRuntime::new(cfg.wasm_limits)?;
+        let backup_mgr = BackupManager::new(paths.backups_dir, cfg.backup.max_retained).await?;
+        let trackers = TrackerHub::with_builtin_providers(http.clone());
+        let transcoder = ImageTranscoder::new(cfg.max_concurrent_transcodes);
 
         // Crash-recovery: wipe partial staging artifacts and requeue interrupted jobs.
         archive.cleanup_staging().await?;
@@ -97,6 +136,9 @@ impl AppEngine {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let downloads_paused = Arc::new(AtomicBool::new(false));
         let download_wake = Arc::new(Notify::new());
+        let tracker_wake = Arc::new(Notify::new());
+        let updater_interval = cfg.updater.interval_secs;
+        let backup_interval = cfg.backup.interval_secs;
 
         let engine = Arc::new(Self {
             db,
@@ -107,6 +149,12 @@ impl AppEngine {
             http,
             wasm_runtime,
             plugins_dir: paths.plugins_dir,
+            backup_mgr,
+            trackers,
+            transcoder,
+            updater_cfg: cfg.updater,
+            updater_state: tokio::sync::Mutex::new(UpdaterProgressState::default()),
+            tracker_wake: Arc::clone(&tracker_wake),
             events_tx,
             downloads_paused,
             download_wake: Arc::clone(&download_wake),
@@ -118,7 +166,7 @@ impl AppEngine {
         let _ = engine.load_installed_plugins_from_disk().await?;
 
         let worker_count = cfg.concurrent_downloads.clamp(1, 8);
-        let mut handles = Vec::with_capacity(worker_count);
+        let mut handles = Vec::with_capacity(worker_count + 3);
         for worker_idx in 0..worker_count {
             let eng = Arc::clone(&engine);
             let rx = shutdown_rx.clone();
@@ -126,10 +174,55 @@ impl AppEngine {
                 eng.download_worker_loop(worker_idx, rx).await;
             }));
         }
+
+        // Non-blocking background tracker outbox flusher
+        {
+            let eng = Arc::clone(&engine);
+            let rx = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                eng.tracker_outbox_loop(rx).await;
+            }));
+        }
+
+        // Optional scheduled library updater loop
+        if updater_interval > 0 {
+            let eng = Arc::clone(&engine);
+            let mut rx = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                let dur = Duration::from_secs(updater_interval.max(60));
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => if *rx.borrow() { break; },
+                        () = tokio::time::sleep(dur) => {
+                            let _ = eng.run_library_update(None).await;
+                        }
+                    }
+                }
+            }));
+        }
+
+        // Optional scheduled `.tachibk` backup snapshot loop
+        if backup_interval > 0 {
+            let eng = Arc::clone(&engine);
+            let mut rx = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                let dur = Duration::from_secs(backup_interval.max(60));
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => if *rx.borrow() { break; },
+                        () = tokio::time::sleep(dur) => {
+                            let _ = eng.create_backup_snapshot().await;
+                        }
+                    }
+                }
+            }));
+        }
+
         *engine.worker_handles.lock().await = handles;
 
         // Kick workers immediately in case queued jobs survived from previous run.
         download_wake.notify_waiters();
+        tracker_wake.notify_waiters();
 
         Ok(engine)
     }
@@ -137,6 +230,7 @@ impl AppEngine {
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.download_wake.notify_waiters();
+        self.tracker_wake.notify_waiters();
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = self.worker_handles.lock().await;
             std::mem::take(&mut *guard)
@@ -402,6 +496,17 @@ impl AppEngine {
         patch: &ChapterPatch,
     ) -> DomainResult<Chapter> {
         let mut updated = self.db.patch_chapter(chapter_id, patch).await?;
+        if updated.is_read
+            && let Some(ch_num) = updated.chapter_number
+            && self
+                .db
+                .advance_tracks_for_manga(updated.manga_id, ch_num)
+                .await
+                .unwrap_or(0)
+                > 0
+        {
+            self.tracker_wake.notify_one();
+        }
         if self.delete_after_read
             && patch.is_read == Some(true)
             && updated.is_downloaded
@@ -420,9 +525,30 @@ impl AppEngine {
         is_read: Option<bool>,
         is_bookmarked: Option<bool>,
     ) -> DomainResult<u64> {
-        self.db
+        let updated = self
+            .db
             .batch_update_chapters(chapter_ids, is_read, is_bookmarked)
-            .await
+            .await?;
+        if is_read == Some(true) {
+            let mut woke = false;
+            for &cid in chapter_ids {
+                if let Ok(ch) = self.db.get_chapter(cid).await
+                    && let Some(num) = ch.chapter_number
+                    && self
+                        .db
+                        .advance_tracks_for_manga(ch.manga_id, num)
+                        .await
+                        .unwrap_or(0)
+                        > 0
+                {
+                    woke = true;
+                }
+            }
+            if woke {
+                self.tracker_wake.notify_one();
+            }
+        }
+        Ok(updated)
     }
 
     pub async fn resolve_chapter_pages(&self, chapter_id: ChapterId) -> DomainResult<Vec<PageRef>> {
@@ -529,6 +655,19 @@ impl AppEngine {
         Ok(payload)
     }
 
+    pub async fn stream_chapter_page_transformed(
+        &self,
+        chapter_id: ChapterId,
+        page_index: u32,
+        track_progress: bool,
+        transform: ImageTransform,
+    ) -> DomainResult<MediaPayload> {
+        let raw = self
+            .stream_chapter_page(chapter_id, page_index, track_progress)
+            .await?;
+        self.transcoder.apply(raw, transform).await
+    }
+
     pub async fn read_downloaded_cbz_bytes(
         &self,
         chapter_id: ChapterId,
@@ -569,6 +708,130 @@ impl AppEngine {
                     },
                 )
                 .await;
+            if new_read
+                && let Some(num) = chapter.chapter_number
+                && self
+                    .db
+                    .advance_tracks_for_manga(chapter.manga_id, num)
+                    .await
+                    .unwrap_or(0)
+                    > 0
+            {
+                self.tracker_wake.notify_one();
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 4: `.tachibk` Backups & External Progress Trackers
+    // -------------------------------------------------------------------------
+
+    pub async fn export_backup_bytes(&self) -> DomainResult<Vec<u8>> {
+        self.backup_mgr.export_bytes(&self.db).await
+    }
+
+    pub async fn create_backup_snapshot(&self) -> DomainResult<BackupFileInfo> {
+        let info = self.backup_mgr.create_snapshot_on_disk(&self.db).await?;
+        self.emit(DomainEvent::BackupCreated {
+            filename: info.filename.clone(),
+            size_bytes: info.size_bytes,
+        });
+        Ok(info)
+    }
+
+    pub async fn list_backup_snapshots(&self) -> DomainResult<Vec<BackupFileInfo>> {
+        self.backup_mgr.list_snapshots().await
+    }
+
+    pub async fn read_backup_snapshot(&self, filename: &str) -> DomainResult<Vec<u8>> {
+        self.backup_mgr.read_snapshot_bytes(filename).await
+    }
+
+    pub async fn import_backup_bytes(&self, payload: &[u8]) -> DomainResult<BackupImportReport> {
+        self.backup_mgr.import_bytes(&self.db, payload).await
+    }
+
+    pub async fn list_tracker_accounts(&self) -> DomainResult<Vec<TrackerAccountInfo>> {
+        self.trackers.list_accounts(&self.db).await
+    }
+
+    pub async fn connect_tracker_account(
+        &self,
+        tracker_id: &str,
+        username: Option<&str>,
+        access_token: &str,
+    ) -> DomainResult<()> {
+        self.trackers
+            .connect_account(&self.db, tracker_id, username, access_token)
+            .await?;
+        self.tracker_wake.notify_one();
+        Ok(())
+    }
+
+    pub async fn disconnect_tracker_account(&self, tracker_id: &str) -> DomainResult<()> {
+        self.trackers.disconnect_account(&self.db, tracker_id).await
+    }
+
+    pub async fn search_tracker(
+        &self,
+        tracker_id: &str,
+        query: &str,
+    ) -> DomainResult<Vec<TrackerSearchItem>> {
+        self.trackers.search(&self.db, tracker_id, query).await
+    }
+
+    pub async fn list_manga_tracks(&self, manga_id: MangaId) -> DomainResult<Vec<MangaTrack>> {
+        let _ = self.db.get_manga(manga_id).await?;
+        self.db.list_manga_tracks(manga_id).await
+    }
+
+    pub async fn bind_manga_track(
+        &self,
+        manga_id: MangaId,
+        input: &UpsertMangaTrack,
+    ) -> DomainResult<MangaTrack> {
+        let track = self.trackers.bind_track(&self.db, manga_id, input).await?;
+        self.tracker_wake.notify_one();
+        Ok(track)
+    }
+
+    pub async fn unbind_manga_track(
+        &self,
+        manga_id: MangaId,
+        tracker_id: &str,
+    ) -> DomainResult<()> {
+        self.db.delete_manga_track(manga_id, tracker_id).await
+    }
+
+    pub async fn flush_tracker_outbox(&self) -> DomainResult<usize> {
+        let synced = self.trackers.flush_pending_outbox(&self.db).await?;
+        let count = synced.len();
+        for (manga_id, tracker_id, last_chapter_read) in synced {
+            self.emit(DomainEvent::TrackerSynced {
+                manga_id,
+                tracker_id,
+                last_chapter_read,
+            });
+        }
+        Ok(count)
+    }
+
+    async fn tracker_outbox_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let _ = self.flush_tracker_outbox().await;
+
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                () = self.tracker_wake.notified() => {}
+                () = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
         }
     }
 

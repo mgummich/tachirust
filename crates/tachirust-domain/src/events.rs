@@ -45,6 +45,28 @@ pub enum DomainEvent {
     },
     #[serde(rename = "plugin.removed")]
     PluginRemoved { slug: SourceSlug },
+    #[serde(rename = "updater.started")]
+    UpdaterStarted { total_mangas: usize },
+    #[serde(rename = "updater.progress")]
+    UpdaterProgress {
+        done: usize,
+        total: usize,
+        manga_id: MangaId,
+        new_chapters: usize,
+    },
+    #[serde(rename = "updater.completed")]
+    UpdaterCompleted {
+        refreshed_mangas: usize,
+        new_chapters: usize,
+    },
+    #[serde(rename = "backup.created")]
+    BackupCreated { filename: String, size_bytes: u64 },
+    #[serde(rename = "tracker.synced")]
+    TrackerSynced {
+        manga_id: MangaId,
+        tracker_id: String,
+        last_chapter_read: f64,
+    },
 }
 
 impl DomainEvent {
@@ -60,6 +82,11 @@ impl DomainEvent {
             Self::DownloadQueueState { .. } => "download.queue_state",
             Self::PluginInstalled { .. } => "plugin.installed",
             Self::PluginRemoved { .. } => "plugin.removed",
+            Self::UpdaterStarted { .. } => "updater.started",
+            Self::UpdaterProgress { .. } => "updater.progress",
+            Self::UpdaterCompleted { .. } => "updater.completed",
+            Self::BackupCreated { .. } => "backup.created",
+            Self::TrackerSynced { .. } => "tracker.synced",
         }
     }
 }

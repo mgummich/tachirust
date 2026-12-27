@@ -217,10 +217,10 @@ async fn manga_acquisition_feed(
             ));
         }
 
-        // OPDS-PSE v1.1 on-demand page streaming link (works for both local, downloaded, and remote chapters).
+        // OPDS-PSE v1.1 on-demand page streaming link (supports optional `{maxWidth}` resizing).
         xml.push_str(&format!(
             "    <link rel=\"http://vaemendis.net/opds-pse/stream\" \
-             href=\"/api/opds/v1.2/chapters/{}/stream?page={{pageNumber}}\" \
+             href=\"/api/opds/v1.2/chapters/{}/stream?page={{pageNumber}}&amp;width={{maxWidth}}\" \
              type=\"image/jpeg\"{count_attr} pse:lastRead=\"{}\"/>\n",
             ch.id, ch.last_page_read
         ));
@@ -254,6 +254,7 @@ async fn download_chapter_cbz(
 #[derive(Debug, Deserialize)]
 struct PseStreamQuery {
     page: u32,
+    width: Option<String>,
     #[serde(default = "default_track")]
     track: bool,
 }
@@ -268,9 +269,23 @@ async fn stream_pse_page(
     Query(q): Query<PseStreamQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // OPDS-PSE clients may omit `{maxWidth}` or leave literal `"{maxWidth}"` if unused.
+    let max_width = q
+        .width
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&w| w > 0);
     let payload = state
         .engine
-        .stream_chapter_page(ChapterId(id), q.page, q.track)
+        .stream_chapter_page_transformed(
+            ChapterId(id),
+            q.page,
+            q.track,
+            tachirust_domain::ImageTransform {
+                max_width,
+                format: None,
+            },
+        )
         .await?;
     Ok(media_response(payload, &headers))
 }

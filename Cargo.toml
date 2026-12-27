@@ -5,6 +5,8 @@ members = [
   "crates/tachirust-net",
   "crates/tachirust-storage",
   "crates/tachirust-sources",
+  "crates/tachirust-backup",
+  "crates/tachirust-trackers",
   "crates/tachirust-engine",
   "crates/tachirust-api",
   "crates/tachirust-compat-suwayomi",
@@ -34,18 +36,31 @@ tachirust-domain = { path = "crates/tachirust-domain" }
 tachirust-net = { path = "crates/tachirust-net" }
 tachirust-storage = { path = "crates/tachirust-storage" }
 tachirust-sources = { path = "crates/tachirust-sources" }
+tachirust-backup = { path = "crates/tachirust-backup" }
+tachirust-trackers = { path = "crates/tachirust-trackers" }
 tachirust-engine = { path = "crates/tachirust-engine" }
 tachirust-api = { path = "crates/tachirust-api" }
 tachirust-compat-suwayomi = { path = "crates/tachirust-compat-suwayomi" }
 
+argon2 = { version = "0.5", features = ["std"] }
 async-graphql = "7.2"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
 base64 = "0.22"
 bytes = "1.9"
+flate2 = "1.0"
 futures-util = "0.3"
+getrandom = "0.2"
 hex = "0.4"
 http-body-util = "0.1"
+image = { version = "0.25", default-features = false, features = [
+  "jpeg",
+  "png",
+  "webp",
+  "gif",
+  "bmp",
+] }
+prost = "0.13"
 quick-xml = { version = "0.37", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",

@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use tachirust_api::{BasicAuthCredentials, build_router_with_extra};
 use tachirust_domain::{DomainError, DomainResult};
-use tachirust_engine::{AppEngine, EngineConfig};
+use tachirust_engine::{AppEngine, BackupConfig, EngineConfig, UpdaterConfig};
 use tachirust_net::{HardenedHttpClient, NetworkConfig};
 use tachirust_sources::{LocalSource, MangaDexSource, SourceRegistry, WasmSandboxLimits};
 use tachirust_storage::DataPaths;
@@ -94,6 +94,7 @@ async fn run() -> DomainResult<()> {
         request_timeout: Duration::from_secs(cfg.network.request_timeout_secs),
         min_host_interval: Duration::from_millis(cfg.network.min_host_interval_ms),
         allow_private_ips: cfg.network.allow_private_ips,
+        flaresolverr_url: cfg.network.flaresolverr_url,
     })?;
 
     let registry = SourceRegistry::new();
@@ -112,6 +113,18 @@ async fn run() -> DomainResult<()> {
                 fuel_budget: cfg.wasm.fuel_budget,
                 epoch_deadline_secs: cfg.wasm.epoch_deadline_secs,
             },
+            updater: UpdaterConfig {
+                interval_secs: cfg.updater.interval_secs,
+                skip_completed: cfg.updater.skip_completed,
+                skip_unread: cfg.updater.skip_unread,
+                skip_unstarted: cfg.updater.skip_unstarted,
+                auto_download_new_chapters: cfg.updater.auto_download_new_chapters,
+            },
+            backup: BackupConfig {
+                interval_secs: cfg.backups.interval_secs,
+                max_retained: cfg.backups.max_retained,
+            },
+            max_concurrent_transcodes: 2,
         },
         registry,
         http,

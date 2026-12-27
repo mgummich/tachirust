@@ -126,6 +126,32 @@
             <div id="catalog-list" class="stack-list compact"></div>
           </div>
 
+          <div class="card">
+            <h3>Library Updater &amp; Mihon Backups (<code>.tachibk</code>)</h3>
+            <div class="form-row">
+              <button id="btn-run-updater" class="btn primary" type="button">Update All Library Series</button>
+              <a class="btn secondary" href="/api/v1/backups/export" download="tachirust_backup.tachibk">Export .tachibk</a>
+            </div>
+            <div class="form-row">
+              <input id="backup-file" class="input" type="file" accept=".tachibk,.gz" />
+              <button id="btn-restore-backup" class="btn secondary" type="button">Restore Backup</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>External Trackers (AniList / MAL / MangaUpdates)</h3>
+            <div class="form-row">
+              <select id="tracker-id" class="select">
+                <option value="anilist">AniList</option>
+                <option value="myanimelist">MyAnimeList</option>
+                <option value="mangaupdates">MangaUpdates</option>
+              </select>
+              <input id="tracker-token" class="input" type="password" placeholder="OAuth / Bearer Access Token" />
+              <button id="btn-connect-tracker" class="btn primary" type="button">Connect</button>
+            </div>
+            <div id="trackers-list" class="stack-list compact"></div>
+          </div>
+
           <div class="card full-span">
             <h3>Installed Sources</h3>
             <div id="installed-sources-list" class="stack-list compact"></div>

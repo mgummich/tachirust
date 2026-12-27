@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -13,18 +14,22 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 
 use tachirust_domain::{
-    Category, CategoryId, CategoryPatch, Chapter, ChapterId, ChapterPatch, CreateCategory,
-    DomainError, DownloadJob, DownloadJobId, DriverKind, ListingKind, Manga, MangaFilter, MangaId,
-    MangaPage, MangaPatch, MediaPayload, PageRef, PluginRepo, RemotePluginEntry, ServerHealth,
-    SourceDescriptor,
+    BackupFileInfo, BackupImportReport, Category, CategoryId, CategoryPatch, Chapter, ChapterId,
+    ChapterPatch, CreateCategory, DomainError, DownloadJob, DownloadJobId, DriverKind,
+    ImageTransform, ListingKind, Manga, MangaFilter, MangaId, MangaPage, MangaPatch, MangaTrack,
+    MediaPayload, OutputImageFormat, PageRef, PluginRepo, RemotePluginEntry, ServerHealth,
+    SourceDescriptor, TrackerAccountInfo, TrackerSearchItem, UpdaterStatus, UpsertMangaTrack,
 };
 
+use crate::auth::{SESSION_COOKIE_NAME, extract_session_cookie};
 use crate::{ApiError, ApiState};
 
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/health", get(get_health))
         .route("/events", get(sse_events))
+        .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
         .route("/sources", get(list_sources))
         .route(
             "/sources/{slug}/settings",
@@ -49,6 +54,14 @@ pub fn router() -> Router<ApiState> {
         .route("/mangas/{id}/cover", get(get_manga_cover))
         .route("/mangas/{id}/categories", put(set_manga_categories))
         .route("/mangas/{id}/chapters", get(list_chapters))
+        .route(
+            "/mangas/{id}/tracks",
+            get(list_manga_tracks).put(bind_manga_track),
+        )
+        .route(
+            "/mangas/{id}/tracks/{tracker_id}",
+            delete(unbind_manga_track),
+        )
         .route("/chapters/batch", post(batch_chapters))
         .route("/chapters/{id}", get(get_chapter).patch(patch_chapter))
         .route("/chapters/{id}/pages", get(list_chapter_pages))
@@ -64,6 +77,19 @@ pub fn router() -> Router<ApiState> {
         .route("/downloads/resume", post(resume_downloads))
         .route("/downloads/{job_id}", delete(cancel_download))
         .route("/downloads/{job_id}/retry", post(retry_download))
+        .route("/updater/status", get(get_updater_status))
+        .route("/updater/run", post(run_updater))
+        .route("/backups", get(list_backups).post(create_backup))
+        .route("/backups/export", get(export_backup))
+        .route("/backups/import", post(import_backup))
+        .route("/backups/{filename}", get(download_backup_snapshot))
+        .route("/trackers", get(list_trackers))
+        .route("/trackers/sync", post(sync_trackers))
+        .route(
+            "/trackers/{tracker_id}/account",
+            put(connect_tracker).delete(disconnect_tracker),
+        )
+        .route("/trackers/{tracker_id}/search", get(search_tracker))
 }
 
 async fn get_health(State(state): State<ApiState>) -> Result<Json<ServerHealth>, ApiError> {
@@ -318,14 +344,29 @@ async fn list_chapter_pages(
     }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PageTransformQuery {
+    max_width: Option<u32>,
+    format: Option<OutputImageFormat>,
+}
+
 async fn stream_chapter_page(
     State(state): State<ApiState>,
     Path((id, index)): Path<(i64, u32)>,
+    Query(q): Query<PageTransformQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let payload = state
         .engine
-        .stream_chapter_page(ChapterId(id), index, false)
+        .stream_chapter_page_transformed(
+            ChapterId(id),
+            index,
+            false,
+            ImageTransform {
+                max_width: q.max_width,
+                format: q.format,
+            },
+        )
         .await?;
     Ok(media_response(payload, &headers))
 }
@@ -602,6 +643,259 @@ async fn uninstall_plugin(
     Path(slug): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     state.engine.uninstall_plugin(&slug).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// -----------------------------------------------------------------------------
+// Phase 4: Auth Login/Logout, Updater, `.tachibk` Backups & Progress Trackers
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct LoginBody {
+    username: String,
+    password: String,
+}
+
+#[derive(Debug, Serialize)]
+struct LoginResponse {
+    auth_enabled: bool,
+    token: Option<String>,
+    expires_at: Option<u64>,
+}
+
+async fn auth_login(
+    State(state): State<ApiState>,
+    Json(body): Json<LoginBody>,
+) -> Result<Response, ApiError> {
+    let Some(ref creds) = state.auth else {
+        return Ok(Json(LoginResponse {
+            auth_enabled: false,
+            token: None,
+            expires_at: None,
+        })
+        .into_response());
+    };
+
+    let (token, expires_at) = creds
+        .login_and_issue_token(&body.username, &body.password)
+        .map_err(|_| ApiError(DomainError::SsrfBlocked("invalid credentials".to_owned())))?;
+
+    let cookie =
+        format!("{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
+    let mut resp = Json(LoginResponse {
+        auth_enabled: true,
+        token: Some(token),
+        expires_at: Some(expires_at),
+    })
+    .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    Ok(resp)
+}
+
+async fn auth_logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Some(ref creds) = state.auth {
+        if let Some(bearer) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "))
+        {
+            creds.revoke_token(bearer);
+        }
+        if let Some(cookie_tok) = extract_session_cookie(&headers) {
+            creds.revoke_token(cookie_tok);
+        }
+    }
+
+    let clear = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if let Ok(hv) = HeaderValue::from_str(&clear) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn get_updater_status(State(state): State<ApiState>) -> Json<UpdaterStatus> {
+    Json(state.engine.updater_status().await)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RunUpdaterBody {
+    category_id: Option<CategoryId>,
+}
+
+async fn run_updater(
+    State(state): State<ApiState>,
+    body: Option<Json<RunUpdaterBody>>,
+) -> Result<Json<UpdaterStatus>, ApiError> {
+    let cat_id = body.and_then(|Json(b)| b.category_id);
+    Ok(Json(state.engine.run_library_update(cat_id).await?))
+}
+
+async fn list_backups(
+    State(state): State<ApiState>,
+) -> Result<Json<Vec<BackupFileInfo>>, ApiError> {
+    Ok(Json(state.engine.list_backup_snapshots().await?))
+}
+
+async fn create_backup(
+    State(state): State<ApiState>,
+) -> Result<(StatusCode, Json<BackupFileInfo>), ApiError> {
+    let info = state.engine.create_backup_snapshot().await?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+async fn export_backup(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    let bytes = state.engine.export_backup_bytes().await?;
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/gzip"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"tachirust_backup.tachibk\""),
+    );
+    Ok(resp)
+}
+
+async fn download_backup_snapshot(
+    State(state): State<ApiState>,
+    Path(filename): Path<String>,
+) -> Result<Response, ApiError> {
+    let bytes = state.engine.read_backup_snapshot(&filename).await?;
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/gzip"),
+    );
+    let disp = format!("attachment; filename=\"{}\"", filename.replace('"', "_"));
+    if let Ok(hv) = HeaderValue::from_str(&disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+    }
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportBackupJson {
+    backup_base64: String,
+}
+
+async fn import_backup(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<BackupImportReport>, ApiError> {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("application/json"));
+
+    let raw_bytes = if is_json {
+        let parsed: ImportBackupJson = serde_json::from_slice(&body).map_err(|e| {
+            ApiError(DomainError::Validation(format!(
+                "invalid backup JSON payload: {e}"
+            )))
+        })?;
+        base64::engine::general_purpose::STANDARD
+            .decode(parsed.backup_base64.trim())
+            .map_err(|e| {
+                ApiError(DomainError::Validation(format!(
+                    "invalid backup_base64 encoding: {e}"
+                )))
+            })?
+    } else {
+        body.to_vec()
+    };
+
+    Ok(Json(state.engine.import_backup_bytes(&raw_bytes).await?))
+}
+
+async fn list_trackers(
+    State(state): State<ApiState>,
+) -> Result<Json<Vec<TrackerAccountInfo>>, ApiError> {
+    Ok(Json(state.engine.list_tracker_accounts().await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectTrackerBody {
+    username: Option<String>,
+    access_token: String,
+}
+
+async fn connect_tracker(
+    State(state): State<ApiState>,
+    Path(tracker_id): Path<String>,
+    Json(body): Json<ConnectTrackerBody>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .engine
+        .connect_tracker_account(&tracker_id, body.username.as_deref(), &body.access_token)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn disconnect_tracker(
+    State(state): State<ApiState>,
+    Path(tracker_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.engine.disconnect_tracker_account(&tracker_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackerSearchQuery {
+    q: String,
+}
+
+async fn search_tracker(
+    State(state): State<ApiState>,
+    Path(tracker_id): Path<String>,
+    Query(query): Query<TrackerSearchQuery>,
+) -> Result<Json<Vec<TrackerSearchItem>>, ApiError> {
+    Ok(Json(
+        state.engine.search_tracker(&tracker_id, &query.q).await?,
+    ))
+}
+
+#[derive(Debug, Serialize)]
+struct TrackerSyncResponse {
+    synced: usize,
+}
+
+async fn sync_trackers(
+    State(state): State<ApiState>,
+) -> Result<Json<TrackerSyncResponse>, ApiError> {
+    let synced = state.engine.flush_tracker_outbox().await?;
+    Ok(Json(TrackerSyncResponse { synced }))
+}
+
+async fn list_manga_tracks(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<MangaTrack>>, ApiError> {
+    Ok(Json(state.engine.list_manga_tracks(MangaId(id)).await?))
+}
+
+async fn bind_manga_track(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+    Json(input): Json<UpsertMangaTrack>,
+) -> Result<Json<MangaTrack>, ApiError> {
+    Ok(Json(
+        state.engine.bind_manga_track(MangaId(id), &input).await?,
+    ))
+}
+
+async fn unbind_manga_track(
+    State(state): State<ApiState>,
+    Path((id, tracker_id)): Path<(i64, String)>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .engine
+        .unbind_manga_track(MangaId(id), &tracker_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

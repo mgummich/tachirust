@@ -149,6 +149,26 @@ impl QueryRoot {
         let engine = ctx.data::<Arc<AppEngine>>()?;
         current_download_status(engine).await
     }
+
+    async fn trackers(&self, ctx: &Context<'_>) -> GqlResult<TrackerNodeList> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let accounts = engine.list_tracker_accounts().await.map_err(gql_err)?;
+        let nodes: Vec<TrackerType> = accounts
+            .into_iter()
+            .map(|a| TrackerType {
+                id: a.sync_id,
+                name: a.name,
+                icon: "/favicon.svg",
+                is_logged_in: a.connected,
+            })
+            .collect();
+        let total_count = nodes.len();
+        Ok(TrackerNodeList {
+            nodes,
+            total_count,
+            page_info: PageInfo::default(),
+        })
+    }
 }
 
 pub struct MutationRoot;
@@ -405,6 +425,43 @@ impl MutationRoot {
         Ok(EnqueueChapterDownloadsPayload {
             client_mutation_id: input.and_then(|i| i.client_mutation_id),
             download_status: current_download_status(engine).await?,
+        })
+    }
+
+    async fn update_library_manga(
+        &self,
+        ctx: &Context<'_>,
+        input: Option<UpdateLibraryMangaInput>,
+    ) -> GqlResult<UpdateLibraryStatusPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let inp = input.unwrap_or_default();
+        let first_cat = inp
+            .categories
+            .as_ref()
+            .and_then(|v| v.first().copied())
+            .map(|c| tachirust_domain::CategoryId(i64::from(c)));
+        let st = engine
+            .run_library_update(first_cat)
+            .await
+            .map_err(gql_err)?;
+        Ok(UpdateLibraryStatusPayload {
+            client_mutation_id: inp.client_mutation_id,
+            is_running: st.running,
+            total: st.total,
+            completed: st.completed,
+        })
+    }
+
+    async fn create_backup(
+        &self,
+        ctx: &Context<'_>,
+        input: Option<DownloaderControlInput>,
+    ) -> GqlResult<CreateBackupPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let info = engine.create_backup_snapshot().await.map_err(gql_err)?;
+        Ok(CreateBackupPayload {
+            client_mutation_id: input.and_then(|i| i.client_mutation_id),
+            url: format!("/api/v1/backups/{}", info.filename),
         })
     }
 }

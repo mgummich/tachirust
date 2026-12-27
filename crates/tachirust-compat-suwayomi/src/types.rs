@@ -777,3 +777,43 @@ pub struct EnqueueChapterDownloadsPayload {
 pub struct DownloaderControlInput {
     pub client_mutation_id: Option<String>,
 }
+
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct TrackerType {
+    pub id: i32,
+    pub name: String,
+    pub icon: &'static str,
+    pub is_logged_in: bool,
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct TrackerNodeList {
+    pub nodes: Vec<TrackerType>,
+    pub total_count: usize,
+    pub page_info: PageInfo,
+}
+
+#[derive(Debug, Default, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateLibraryMangaInput {
+    pub client_mutation_id: Option<String>,
+    pub categories: Option<Vec<i32>>,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateLibraryStatusPayload {
+    pub client_mutation_id: Option<String>,
+    pub is_running: bool,
+    pub total: usize,
+    pub completed: usize,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct CreateBackupPayload {
+    pub client_mutation_id: Option<String>,
+    pub url: String,
+}
