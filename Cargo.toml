@@ -16,7 +16,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 authors = ["Moreno Gummich <github@tacolove.de>"]
 repository = "https://github.com/moreno/tachirust"
@@ -42,15 +42,15 @@ tachirust-engine = { path = "crates/tachirust-engine" }
 tachirust-api = { path = "crates/tachirust-api", default-features = false }
 tachirust-compat-suwayomi = { path = "crates/tachirust-compat-suwayomi" }
 
-argon2 = { version = "0.5", features = ["std"] }
+argon2 = "0.6"
 async-graphql = "7.2"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }
-base64 = "0.22"
-bytes = "1.9"
-flate2 = "1.0"
+base64 = "0.23"
+bytes = "1.12"
+flate2 = "1.1"
 futures-util = "0.3"
-getrandom = "0.2"
+getrandom = "0.4"
 hex = "0.4"
 http-body-util = "0.1"
 image = { version = "0.25", default-features = false, features = [
@@ -60,11 +60,11 @@ image = { version = "0.25", default-features = false, features = [
   "gif",
   "bmp",
 ] }
-prost = "0.13"
+prost = "0.14"
 quick-xml = { version = "0.43", features = ["serialize"] }
-reqwest = { version = "0.12", default-features = false, features = [
+reqwest = { version = "0.13", default-features = false, features = [
   "json",
-  "rustls-tls",
+  "rustls",
   "gzip",
   "brotli",
   "deflate",
@@ -75,7 +75,7 @@ reqwest = { version = "0.12", default-features = false, features = [
 scraper = "0.29"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 slab = "0.4"
 sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio",
@@ -83,9 +83,9 @@ sqlx = { version = "0.9", default-features = false, features = [
   "macros",
 ] }
 subtle = "2.6"
-tempfile = "3.15"
+tempfile = "3.27"
 thiserror = "2.0"
-tokio = { version = "1.43", features = [
+tokio = { version = "1.55", features = [
   "rt-multi-thread",
   "macros",
   "fs",
@@ -96,19 +96,19 @@ tokio = { version = "1.43", features = [
   "net",
 ] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-toml = "0.8"
+toml = "1"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"
-wasmtime = { version = "36.0.25", default-features = false, features = [
+wasmtime = { version = "52", default-features = false, features = [
   "async",
   "cranelift",
   "runtime",
   "std",
 ] }
-wat = "1.225"
+wat = "1.258"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]

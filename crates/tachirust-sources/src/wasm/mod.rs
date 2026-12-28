@@ -57,7 +57,6 @@ pub struct WasmSandboxRuntime {
 impl WasmSandboxRuntime {
     pub fn new(limits: WasmSandboxLimits) -> DomainResult<Arc<Self>> {
         let mut cfg = Config::new();
-        cfg.async_support(true);
         cfg.consume_fuel(true);
         cfg.epoch_interruption(true);
         cfg.wasm_bulk_memory(true);

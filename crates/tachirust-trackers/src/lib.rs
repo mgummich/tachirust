@@ -509,8 +509,7 @@ struct OAuthTokenResp {
 
 fn random_hex(num_bytes: usize) -> DomainResult<String> {
     let mut buf = vec![0_u8; num_bytes];
-    getrandom::getrandom(&mut buf)
-        .map_err(|e| DomainError::Internal(format!("CSPRNG failure: {e}")))?;
+    getrandom::fill(&mut buf).map_err(|e| DomainError::Internal(format!("CSPRNG failure: {e}")))?;
     Ok(hex::encode(buf))
 }
 

@@ -10,7 +10,8 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
@@ -62,17 +63,10 @@ impl BasicAuthCredentials {
             }
         } else {
             let pass_sha256: [u8; 32] = Sha256::digest(password_or_phc.as_bytes()).into();
-            let mut salt_bytes = [0_u8; 16];
-            let argon_phc = if getrandom::getrandom(&mut salt_bytes).is_ok() {
-                SaltString::encode_b64(&salt_bytes).ok().and_then(|salt| {
-                    Argon2::default()
-                        .hash_password(password_or_phc.as_bytes(), &salt)
-                        .ok()
-                        .map(|h| h.to_string())
-                })
-            } else {
-                None
-            };
+            let argon_phc = Argon2::default()
+                .hash_password(password_or_phc.as_bytes())
+                .ok()
+                .map(|h: PasswordHash| h.to_string());
             SecretVerifier::PlainAndArgon {
                 pass_sha256,
                 argon_phc,
@@ -100,7 +94,7 @@ impl BasicAuthCredentials {
         }
 
         let mut raw = [0_u8; 32];
-        getrandom::getrandom(&mut raw)
+        getrandom::fill(&mut raw)
             .map_err(|e| DomainError::Internal(format!("CSPRNG error: {e}")))?;
         let token = format!("tr_{}", hex::encode(raw));
         let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
