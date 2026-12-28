@@ -497,6 +497,17 @@ impl SqliteStorage {
     }
 
     pub async fn list_mangas(&self, filter: &MangaFilter) -> DomainResult<Vec<Manga>> {
+        if filter.limit == Some(0) {
+            return Err(DomainError::Validation(
+                "limit must be at least 1".to_owned(),
+            ));
+        }
+
+        let sort_field = filter.sort_by.unwrap_or_default();
+        let cursor_anchor = match filter.after_id {
+            Some(cursor_id) => Some(self.load_manga_cursor_anchor(cursor_id, sort_field).await?),
+            None => None,
+        };
         let fts_match = filter.query.as_deref().and_then(build_safe_fts_query);
 
         let mut sql = String::from(
@@ -540,32 +551,41 @@ impl SqliteStorage {
         if filter.tracked_only {
             sql.push_str(" AND EXISTS (SELECT 1 FROM manga_tracks mt WHERE mt.manga_id = m.id)");
         }
+        if cursor_anchor.is_some() {
+            let cmp_op = if filter.sort_desc { "<" } else { ">" };
+            if let Some(metric_expr) = numeric_sort_metric_sql(sort_field) {
+                sql.push_str(&format!(
+                    " AND ({metric_expr} {cmp_op} ? OR ({metric_expr} = ? AND \
+                     (m.title > ? COLLATE NOCASE OR (m.title = ? COLLATE NOCASE AND m.id > ?))))"
+                ));
+            } else {
+                sql.push_str(&format!(
+                    " AND (m.title {cmp_op} ? COLLATE NOCASE OR \
+                     (m.title = ? COLLATE NOCASE AND m.id > ?))"
+                ));
+            }
+        }
 
         let dir = if filter.sort_desc { "DESC" } else { "ASC" };
-        match filter.sort_by.unwrap_or_default() {
+        match sort_field {
             MangaSortField::Title => {
-                sql.push_str(&format!(" ORDER BY m.title COLLATE NOCASE {dir}"));
+                sql.push_str(&format!(" ORDER BY m.title COLLATE NOCASE {dir}, m.id ASC"));
             }
             MangaSortField::UnreadCount => {
                 sql.push_str(&format!(
-                    " ORDER BY unread_count {dir}, m.title COLLATE NOCASE ASC"
+                    " ORDER BY unread_count {dir}, m.title COLLATE NOCASE ASC, m.id ASC"
                 ));
             }
-            MangaSortField::LastRead => {
-                sql.push_str(&format!(
-                    " ORDER BY (SELECT COALESCE(MAX(c.last_read_at), 0) FROM chapters c WHERE c.manga_id = m.id) {dir}, m.title COLLATE NOCASE ASC"
-                ));
+            MangaSortField::LastRead | MangaSortField::LatestUpload | MangaSortField::DateAdded => {
+                if let Some(metric_expr) = numeric_sort_metric_sql(sort_field) {
+                    sql.push_str(&format!(
+                        " ORDER BY {metric_expr} {dir}, m.title COLLATE NOCASE ASC, m.id ASC"
+                    ));
+                }
             }
-            MangaSortField::LatestUpload => {
-                sql.push_str(&format!(
-                    " ORDER BY (SELECT COALESCE(MAX(COALESCE(c.uploaded_at, c.fetched_at)), 0) FROM chapters c WHERE c.manga_id = m.id) {dir}, m.title COLLATE NOCASE ASC"
-                ));
-            }
-            MangaSortField::DateAdded => {
-                sql.push_str(&format!(
-                    " ORDER BY COALESCE(m.in_library_at, 0) {dir}, m.title COLLATE NOCASE ASC"
-                ));
-            }
+        }
+        if filter.limit.is_some() {
+            sql.push_str(" LIMIT ?");
         }
 
         // Built from fixed text only; every value is bound below.
@@ -583,6 +603,21 @@ impl SqliteStorage {
         }
         if let Some(st) = filter.status {
             q = q.bind(st as i64);
+        }
+        if let Some(ref anchor) = cursor_anchor {
+            if let Some(metric) = anchor.metric {
+                q = q
+                    .bind(metric)
+                    .bind(metric)
+                    .bind(&anchor.title)
+                    .bind(&anchor.title)
+                    .bind(anchor.id);
+            } else {
+                q = q.bind(&anchor.title).bind(&anchor.title).bind(anchor.id);
+            }
+        }
+        if let Some(lim) = filter.limit {
+            q = q.bind(i64::from(lim));
         }
 
         let rows = q.fetch_all(&self.reader).await.map_err(map_sqlx_err)?;
@@ -621,6 +656,35 @@ impl SqliteStorage {
             out.push(decode_manga_row(&r, cats)?);
         }
         Ok(out)
+    }
+
+    async fn load_manga_cursor_anchor(
+        &self,
+        cursor_id: MangaId,
+        sort_field: MangaSortField,
+    ) -> DomainResult<MangaCursorAnchor> {
+        let sql = match numeric_sort_metric_sql(sort_field) {
+            Some(metric_expr) => {
+                format!("SELECT m.title, {metric_expr} AS sort_metric FROM mangas m WHERE m.id = ?")
+            }
+            None => "SELECT m.title FROM mangas m WHERE m.id = ?".to_owned(),
+        };
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(cursor_id.get())
+            .fetch_optional(&self.reader)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| {
+                DomainError::Validation(format!(
+                    "invalid after_id cursor: manga {cursor_id} not found"
+                ))
+            })?;
+
+        Ok(MangaCursorAnchor {
+            id: cursor_id.get(),
+            title: row.get("title"),
+            metric: numeric_sort_metric_sql(sort_field).map(|_| row.get::<i64, _>("sort_metric")),
+        })
     }
 
     pub async fn patch_manga(&self, id: MangaId, patch: &MangaPatch) -> DomainResult<Manga> {
@@ -2210,6 +2274,28 @@ fn decode_manga_track_row(row: &sqlx::sqlite::SqliteRow) -> MangaTrack {
     }
 }
 
+struct MangaCursorAnchor {
+    id: i64,
+    title: String,
+    metric: Option<i64>,
+}
+
+const fn numeric_sort_metric_sql(sort_field: MangaSortField) -> Option<&'static str> {
+    match sort_field {
+        MangaSortField::Title => None,
+        MangaSortField::UnreadCount => {
+            Some("(SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0)")
+        }
+        MangaSortField::LastRead => Some(
+            "(SELECT COALESCE(MAX(c.last_read_at), 0) FROM chapters c WHERE c.manga_id = m.id)",
+        ),
+        MangaSortField::LatestUpload => Some(
+            "(SELECT COALESCE(MAX(COALESCE(c.uploaded_at, c.fetched_at)), 0) FROM chapters c WHERE c.manga_id = m.id)",
+        ),
+        MangaSortField::DateAdded => Some("COALESCE(m.in_library_at, 0)"),
+    }
+}
+
 /// Sanitizes arbitrary user search input into safe FTS5 prefix tokens (`"one"* "punch"*`).
 fn build_safe_fts_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
@@ -2552,6 +2638,118 @@ mod tests {
         assert_eq!(first.as_ref().map(|j| j.manga_id), Some(ma.id));
         assert_eq!(second.as_ref().map(|j| j.manga_id), Some(mb.id));
         assert!(db.claim_next_download_job(1).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keyset_cursor_pagination_walks_exact_order_across_ties_and_sorts() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        let src_a = descriptor("en.alpha")?;
+        let src_b = descriptor("en.beta")?;
+        db.upsert_source(&src_a).await?;
+        db.upsert_source(&src_b).await?;
+
+        let mk_details = |key: &str, title: &str| {
+            let mut d = details(key);
+            d.title = title.to_owned();
+            d
+        };
+        let mk_ch = |k: &str| RemoteChapter {
+            source_key: k.to_owned(),
+            url: None,
+            title: k.to_owned(),
+            chapter_number: Some(1.0),
+            volume_number: None,
+            scanlator: None,
+            uploaded_at: None,
+        };
+
+        // Include case-insensitive title ties ("Alpha" vs "alpha") and identical unread counts
+        let m1 = db
+            .upsert_manga(&src_a, &mk_details("k1", "Alpha"), true)
+            .await?;
+        let m2 = db
+            .upsert_manga(&src_b, &mk_details("k2", "alpha"), true)
+            .await?;
+        let m3 = db
+            .upsert_manga(&src_a, &mk_details("k3", "Beta"), true)
+            .await?;
+        let m4 = db
+            .upsert_manga(&src_a, &mk_details("k4", "Charlie"), true)
+            .await?;
+        let m5 = db
+            .upsert_manga(&src_a, &mk_details("k5", "Delta"), true)
+            .await?;
+
+        db.sync_chapters(m1.id, &[mk_ch("c1"), mk_ch("c2")]).await?;
+        db.sync_chapters(m2.id, &[mk_ch("c1"), mk_ch("c2")]).await?;
+        db.sync_chapters(m3.id, &[mk_ch("c1"), mk_ch("c2")]).await?;
+        db.sync_chapters(m4.id, &[mk_ch("c1")]).await?;
+        let _ = m5;
+
+        for (sort_by, sort_desc) in [
+            (MangaSortField::Title, false),
+            (MangaSortField::Title, true),
+            (MangaSortField::UnreadCount, true),
+            (MangaSortField::UnreadCount, false),
+        ] {
+            let full: Vec<MangaId> = db
+                .list_mangas(&MangaFilter {
+                    in_library: Some(true),
+                    sort_by: Some(sort_by),
+                    sort_desc,
+                    ..MangaFilter::default()
+                })
+                .await?
+                .into_iter()
+                .map(|m| m.id)
+                .collect();
+            assert_eq!(full.len(), 5);
+
+            let mut paged = Vec::new();
+            let mut cursor = None;
+            loop {
+                let batch = db
+                    .list_mangas(&MangaFilter {
+                        in_library: Some(true),
+                        sort_by: Some(sort_by),
+                        sort_desc,
+                        limit: Some(2),
+                        after_id: cursor,
+                        ..MangaFilter::default()
+                    })
+                    .await?;
+                if batch.is_empty() {
+                    break;
+                }
+                cursor = batch.last().map(|m| m.id);
+                paged.extend(batch.into_iter().map(|m| m.id));
+            }
+            assert_eq!(
+                paged, full,
+                "keyset pages must match full sort for {sort_by:?} desc={sort_desc}"
+            );
+        }
+
+        // Unknown cursor ID and zero limit must return Validation errors
+        assert!(
+            db.list_mangas(&MangaFilter {
+                after_id: Some(MangaId(999_999)),
+                limit: Some(10),
+                ..MangaFilter::default()
+            })
+            .await
+            .is_err()
+        );
+        assert!(
+            db.list_mangas(&MangaFilter {
+                limit: Some(0),
+                ..MangaFilter::default()
+            })
+            .await
+            .is_err()
+        );
         Ok(())
     }
 }

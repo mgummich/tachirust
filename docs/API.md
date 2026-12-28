@@ -112,6 +112,8 @@ Query parameters:
 - `status` (`ongoing` | `completed` | `on_hiatus` | `cancelled` | `licensed` | `publishing_finished`)
 - `sort_by` (`title` | `unread_count` | `last_read` | `latest_upload` | `date_added`)
 - `sort_desc` (`true` | `false`)
+- `limit` (`1..=500`, optional) — Enables keyset cursor pagination and emits `X-Has-More`, `X-Next-Cursor`, and RFC 8288 `Link: <...>; rel="next"` response headers
+- `after_id` (positive manga ID, optional) — Resumes strictly after the cursor item in the active sort order
 
 ### `GET /api/v1/mangas/{id}`
 Returns full manga record including `unread_count`, `downloaded_count`, `chapter_count`, and assigned `category_ids`.
@@ -229,7 +231,7 @@ Deletes a chapter's downloaded `.cbz` archive from disk and clears `is_downloade
 | :--- | :--- | :--- |
 | `GET /api/opds/v1.2` | Navigation | Root OPDS catalog + OpenSearch link |
 | `GET /api/opds/v1.2/opensearch.xml` | OpenSearch | XML search template descriptor |
-| `GET /api/opds/v1.2/library?q=` | Navigation | Library series feed with FTS5 search |
+| `GET /api/opds/v1.2/library?q=&limit=&after_id=` | Navigation | Library series feed with FTS5 search and Atom `<link rel="next">` keyset pagination (default `limit=50`, max `200`; also supported on `/unread`, `/continue`, `/latest`, and `/categories/{id}`) |
 | `GET /api/opds/v1.2/categories` | Navigation | Categories navigation feed |
 | `GET /api/opds/v1.2/categories/{id}` | Navigation | Mangas in category (`0` = Uncategorized) |
 | `GET /api/opds/v1.2/unread` | Navigation | Library series with unread chapters |

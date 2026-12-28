@@ -5,21 +5,24 @@
 //! - Host/Origin checks against other websites driving the user's browser
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::RwLock;
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
-use axum::extract::State;
+use axum::extract::connect_info::ConnectInfo;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use tachirust_domain::{DomainError, DomainResult};
 
@@ -29,6 +32,104 @@ pub const SESSION_COOKIE_NAME: &str = "tachirust_session";
 const DEFAULT_SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 const BASIC_CACHE_TTL: Duration = Duration::from_secs(900);
 const FAILED_LOGIN_DELAY: Duration = Duration::from_millis(500);
+const ARGON2_CONCURRENCY: usize = 4;
+const MAX_CLIENT_BUCKETS: usize = 1024;
+const CLIENT_BUCKET_IDLE_TTL: Duration = Duration::from_secs(600);
+
+/// Normalizes peer addresses so IPv4-mapped IPv6 sockets map to IPv4 and native IPv6 shares a `/64` bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ClientBucket {
+    Unknown,
+    V4(Ipv4Addr),
+    V6Prefix([u16; 4]),
+}
+
+impl ClientBucket {
+    fn from_ip(ip: Option<IpAddr>) -> Self {
+        match ip.map(|addr| addr.to_canonical()) {
+            None => Self::Unknown,
+            Some(IpAddr::V4(v4)) => Self::V4(v4),
+            Some(IpAddr::V6(v6)) => {
+                let segs = v6.segments();
+                Self::V6Prefix([segs[0], segs[1], segs[2], segs[3]])
+            }
+        }
+    }
+}
+
+struct ClientBucketSlot {
+    lock: Arc<AsyncMutex<()>>,
+    last_seen: Instant,
+}
+
+struct ClientBackoffTable {
+    slots: HashMap<ClientBucket, ClientBucketSlot>,
+    overflow: Arc<AsyncMutex<()>>,
+}
+
+impl ClientBackoffTable {
+    fn new() -> Self {
+        Self {
+            slots: HashMap::new(),
+            overflow: Arc::new(AsyncMutex::new(())),
+        }
+    }
+
+    fn lock_for(&mut self, bucket: ClientBucket) -> Arc<AsyncMutex<()>> {
+        let now = Instant::now();
+        if let Some(slot) = self.slots.get_mut(&bucket) {
+            slot.last_seen = now;
+            return Arc::clone(&slot.lock);
+        }
+
+        if self.slots.len() >= MAX_CLIENT_BUCKETS {
+            self.slots.retain(|_, slot| {
+                Arc::strong_count(&slot.lock) > 1
+                    || now.duration_since(slot.last_seen) < CLIENT_BUCKET_IDLE_TTL
+            });
+            if self.slots.len() >= MAX_CLIENT_BUCKETS {
+                let oldest_idle = self
+                    .slots
+                    .iter()
+                    .filter(|(_, slot)| Arc::strong_count(&slot.lock) == 1)
+                    .min_by_key(|(_, slot)| slot.last_seen)
+                    .map(|(&k, _)| k);
+                match oldest_idle {
+                    Some(evict_key) => {
+                        self.slots.remove(&evict_key);
+                    }
+                    // Every tracked bucket has an active check in flight; fall back to shared throttle.
+                    None => return Arc::clone(&self.overflow),
+                }
+            }
+        }
+
+        let lock = Arc::new(AsyncMutex::new(()));
+        self.slots.insert(
+            bucket,
+            ClientBucketSlot {
+                lock: Arc::clone(&lock),
+                last_seen: now,
+            },
+        );
+        lock
+    }
+}
+
+/// Extracts the TCP peer IP when `ConnectInfo<SocketAddr>` is attached; ignores spoofable forwarding headers.
+pub(crate) struct ClientIp(pub Option<IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        Ok(Self(ip))
+    }
+}
 
 enum SecretVerifier {
     PlainAndArgon {
@@ -45,10 +146,10 @@ pub struct BasicAuthCredentials {
     user_sha256: [u8; 32],
     verifier: SecretVerifier,
     sessions: RwLock<HashMap<[u8; 32], u64>>,
-    /// One password check at a time, held during the delay after a wrong password.
-    // shortcut: a flood of wrong passwords also delays real logins (existing sessions keep
-    // working); limit per client address if the server is exposed to the internet.
-    password_checks: Semaphore,
+    /// Caps concurrent Argon2id hash computations globally without holding permits during backoff sleep.
+    argon2_compute: Semaphore,
+    /// Per-client IP / IPv6 `/64` failed-login serialization buckets (bounded LRU).
+    client_backoffs: Mutex<ClientBackoffTable>,
 }
 
 impl BasicAuthCredentials {
@@ -77,7 +178,8 @@ impl BasicAuthCredentials {
             user_sha256,
             verifier,
             sessions: RwLock::new(HashMap::new()),
-            password_checks: Semaphore::new(1),
+            argon2_compute: Semaphore::new(ARGON2_CONCURRENCY),
+            client_backoffs: Mutex::new(ClientBackoffTable::new()),
         }
     }
 
@@ -87,7 +189,21 @@ impl BasicAuthCredentials {
         username: &str,
         password: &str,
     ) -> DomainResult<(String, u64)> {
-        if !self.verify_user_pass_argon2(username, password).await {
+        self.login_and_issue_token_for_client(username, password, None)
+            .await
+    }
+
+    /// Verifies interactive login credentials with failed-attempt backoff scoped to `client_ip`.
+    pub async fn login_and_issue_token_for_client(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: Option<IpAddr>,
+    ) -> DomainResult<(String, u64)> {
+        if !self
+            .verify_user_pass_argon2(username, password, client_ip)
+            .await
+        {
             return Err(DomainError::Validation(
                 "invalid username or password".to_owned(),
             ));
@@ -137,6 +253,14 @@ impl BasicAuthCredentials {
     }
 
     pub async fn verify_header(&self, auth_header: &str) -> bool {
+        self.verify_header_for_client(auth_header, None).await
+    }
+
+    pub async fn verify_header_for_client(
+        &self,
+        auth_header: &str,
+        client_ip: Option<IpAddr>,
+    ) -> bool {
         if let Some(bearer) = auth_header.strip_prefix("Bearer ") {
             return self.verify_token(bearer);
         }
@@ -158,10 +282,11 @@ impl BasicAuthCredentials {
 
         match &self.verifier {
             SecretVerifier::PlainAndArgon { pass_sha256, .. } => {
+                let bucket = self.client_bucket_lock(client_ip);
+                let _client_guard = bucket.lock().await;
                 let p_hash: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
                 let ok = user_ok & bool::from(pass_sha256.ct_eq(&p_hash));
                 if !ok {
-                    let _permit = self.password_checks.acquire().await;
                     tokio::time::sleep(FAILED_LOGIN_DELAY).await;
                 }
                 ok
@@ -178,7 +303,9 @@ impl BasicAuthCredentials {
                 {
                     return true;
                 }
-                let ok = self.verify_argon2(user_ok, argon_phc, pass).await;
+                let ok = self
+                    .verify_argon2(user_ok, argon_phc, pass, client_ip)
+                    .await;
                 if ok && let Ok(mut g) = verified_cache.write() {
                     if g.len() >= 64 {
                         g.retain(|_, &mut exp| exp > now);
@@ -190,7 +317,12 @@ impl BasicAuthCredentials {
         }
     }
 
-    async fn verify_user_pass_argon2(&self, user: &str, pass: &str) -> bool {
+    async fn verify_user_pass_argon2(
+        &self,
+        user: &str,
+        pass: &str,
+        client_ip: Option<IpAddr>,
+    ) -> bool {
         let u_hash: [u8; 32] = Sha256::digest(user.as_bytes()).into();
         let user_ok = bool::from(self.user_sha256.ct_eq(&u_hash));
 
@@ -200,27 +332,52 @@ impl BasicAuthCredentials {
                 ..
             }
             | SecretVerifier::PhcOnly { argon_phc, .. } => {
-                self.verify_argon2(user_ok, argon_phc, pass).await
+                self.verify_argon2(user_ok, argon_phc, pass, client_ip)
+                    .await
             }
             SecretVerifier::PlainAndArgon { pass_sha256, .. } => {
+                let bucket = self.client_bucket_lock(client_ip);
+                let _client_guard = bucket.lock().await;
                 let p_hash: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
-                user_ok & bool::from(pass_sha256.ct_eq(&p_hash))
+                let ok = user_ok & bool::from(pass_sha256.ct_eq(&p_hash));
+                if !ok {
+                    tokio::time::sleep(FAILED_LOGIN_DELAY).await;
+                }
+                ok
             }
         }
     }
 
-    /// Argon2 is slow and memory-hungry on purpose, so it runs off the async threads.
-    async fn verify_argon2(&self, user_ok: bool, phc: &str, pass: &str) -> bool {
-        let _permit = self.password_checks.acquire().await;
-        let (phc, pass) = (phc.to_owned(), pass.to_owned());
-        let pass_ok = tokio::task::spawn_blocking(move || verify_argon2_phc(&phc, &pass))
-            .await
-            .unwrap_or(false);
+    /// Runs Argon2 off async worker threads under a global compute cap while holding only the caller's client bucket during failed-login delay.
+    async fn verify_argon2(
+        &self,
+        user_ok: bool,
+        phc: &str,
+        pass: &str,
+        client_ip: Option<IpAddr>,
+    ) -> bool {
+        let bucket = self.client_bucket_lock(client_ip);
+        let _client_guard = bucket.lock().await;
+        let pass_ok = {
+            let _compute_permit = self.argon2_compute.acquire().await;
+            let (phc, pass) = (phc.to_owned(), pass.to_owned());
+            tokio::task::spawn_blocking(move || verify_argon2_phc(&phc, &pass))
+                .await
+                .unwrap_or(false)
+        };
         let ok = user_ok & pass_ok;
         if !ok {
             tokio::time::sleep(FAILED_LOGIN_DELAY).await;
         }
         ok
+    }
+
+    fn client_bucket_lock(&self, client_ip: Option<IpAddr>) -> Arc<AsyncMutex<()>> {
+        let bucket = ClientBucket::from_ip(client_ip);
+        match self.client_backoffs.lock() {
+            Ok(mut table) => table.lock_for(bucket),
+            Err(poisoned) => poisoned.into_inner().lock_for(bucket),
+        }
     }
 }
 
@@ -315,12 +472,16 @@ pub async fn require_basic_auth(
         return next.run(req).await;
     }
 
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
     let header_ok = match req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        Some(hdr) => expected.verify_header(hdr).await,
+        Some(hdr) => expected.verify_header_for_client(hdr, peer_ip).await,
         None => false,
     };
 

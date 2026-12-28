@@ -11,13 +11,17 @@ use quick_xml::escape::escape;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
-use tachirust_domain::{ChapterId, ListingKind, Manga, MangaFilter, MangaId, MangaSortField};
+use tachirust_domain::{
+    ChapterId, DomainError, ListingKind, Manga, MangaFilter, MangaId, MangaSortField,
+};
 
-use crate::rest::media_response;
+use crate::rest::{encode_query_component, media_response};
 use crate::{ApiError, ApiState};
 
 const ATOM_MIME: &str = "application/atom+xml;profile=opds-catalog;kind=navigation;charset=utf-8";
 const ACQ_MIME: &str = "application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8";
+const DEFAULT_OPDS_PAGE_SIZE: u32 = 50;
+const MAX_OPDS_PAGE_SIZE: u32 = 200;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -103,86 +107,93 @@ async fn opensearch_descriptor() -> Response {
     xml_response(xml, "application/opensearchdescription+xml;charset=utf-8")
 }
 
-#[derive(Debug, Deserialize)]
-struct OpdsSearchQuery {
+#[derive(Debug, Default, Deserialize)]
+struct OpdsPageQuery {
     q: Option<String>,
+    limit: Option<u32>,
+    after_id: Option<i64>,
 }
 
 async fn library_feed(
     State(state): State<ApiState>,
-    Query(query): Query<OpdsSearchQuery>,
+    Query(query): Query<OpdsPageQuery>,
 ) -> Result<Response, ApiError> {
-    let mangas = state
-        .engine
-        .list_mangas(&MangaFilter {
-            in_library: Some(true),
-            query: query.q,
-            ..MangaFilter::default()
-        })
-        .await?;
-
-    Ok(render_manga_list_feed(
+    let filter = MangaFilter {
+        in_library: Some(true),
+        query: query.q.clone(),
+        ..MangaFilter::default()
+    };
+    render_paginated_library_feed(
+        &state,
         "urn:tachirust:opds:library",
         "Library",
         "/api/opds/v1.2/library",
-        &mangas,
-    ))
+        &query,
+        filter,
+    )
+    .await
 }
 
-async fn unread_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
-    let mangas = state
-        .engine
-        .list_mangas(&MangaFilter {
-            in_library: Some(true),
-            unread_only: true,
-            ..MangaFilter::default()
-        })
-        .await?;
-
-    Ok(render_manga_list_feed(
+async fn unread_feed(
+    State(state): State<ApiState>,
+    Query(query): Query<OpdsPageQuery>,
+) -> Result<Response, ApiError> {
+    let filter = MangaFilter {
+        in_library: Some(true),
+        unread_only: true,
+        ..MangaFilter::default()
+    };
+    render_paginated_library_feed(
+        &state,
         "urn:tachirust:opds:unread",
         "Unread Series",
         "/api/opds/v1.2/unread",
-        &mangas,
-    ))
+        &query,
+        filter,
+    )
+    .await
 }
 
-async fn latest_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
-    let mangas = state
-        .engine
-        .list_mangas(&MangaFilter {
-            in_library: Some(true),
-            sort_by: Some(MangaSortField::LatestUpload),
-            sort_desc: true,
-            ..MangaFilter::default()
-        })
-        .await?;
-
-    Ok(render_manga_list_feed(
+async fn latest_feed(
+    State(state): State<ApiState>,
+    Query(query): Query<OpdsPageQuery>,
+) -> Result<Response, ApiError> {
+    let filter = MangaFilter {
+        in_library: Some(true),
+        sort_by: Some(MangaSortField::LatestUpload),
+        sort_desc: true,
+        ..MangaFilter::default()
+    };
+    render_paginated_library_feed(
+        &state,
         "urn:tachirust:opds:latest",
         "Latest Updates",
         "/api/opds/v1.2/latest",
-        &mangas,
-    ))
+        &query,
+        filter,
+    )
+    .await
 }
 
-async fn continue_reading_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
-    let mangas = state
-        .engine
-        .list_mangas(&MangaFilter {
-            in_library: Some(true),
-            sort_by: Some(MangaSortField::LastRead),
-            sort_desc: true,
-            ..MangaFilter::default()
-        })
-        .await?;
-
-    Ok(render_manga_list_feed(
+async fn continue_reading_feed(
+    State(state): State<ApiState>,
+    Query(query): Query<OpdsPageQuery>,
+) -> Result<Response, ApiError> {
+    let filter = MangaFilter {
+        in_library: Some(true),
+        sort_by: Some(MangaSortField::LastRead),
+        sort_desc: true,
+        ..MangaFilter::default()
+    };
+    render_paginated_library_feed(
+        &state,
         "urn:tachirust:opds:continue",
         "Continue Reading",
         "/api/opds/v1.2/continue",
-        &mangas,
-    ))
+        &query,
+        filter,
+    )
+    .await
 }
 
 async fn categories_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
@@ -256,15 +267,27 @@ async fn source_catalog_feed(
     } else {
         Some(ListingKind::Popular)
     };
-    let (mangas, _) = state
+    let page = query.page.max(1);
+    let (mangas, has_next) = state
         .engine
-        .browse_and_persist_catalog(&slug, listing, search_q, &[], query.page.max(1))
+        .browse_and_persist_catalog(&slug, listing, search_q, &[], page)
         .await?;
+
+    let base_href = format!("/api/opds/v1.2/sources/{}", encode_query_component(&slug));
+    let next_href = has_next.then(|| match search_q {
+        Some(q) => format!(
+            "{base_href}?q={}&page={}",
+            encode_query_component(q),
+            page.saturating_add(1)
+        ),
+        None => format!("{base_href}?page={}", page.saturating_add(1)),
+    });
 
     Ok(render_manga_list_feed(
         &format!("urn:tachirust:opds:source:{slug}"),
         &format!("Source: {slug}"),
-        &format!("/api/opds/v1.2/sources/{slug}"),
+        &base_href,
+        next_href.as_deref(),
         &mangas,
     ))
 }
@@ -272,22 +295,99 @@ async fn source_catalog_feed(
 async fn category_mangas_feed(
     State(state): State<ApiState>,
     Path(cat_id): Path<i64>,
+    Query(query): Query<OpdsPageQuery>,
 ) -> Result<Response, ApiError> {
-    let mangas = state
-        .engine
-        .list_mangas(&MangaFilter {
-            in_library: Some(true),
-            category_id: Some(cat_id),
-            ..MangaFilter::default()
-        })
-        .await?;
-
-    Ok(render_manga_list_feed(
+    let filter = MangaFilter {
+        in_library: Some(true),
+        category_id: Some(cat_id),
+        ..MangaFilter::default()
+    };
+    render_paginated_library_feed(
+        &state,
         &format!("urn:tachirust:opds:category:{cat_id}"),
         &format!("Category {cat_id}"),
         &format!("/api/opds/v1.2/categories/{cat_id}"),
+        &query,
+        filter,
+    )
+    .await
+}
+
+async fn render_paginated_library_feed(
+    state: &ApiState,
+    feed_id: &str,
+    title: &str,
+    base_href: &str,
+    page_q: &OpdsPageQuery,
+    mut filter: MangaFilter,
+) -> Result<Response, ApiError> {
+    let limit = page_q.limit.unwrap_or(DEFAULT_OPDS_PAGE_SIZE);
+    if !(1..=MAX_OPDS_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError(DomainError::Validation(format!(
+            "OPDS limit must be between 1 and {MAX_OPDS_PAGE_SIZE}"
+        ))));
+    }
+    let after_id = match page_q.after_id {
+        Some(id) if id <= 0 => {
+            return Err(ApiError(DomainError::Validation(
+                "after_id must be a positive manga ID".to_owned(),
+            )));
+        }
+        Some(id) => Some(MangaId(id)),
+        None => None,
+    };
+
+    filter.limit = Some(limit.saturating_add(1));
+    filter.after_id = after_id;
+
+    let mut mangas = state.engine.list_mangas(&filter).await?;
+    let cap = limit as usize;
+    let has_more = mangas.len() > cap;
+    if has_more {
+        mangas.truncate(cap);
+    }
+
+    let self_href = build_opds_feed_href(base_href, page_q.q.as_deref(), page_q.limit, after_id);
+    let next_href = if has_more {
+        mangas
+            .last()
+            .map(|m| build_opds_feed_href(base_href, page_q.q.as_deref(), Some(limit), Some(m.id)))
+    } else {
+        None
+    };
+
+    Ok(render_manga_list_feed(
+        feed_id,
+        title,
+        &self_href,
+        next_href.as_deref(),
         &mangas,
     ))
+}
+
+fn build_opds_feed_href(
+    base_href: &str,
+    q: Option<&str>,
+    limit: Option<u32>,
+    after_id: Option<MangaId>,
+) -> String {
+    let mut params = Vec::with_capacity(3);
+    if let Some(search) = q
+        && !search.is_empty()
+    {
+        params.push(format!("q={}", encode_query_component(search)));
+    }
+    if let Some(lim) = limit {
+        params.push(format!("limit={lim}"));
+    }
+    if let Some(cursor) = after_id {
+        params.push(format!("after_id={cursor}"));
+    }
+    if params.is_empty() {
+        base_href.to_owned()
+    } else {
+        format!("{base_href}?{}", params.join("&"))
+    }
 }
 
 async fn manga_acquisition_feed(
@@ -299,10 +399,11 @@ async fn manga_acquisition_feed(
     let chapters = state.engine.list_chapters(mid).await?;
 
     let feed_updated = unix_to_rfc3339_utc(manga.updated_at);
-    let mut xml = feed_header_with_updated(
+    let mut xml = feed_header_with_links(
         &format!("urn:tachirust:opds:manga:{id}"),
         &manga.title,
         &format!("/api/opds/v1.2/mangas/{id}"),
+        None,
         &feed_updated,
     );
 
@@ -422,14 +523,20 @@ async fn stream_pse_page(
     Ok(media_response(payload, &headers))
 }
 
-fn render_manga_list_feed(id: &str, title: &str, self_href: &str, mangas: &[Manga]) -> Response {
+fn render_manga_list_feed(
+    id: &str,
+    title: &str,
+    self_href: &str,
+    next_href: Option<&str>,
+    mangas: &[Manga],
+) -> Response {
     let latest_ts = mangas
         .iter()
         .map(|m| m.updated_at)
         .max()
         .unwrap_or_else(current_unix_secs);
     let feed_updated = unix_to_rfc3339_utc(latest_ts);
-    let mut xml = feed_header_with_updated(id, title, self_href, &feed_updated);
+    let mut xml = feed_header_with_links(id, title, self_href, next_href, &feed_updated);
     for m in mangas {
         let entry_updated = unix_to_rfc3339_utc(m.updated_at);
         xml.push_str("  <entry>\n");
@@ -468,11 +575,17 @@ fn render_manga_list_feed(id: &str, title: &str, self_href: &str, mangas: &[Mang
 
 fn feed_header(id: &str, title: &str, self_href: &str) -> String {
     let now_iso = unix_to_rfc3339_utc(current_unix_secs());
-    feed_header_with_updated(id, title, self_href, &now_iso)
+    feed_header_with_links(id, title, self_href, None, &now_iso)
 }
 
-fn feed_header_with_updated(id: &str, title: &str, self_href: &str, updated_iso: &str) -> String {
-    format!(
+fn feed_header_with_links(
+    id: &str,
+    title: &str,
+    self_href: &str,
+    next_href: Option<&str>,
+    updated_iso: &str,
+) -> String {
+    let mut header = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <feed xmlns=\"http://www.w3.org/2005/Atom\" \
                xmlns:dcterms=\"http://purl.org/dc/terms/\" \
@@ -489,7 +602,14 @@ fn feed_header_with_updated(id: &str, title: &str, self_href: &str, updated_iso:
         escape(title),
         escape(updated_iso),
         escape(self_href)
-    )
+    );
+    if let Some(next) = next_href {
+        header.push_str(&format!(
+            "  <link rel=\"next\" href=\"{}\" type=\"{ATOM_MIME}\"/>\n",
+            escape(next)
+        ));
+    }
+    header
 }
 
 fn push_nav_entry(xml: &mut String, id: &str, title: &str, href: &str, summary: &str) {

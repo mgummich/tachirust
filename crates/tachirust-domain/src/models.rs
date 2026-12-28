@@ -244,6 +244,12 @@ pub struct MangaFilter {
     pub sort_by: Option<MangaSortField>,
     #[serde(default)]
     pub sort_desc: bool,
+    /// Maximum number of records to return (`None` returns the full unpaginated result set).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Keyset cursor: resume strictly after this `MangaId` in the active sort order.
+    #[serde(default)]
+    pub after_id: Option<MangaId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

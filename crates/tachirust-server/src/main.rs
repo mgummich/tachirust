@@ -167,12 +167,15 @@ async fn run() -> DomainResult<()> {
     );
 
     let stopping = Arc::clone(&engine);
-    let serve_res = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            stopping.begin_shutdown();
-        })
-        .await;
+    let serve_res = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        stopping.begin_shutdown();
+    })
+    .await;
 
     info!("shutting down workers and flushing SQLite WAL...");
     engine.shutdown().await;

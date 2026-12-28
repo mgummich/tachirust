@@ -23,7 +23,7 @@ use tachirust_domain::{
     TrackerAccountInfo, TrackerSearchItem, UpdaterStatus, UpsertMangaTrack,
 };
 
-use crate::auth::{SESSION_COOKIE_NAME, extract_session_cookie};
+use crate::auth::{ClientIp, SESSION_COOKIE_NAME, extract_session_cookie};
 use crate::{ApiError, ApiState};
 
 const MIB: usize = 1024 * 1024;
@@ -342,6 +342,8 @@ async fn import_source_manga(
     Ok((StatusCode::CREATED, Json(manga)))
 }
 
+const MAX_MANGAS_PAGE_LIMIT: u32 = 500;
+
 #[derive(Debug, Deserialize)]
 struct ListMangasQuery {
     in_library: Option<bool>,
@@ -357,15 +359,34 @@ struct ListMangasQuery {
     sort_by: Option<MangaSortField>,
     #[serde(default)]
     sort_desc: bool,
+    limit: Option<u32>,
+    after_id: Option<i64>,
 }
 
 async fn list_mangas(
     State(state): State<ApiState>,
     Query(q): Query<ListMangasQuery>,
-) -> Result<Json<Vec<Manga>>, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(lim) = q.limit
+        && !(1..=MAX_MANGAS_PAGE_LIMIT).contains(&lim)
+    {
+        return Err(ApiError(DomainError::Validation(format!(
+            "limit must be between 1 and {MAX_MANGAS_PAGE_LIMIT}"
+        ))));
+    }
+    let after_id = match q.after_id {
+        Some(id) if id <= 0 => {
+            return Err(ApiError(DomainError::Validation(
+                "after_id must be a positive manga ID".to_owned(),
+            )));
+        }
+        Some(id) => Some(MangaId(id)),
+        None => None,
+    };
+
     let filter = MangaFilter {
         in_library: Some(q.in_library.unwrap_or(true)),
-        query: q.q,
+        query: q.q.clone(),
         category_id: q.category_id,
         unread_only: q.unread_only,
         downloaded_only: q.downloaded_only,
@@ -373,8 +394,96 @@ async fn list_mangas(
         tracked_only: q.tracked_only,
         sort_by: q.sort_by,
         sort_desc: q.sort_desc,
+        limit: q.limit.map(|lim| lim.saturating_add(1)),
+        after_id,
     };
-    Ok(Json(state.engine.list_mangas(&filter).await?))
+
+    let mut mangas = state.engine.list_mangas(&filter).await?;
+    let Some(lim) = q.limit else {
+        return Ok(Json(mangas).into_response());
+    };
+
+    let page_cap = lim as usize;
+    let has_more = mangas.len() > page_cap;
+    if has_more {
+        mangas.truncate(page_cap);
+    }
+    let next_cursor = if has_more {
+        mangas.last().map(|m| m.id)
+    } else {
+        None
+    };
+
+    let mut resp = Json(mangas).into_response();
+    resp.headers_mut().insert(
+        "x-has-more",
+        HeaderValue::from_static(if has_more { "true" } else { "false" }),
+    );
+    if let Some(cursor) = next_cursor {
+        let next_href = build_mangas_next_href(&q, lim, cursor);
+        if let Ok(cursor_hv) = HeaderValue::from_str(&cursor.to_string()) {
+            resp.headers_mut().insert("x-next-cursor", cursor_hv);
+        }
+        if let Ok(link_hv) = HeaderValue::from_str(&format!("<{next_href}>; rel=\"next\"")) {
+            resp.headers_mut().insert(header::LINK, link_hv);
+        }
+    }
+    Ok(resp)
+}
+
+fn build_mangas_next_href(q: &ListMangasQuery, limit: u32, next_cursor: MangaId) -> String {
+    let mut params = Vec::with_capacity(10);
+    if let Some(in_lib) = q.in_library {
+        params.push(format!("in_library={in_lib}"));
+    }
+    if let Some(ref search) = q.q
+        && !search.is_empty()
+    {
+        params.push(format!("q={}", encode_query_component(search)));
+    }
+    if let Some(cat_id) = q.category_id {
+        params.push(format!("category_id={cat_id}"));
+    }
+    if q.unread_only {
+        params.push("unread_only=true".to_owned());
+    }
+    if q.downloaded_only {
+        params.push("downloaded_only=true".to_owned());
+    }
+    if let Some(status) = q.status
+        && let Ok(val) = serde_json::to_value(status)
+        && let Some(s) = val.as_str()
+    {
+        params.push(format!("status={s}"));
+    }
+    if q.tracked_only {
+        params.push("tracked_only=true".to_owned());
+    }
+    if let Some(sort_by) = q.sort_by
+        && let Ok(val) = serde_json::to_value(sort_by)
+        && let Some(s) = val.as_str()
+    {
+        params.push(format!("sort_by={s}"));
+    }
+    if q.sort_desc {
+        params.push("sort_desc=true".to_owned());
+    }
+    params.push(format!("limit={limit}"));
+    params.push(format!("after_id={next_cursor}"));
+    format!("/api/v1/mangas?{}", params.join("&"))
+}
+
+pub(crate) fn encode_query_component(raw: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 async fn get_manga(
@@ -960,6 +1069,7 @@ struct AuthStatusResponse {
 
 async fn auth_status(
     State(state): State<ApiState>,
+    ClientIp(client_ip): ClientIp,
     headers: HeaderMap,
 ) -> Json<AuthStatusResponse> {
     let Some(ref creds) = state.auth else {
@@ -972,7 +1082,7 @@ async fn auth_status(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        Some(hdr) => creds.verify_header(hdr).await,
+        Some(hdr) => creds.verify_header_for_client(hdr, client_ip).await,
         None => false,
     };
     let cookie_ok =
@@ -985,6 +1095,7 @@ async fn auth_status(
 
 async fn auth_login(
     State(state): State<ApiState>,
+    ClientIp(client_ip): ClientIp,
     Json(body): Json<LoginBody>,
 ) -> Result<Response, ApiError> {
     let Some(ref creds) = state.auth else {
@@ -997,7 +1108,7 @@ async fn auth_login(
     };
 
     let Ok((token, expires_at)) = creds
-        .login_and_issue_token(&body.username, &body.password)
+        .login_and_issue_token_for_client(&body.username, &body.password, client_ip)
         .await
     else {
         return Ok(crate::error::unauthorized_problem(

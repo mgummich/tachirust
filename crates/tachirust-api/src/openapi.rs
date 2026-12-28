@@ -91,7 +91,7 @@ fn system_and_source_paths() -> Value {
 
 fn library_and_ops_paths() -> Value {
     json!({
-        "/mangas": { "get": { "summary": "Query library with FTS5, category, unread/downloaded/status/tracked filters, and sorting" } },
+        "/mangas": { "get": { "summary": "Query library with FTS5, category, unread/downloaded/status/tracked filters, sorting, and keyset cursor pagination (limit, after_id)" } },
         "/mangas/{id}": {
             "get": { "summary": "Get manga details and counts" },
             "patch": { "summary": "Update library flag, update_strategy, reader/chapter flags, or scanlator_filter" }

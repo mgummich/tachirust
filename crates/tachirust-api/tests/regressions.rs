@@ -408,3 +408,169 @@ async fn wrong_passwords_are_slowed_down() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn wrong_passwords_are_sharded_per_client_subnet_without_blocking_other_clients() -> TestResult
+{
+    use axum::extract::connect_info::ConnectInfo;
+    use std::net::{IpAddr, SocketAddr};
+
+    // 1. Two distinct addresses inside the same IPv6 /64 subnet share one backoff bucket.
+    let creds = BasicAuthCredentials::new("reader", "secret");
+    let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse()?;
+    let v6_b: IpAddr = "2001:db8:abcd:1234::9999".parse()?;
+    let subnet_start = std::time::Instant::now();
+    let (ra, rb) = tokio::join!(
+        creds.login_and_issue_token_for_client("reader", "wrong-a", Some(v6_a)),
+        creds.login_and_issue_token_for_client("reader", "wrong-b", Some(v6_b)),
+    );
+    assert!(ra.is_err() && rb.is_err());
+    assert!(
+        subnet_start.elapsed() >= Duration::from_secs(1),
+        "hosts within the same IPv6 /64 must share backoff serialization"
+    );
+
+    // 2. Through the HTTP router, an attacker flooding wrong logins from one IP must not stall another IP.
+    let fx = Fixture::new(EngineConfig::default()).await?;
+    let app = build_router(
+        fx.engine.clone(),
+        Some(BasicAuthCredentials::new("reader", "secret")),
+    );
+    let attacker_addr: SocketAddr = "198.51.100.10:50000".parse()?;
+    let legit_addr: SocketAddr = "203.0.113.7:50001".parse()?;
+
+    let mk_login = |addr: SocketAddr, pass: &str| {
+        Request::post("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(ConnectInfo(addr))
+            .body(Body::from(format!(
+                r#"{{"username":"reader","password":"{pass}"}}"#
+            )))
+    };
+
+    let attacker_req1 = mk_login(attacker_addr, "bad-1")?;
+    let attacker_req2 = mk_login(attacker_addr, "bad-2")?;
+    let legit_req = mk_login(legit_addr, "secret")?;
+
+    let app_att1 = app.clone();
+    let app_att2 = app.clone();
+    let attacker_flood = tokio::spawn(async move {
+        let (Ok(r1), Ok(r2)) = tokio::join!(
+            app_att1.oneshot(attacker_req1),
+            app_att2.oneshot(attacker_req2)
+        );
+        (r1.status(), r2.status())
+    });
+
+    // Give attacker tasks time to enter their 500ms failed-login backoff sleep
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let legit_start = std::time::Instant::now();
+    let Ok(legit_resp) = app.oneshot(legit_req).await;
+    let legit_elapsed = legit_start.elapsed();
+    assert_eq!(legit_resp.status(), StatusCode::OK);
+    assert!(
+        legit_elapsed < Duration::from_millis(450),
+        "legitimate client IP must not wait behind attacker IP backoff (took {legit_elapsed:?})"
+    );
+
+    let (s1, s2) = attacker_flood.await?;
+    assert_eq!(s1, StatusCode::UNAUTHORIZED);
+    assert_eq!(s2, StatusCode::UNAUTHORIZED);
+    fx.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_and_opds_keyset_pagination_walk_library_without_duplicates_or_gaps() -> TestResult {
+    let fx = Fixture::new(EngineConfig::default()).await?;
+    for title in ["Series C", "Series A", "Series E", "Series B", "Series D"] {
+        fx.import(title).await?;
+    }
+    let app = build_router(fx.engine.clone(), None);
+
+    // 1. Walk REST /api/v1/mangas via RFC 8288 Link + X-Next-Cursor + X-Has-More headers
+    let mut rest_titles = Vec::new();
+    let mut next_uri = Some("/api/v1/mangas?sort_by=title&limit=2".to_owned());
+    let mut pages = 0_usize;
+    while let Some(uri) = next_uri.take() {
+        pages += 1;
+        let Ok(resp) = app
+            .clone()
+            .oneshot(Request::get(&uri).body(Body::empty())?)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let has_more = resp
+            .headers()
+            .get("x-has-more")
+            .and_then(|v| v.to_str().ok())
+            == Some("true");
+        let link_hdr = resp
+            .headers()
+            .get(header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+
+        let body = resp.into_body().collect().await?.to_bytes();
+        let items: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
+        assert!(items.len() <= 2);
+        for item in &items {
+            if let Some(t) = item["title"].as_str() {
+                rest_titles.push(t.to_owned());
+            }
+        }
+
+        if has_more {
+            let raw_link = link_hdr.as_deref().unwrap_or("");
+            let extracted = raw_link
+                .strip_prefix('<')
+                .and_then(|s| s.split_once(">; rel=\"next\""))
+                .map(|(href, _)| href.to_owned());
+            assert!(extracted.is_some(), "missing rel=next Link header");
+            next_uri = extracted;
+        } else {
+            assert!(link_hdr.is_none());
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        rest_titles,
+        vec!["Series A", "Series B", "Series C", "Series D", "Series E"]
+    );
+
+    // 2. Walk OPDS /api/opds/v1.2/library?limit=2 via Atom <link rel="next" href="..."/>
+    let mut opds_titles = Vec::new();
+    let mut opds_uri = Some("/api/opds/v1.2/library?limit=2".to_owned());
+    let mut opds_pages = 0_usize;
+    while let Some(uri) = opds_uri.take() {
+        opds_pages += 1;
+        let Ok(resp) = app
+            .clone()
+            .oneshot(Request::get(&uri).body(Body::empty())?)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let xml_bytes = resp.into_body().collect().await?.to_bytes();
+        let xml = String::from_utf8_lossy(&xml_bytes);
+
+        for chunk in xml.split("<entry>").skip(1) {
+            if let Some((_, rest)) = chunk.split_once("<title>")
+                && let Some((title, _)) = rest.split_once("</title>")
+            {
+                opds_titles.push(title.to_owned());
+            }
+        }
+
+        opds_uri = xml
+            .split("<link rel=\"next\" href=\"")
+            .nth(1)
+            .and_then(|s| s.split_once('"'))
+            .map(|(href, _)| href.replace("&amp;", "&"));
+    }
+    assert_eq!(opds_pages, 3);
+    assert_eq!(
+        opds_titles,
+        vec!["Series A", "Series B", "Series C", "Series D", "Series E"]
+    );
+
+    fx.engine.shutdown().await;
+    Ok(())
+}
