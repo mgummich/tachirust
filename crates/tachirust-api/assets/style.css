@@ -7,7 +7,6 @@
   --muted: #8b949e;
   --accent: #e06c3b;
   --accent-hover: #f07e4e;
-  --ok: #2ea043;
   --danger: #da3633;
   --radius: 8px;
 }
@@ -198,8 +197,11 @@ body {
 .detail-cover { width: 160px; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; background: var(--surface-2); }
 .detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .muted { color: var(--muted); }
+.row-title { font-weight: 600; }
+.sub-note { font-size: 12px; }
 
 .chapter-list, .stack-list { display: flex; flex-direction: column; gap: 8px; }
+.stack-list.compact { gap: 6px; }
 .chapter-row, .list-row {
   background: var(--surface);
   border: 1px solid var(--border);

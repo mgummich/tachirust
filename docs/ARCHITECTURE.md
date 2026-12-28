@@ -18,8 +18,14 @@
 tachirust/
 ├── Cargo.toml                        # Workspace lints (#![forbid(unsafe_code)], deny unwrap/expect)
 ├── docs/
+│   ├── API.md
+│   ├── ARCHITECTURE.md
 │   ├── CLEAN_ROOM_SPEC.md
-│   └── ARCHITECTURE.md
+│   ├── CONFIGURATION.md
+│   ├── DEPLOYMENT.md
+│   └── PLUGIN_DEVELOPMENT.md
+├── sdk/
+│   └── tachirust-plugin-sdk/         # Safe Rust guest SDK for wasm32-unknown-unknown source plugins
 └── crates/
     ├── tachirust-domain/             # Entities, newtypes, error taxonomy, core traits (zero IO deps)
     ├── tachirust-net/                # reqwest+rustls client, SSRF filter, per-host rate limiter, FlareSolverr
@@ -174,8 +180,11 @@ CREATE INDEX idx_download_jobs_queue ON download_jobs(state, priority ASC, id AS
 CREATE TABLE tracker_accounts (
     tracker_id      TEXT PRIMARY KEY,               -- 'anilist' | 'myanimelist' | 'mangaupdates'
     username        TEXT,
-    token_json_enc  BLOB NOT NULL,                  -- Zeroized in RAM; restricted 0600 key/storage
+    access_token    TEXT NOT NULL,
+    refresh_token   TEXT,
     expires_at      INTEGER,
+    client_id       TEXT,
+    client_secret   TEXT,
     updated_at      INTEGER NOT NULL
 );
 
@@ -201,6 +210,15 @@ CREATE TABLE settings (
     key             TEXT PRIMARY KEY,
     value_json      TEXT NOT NULL,
     updated_at      INTEGER NOT NULL
+);
+
+-- Arbitrary per-entity client metadata (compat GraphQL `*.meta` key-value store)
+CREATE TABLE entity_meta (
+    entity_type     TEXT NOT NULL,                  -- 'global' | 'manga' | 'chapter' | 'category' | 'source'
+    entity_id       INTEGER NOT NULL,
+    key             TEXT NOT NULL,
+    value           TEXT NOT NULL,
+    PRIMARY KEY (entity_type, entity_id, key)
 );
 ```
 
@@ -231,23 +249,23 @@ CREATE TABLE settings (
 ## 4. Sandboxed Source Runtime (`tachirust-sources`)
 
 ### 4.1 Unified Rust Trait
-All drivers (`LocalDriver`, `MangaDexDriver`, `DeclarativeDriver`, `WasmWitDriver`, `AidokuAixDriver`) implement one async trait:
+All drivers (`LocalSource`, `MangaDexSource`, `DeclarativeSource`, `WasmNativeSource`, `AidokuAixSource`) implement one async trait:
 
 ```rust
 #[async_trait::async_trait]
 pub trait MangaSource: Send + Sync {
     fn descriptor(&self) -> &SourceDescriptor;
-    async fn fetch_listing(&self, kind: ListingKind, page: u32) -> Result<MangaPage, SourceError>;
-    async fn search(&self, query: &str, filters: &[FilterValue], page: u32) -> Result<MangaPage, SourceError>;
-    async fn fetch_manga_details(&self, key: &str) -> Result<MangaDetails, SourceError>;
-    async fn fetch_chapters(&self, manga_key: &str) -> Result<Vec<RemoteChapter>, SourceError>;
-    async fn fetch_page_list(&self, manga_key: &str, chapter_key: &str) -> Result<Vec<PageRef>, SourceError>;
-    async fn fetch_image(&self, image_req: &ImageRequest) -> Result<ByteStream, SourceError>;
+    async fn fetch_listing(&self, kind: ListingKind, page: u32) -> DomainResult<MangaPage>;
+    async fn search(&self, query: &str, filters: &[FilterValue], page: u32) -> DomainResult<MangaPage>;
+    async fn fetch_manga_details(&self, source_key: &str) -> DomainResult<MangaDetails>;
+    async fn fetch_chapters(&self, manga_key: &str) -> DomainResult<Vec<RemoteChapter>>;
+    async fn fetch_page_list(&self, manga_key: &str, chapter_key: &str) -> DomainResult<Vec<PageRef>>;
+    async fn fetch_image(&self, req: &ImageRequest) -> DomainResult<MediaPayload>;
 }
 ```
 
 ### 4.2 Wasmtime Security & Resource Controls
-1. **Shared `wasmtime::Engine`, Compiled Module Cache**: `.wasm` modules are AOT/JIT compiled once on install and serialized (`Engine::precompile_module`) to disk cache so instantiation takes `< 100 µs` and near-zero extra RAM.
+1. **Shared `wasmtime::Engine` & In-Memory `Module` Reuse**: `.wasm` modules are JIT-compiled once when loaded or installed and shared across concurrent calls so per-request instantiation is lightweight.
 2. **Ephemeral `Store<HostCallCtx>` Per Invocation**:
    - **Linear Memory Cap**: `32 MiB` hard ceiling via `ResourceLimiter`.
    - **CPU Fuel + Wall-Clock Epoch Timeout**: Default `50_000_000` instructions fuel + `20s` wall-clock epoch deadline (interrupts infinite loops even across host async awaits).
@@ -306,8 +324,8 @@ flowchart TD
 - `GET|POST|PATCH|DELETE /api/v1/categories` — Category management & manga assignments.
 - `GET|POST|DELETE /api/v1/downloads` — Queue state, enqueue, reorder, pause/resume.
 - `POST /api/v1/updater/run` — Trigger global or category library update.
-- `GET /api/v1/events` — Multiplexed **Server-Sent Events** (`download.progress`, `download.state`, `updater.progress`, `library.changed`) with tiny framing overhead.
-- `POST /api/v1/backups/export`, `POST /api/v1/backups/import` — Streaming `.tachibk` backup/restore.
+- `GET /api/v1/events` — Multiplexed **Server-Sent Events** (`download.progress`, `download.queue_state`, `updater.progress`, `library.updated`, `chapters.refreshed`) with tiny framing overhead.
+- `GET /api/v1/backups/export`, `POST /api/v1/backups/import` — Streaming `.tachibk` backup/restore.
 - `GET /api/opds/v1.2/*` — Full OPDS 1.2 + OPDS-PSE v1.1 XML feeds.
 
 ### 5.2 Optional Suwayomi Compatibility Adapter (`tachirust-compat-suwayomi`)
@@ -321,7 +339,7 @@ flowchart TD
 
 | Common Manga Server Failure Mode | Root Cause in Traditional Servers | TachiRust Mitigation |
 | :--- | :--- | :--- |
-| **500 MB–2 GB idle RAM / OOM kills on NAS/Raspberry Pi** | JVM heap + loaded DEX classes + uncollected DOM trees | Native Rust binary, `wasmtime` precompiled modules, per-call `Slab` teardown (`< 25 MB` idle) |
+| **500 MB–2 GB idle RAM / OOM kills on NAS/Raspberry Pi** | JVM heap + loaded DEX classes + uncollected DOM trees | Native Rust binary, shared `wasmtime::Module` instances, per-call `Slab` teardown (`< 25 MB` idle) |
 | **Corrupted `.cbz` or Cloudflare HTML saved as `001.jpg`** | Saving HTTP 200/403 bodies blindly without content validation or atomic rename | Magic-byte header verification (`jpeg`/`png`/`webp`/`avif`/`gif`) + `.cbz.tmp` `fsync` + atomic `rename()` |
 | **`SQLITE_BUSY` / locked DB during batch updates** | Multiple writer connections competing for SQLite lock | Single serialized writer pool + `N` read-only WAL connections |
 | **Hung update queue from broken scraper** | Blocking socket or infinite regex/loop inside extension | Per-request timeout + Wasmtime CPU fuel cap + 20s epoch interruption |

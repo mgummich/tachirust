@@ -2,13 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::warn;
 
 use tachirust_domain::{
     Category, CategoryId, ChapterId, DomainError, DomainEvent, DomainResult, Manga, MangaFilter,
-    PublicationStatus, UpdateStrategy, UpdaterStatus,
+    PublicationStatus, UpdateStrategy, UpdaterStatus, unix_timestamp_secs,
 };
 
 use crate::AppEngine;
@@ -92,12 +91,7 @@ impl AppEngine {
             let mut guard = engine.updater_state.lock().await;
             guard.running = false;
             if let Ok((refreshed_mangas, new_chapters)) = result {
-                guard.last_finished_at = Some(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64,
-                );
+                guard.last_finished_at = Some(unix_timestamp_secs());
                 engine.emit(DomainEvent::UpdaterCompleted {
                     refreshed_mangas,
                     new_chapters,

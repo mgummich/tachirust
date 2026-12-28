@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
@@ -11,12 +11,37 @@ use tachirust_domain::{
     MangaFilter, MangaId, MangaPatch, MangaSortField, MangaSummary, MangaTrack, PluginRepo,
     PublicationStatus, ReadingHistoryEntry, RemoteChapter, SourceDescriptor, SourceNumericId,
     SourceSlug, TrackerTokenRecord, UpdateStrategy, UpsertMangaTrack,
+    unix_timestamp_secs as unix_now,
 };
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase4_trackers.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_phase6_parity.sql");
 const MAX_DOWNLOAD_ATTEMPTS: i64 = 3;
+
+pub struct UpsertTrackerToken<'a> {
+    pub tracker_id: &'a str,
+    pub username: Option<&'a str>,
+    pub access_token: &'a str,
+    pub refresh_token: Option<&'a str>,
+    pub expires_at: Option<i64>,
+    pub client_id: Option<&'a str>,
+    pub client_secret: Option<&'a str>,
+}
+
+pub struct BackupChapterMerge<'a> {
+    pub manga_id: MangaId,
+    pub source_key: &'a str,
+    pub title: &'a str,
+    pub scanlator: Option<&'a str>,
+    pub chapter_number: Option<f64>,
+    pub source_order: i64,
+    pub uploaded_at: Option<i64>,
+    pub is_read: bool,
+    pub is_bookmarked: bool,
+    pub last_page_read: u32,
+    pub last_read_at: Option<i64>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DataPaths {
@@ -1439,22 +1464,23 @@ impl SqliteStorage {
         username: Option<&str>,
         access_token: &str,
     ) -> DomainResult<()> {
-        self.upsert_tracker_oauth_tokens(tracker_id, username, access_token, None, None, None, None)
-            .await
+        self.upsert_tracker_oauth_tokens(&UpsertTrackerToken {
+            tracker_id,
+            username,
+            access_token,
+            refresh_token: None,
+            expires_at: None,
+            client_id: None,
+            client_secret: None,
+        })
+        .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_tracker_oauth_tokens(
         &self,
-        tracker_id: &str,
-        username: Option<&str>,
-        access_token: &str,
-        refresh_token: Option<&str>,
-        expires_at: Option<i64>,
-        client_id: Option<&str>,
-        client_secret: Option<&str>,
+        params: &UpsertTrackerToken<'_>,
     ) -> DomainResult<()> {
-        if access_token.trim().is_empty() {
+        if params.access_token.trim().is_empty() {
             return Err(DomainError::Validation(
                 "tracker access_token must not be empty".to_owned(),
             ));
@@ -1475,13 +1501,13 @@ impl SqliteStorage {
                 client_secret = COALESCE(excluded.client_secret, tracker_accounts.client_secret),
                 updated_at = excluded.updated_at",
         )
-        .bind(tracker_id)
-        .bind(username)
-        .bind(access_token.trim())
-        .bind(refresh_token)
-        .bind(expires_at)
-        .bind(client_id)
-        .bind(client_secret)
+        .bind(params.tracker_id)
+        .bind(params.username)
+        .bind(params.access_token.trim())
+        .bind(params.refresh_token)
+        .bind(params.expires_at)
+        .bind(params.client_id)
+        .bind(params.client_secret)
         .bind(now)
         .execute(&self.writer)
         .await
@@ -1496,16 +1522,6 @@ impl SqliteStorage {
             .await
             .map_err(map_sqlx_err)?;
         Ok(())
-    }
-
-    pub async fn get_tracker_token(
-        &self,
-        tracker_id: &str,
-    ) -> DomainResult<Option<(Option<String>, String, i64)>> {
-        Ok(self
-            .get_tracker_token_record(tracker_id)
-            .await?
-            .map(|r| (r.username, r.access_token, r.updated_at)))
     }
 
     pub async fn get_tracker_token_record(
@@ -2004,21 +2020,7 @@ impl WriteTx {
     }
 
     /// Monotonically merges a chapter from a `.tachibk` backup (OR-merging `is_read`/`is_bookmarked` and `MAX(last_page_read)`).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn merge_backup_chapter(
-        &mut self,
-        manga_id: MangaId,
-        source_key: &str,
-        title: &str,
-        scanlator: Option<&str>,
-        chapter_number: Option<f64>,
-        source_order: i64,
-        uploaded_at: Option<i64>,
-        is_read: bool,
-        is_bookmarked: bool,
-        last_page_read: u32,
-        last_read_at: Option<i64>,
-    ) -> DomainResult<()> {
+    pub async fn merge_backup_chapter(&mut self, ch: &BackupChapterMerge<'_>) -> DomainResult<()> {
         let now = unix_now();
         sqlx::query(
             "INSERT INTO chapters (
@@ -2038,18 +2040,18 @@ impl WriteTx {
                     MAX(chapters.last_read_at, excluded.last_read_at),
                     chapters.last_read_at, excluded.last_read_at)",
         )
-        .bind(manga_id.get())
-        .bind(source_key)
-        .bind(title)
-        .bind(chapter_number)
-        .bind(source_order)
-        .bind(scanlator)
-        .bind(uploaded_at)
+        .bind(ch.manga_id.get())
+        .bind(ch.source_key)
+        .bind(ch.title)
+        .bind(ch.chapter_number)
+        .bind(ch.source_order)
+        .bind(ch.scanlator)
+        .bind(ch.uploaded_at)
         .bind(now)
-        .bind(i64::from(is_read))
-        .bind(i64::from(last_page_read))
-        .bind(i64::from(is_bookmarked))
-        .bind(last_read_at)
+        .bind(i64::from(ch.is_read))
+        .bind(i64::from(ch.last_page_read))
+        .bind(i64::from(ch.is_bookmarked))
+        .bind(ch.last_read_at)
         .execute(&mut *self.0)
         .await
         .map_err(map_sqlx_err)?;
@@ -2310,13 +2312,6 @@ fn build_safe_fts_query(raw: &str) -> Option<String> {
     } else {
         Some(tokens.join(" "))
     }
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
 }
 
 async fn ensure_column(

@@ -730,10 +730,17 @@ fn merge_settings(
     serde_json::Value::Object(merged)
 }
 
-#[allow(clippy::too_many_lines)]
 fn build_aidoku_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginCallCtx>> {
     let mut linker = Linker::new(engine);
+    register_env_and_std_collections(&mut linker)?;
+    register_std_domain_constructors(engine, &mut linker)?;
+    register_json_and_defaults_imports(&mut linker)?;
+    register_net_imports(&mut linker)?;
+    register_html_imports(&mut linker)?;
+    Ok(linker)
+}
 
+fn register_env_and_std_collections(linker: &mut Linker<PluginCallCtx>) -> DomainResult<()> {
     // env::print(ptr, len) & env::abort(...)
     linker
         .func_wrap(
@@ -909,6 +916,13 @@ fn build_aidoku_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
         )
         .map_err(|e| DomainError::Internal(e.to_string()))?;
 
+    Ok(())
+}
+
+fn register_std_domain_constructors(
+    engine: &wasmtime::Engine,
+    linker: &mut Linker<PluginCallCtx>,
+) -> DomainResult<()> {
     // std::create_manga(...) -> rid (20 i32 parameters via FuncType::new)
     let create_manga_ty = FuncType::new(engine, (0..20).map(|_| ValType::I32), [ValType::I32]);
     linker
@@ -1060,6 +1074,10 @@ fn build_aidoku_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
         )
         .map_err(|e| DomainError::Internal(e.to_string()))?;
 
+    Ok(())
+}
+
+fn register_json_and_defaults_imports(linker: &mut Linker<PluginCallCtx>) -> DomainResult<()> {
     // json::parse(ptr, len) -> rid
     linker
         .func_wrap(
@@ -1121,6 +1139,10 @@ fn build_aidoku_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
         )
         .map_err(|e| DomainError::Internal(e.to_string()))?;
 
+    Ok(())
+}
+
+fn register_net_imports(linker: &mut Linker<PluginCallCtx>) -> DomainResult<()> {
     // net::init(method), net::set_url, net::set_header, net::set_body, net::send (async!), net::string, net::json, net::html
     linker
         .func_wrap(
@@ -1305,6 +1327,10 @@ fn build_aidoku_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
         )
         .map_err(|e| DomainError::Internal(e.to_string()))?;
 
+    Ok(())
+}
+
+fn register_html_imports(linker: &mut Linker<PluginCallCtx>) -> DomainResult<()> {
     // html::parse, html::select, html::text, html::attr, html::first, html::last
     linker
         .func_wrap(
@@ -1439,7 +1465,7 @@ fn build_aidoku_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
         )
         .map_err(|e| DomainError::Internal(e.to_string()))?;
 
-    Ok(linker)
+    Ok(())
 }
 
 /// Automatically defines trap-free `-1` / zero default stubs for unused optional SDK imports

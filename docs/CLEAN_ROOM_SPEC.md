@@ -65,7 +65,7 @@ TachiRust is an independent, clean-room manga server written in 100% Rust (zero 
 - **FR-04.3 Batch State Mutations**: Mark single, multiple, or "all previous" chapters read/unread, bookmarked/unbookmarked, or deleted from disk.
 - **FR-04.4 Unified Page Serving**: Stream page `N` seamlessly regardless of backing store:
   1. Direct zero-copy entry stream from local/downloaded `.cbz` archive (`ETag` + `Cache-Control: immutable`).
-  2.Bounded disk page-cache lookup for remote chapters.
+  2. Bounded disk page-cache lookup for remote chapters.
   3. On-demand remote fetch via the owning source's HTTP context (preserving Referer, headers, and cookies), validating image magic bytes before caching and streaming to the client.
 - **FR-04.5 Optional On-the-Fly Resize/Transcode**: Support bounded `max_width` / WebP conversion (gated by a concurrency semaphore) for low-bandwidth mobile and e-ink OPDS-PSE readers.
 
@@ -80,7 +80,7 @@ TachiRust is an independent, clean-room manga server written in 100% Rust (zero 
 
 ### FR-06: Automated Library Updater
 - **FR-06.1 Scheduled & Manual Refresh**: Configurable interval timer (e.g., every 12h) or manual trigger per category or per manga.
-- **FR-06.2 Smart Skip Rules**: Optional skip policies ( matching Mihon/mobile expectations): skip completed series, skip series with unread chapters, skip series not started, or skip categories excluded from global update.
+- **FR-06.2 Smart Skip Rules**: Optional skip policies (matching Mihon/mobile expectations): skip completed series, skip series with unread chapters, skip series not started, or skip categories excluded from global update.
 - **FR-06.3 Auto-Download Hook**: Automatically enqueue newly discovered chapters for mangas/categories with auto-download enabled (optionally filtered by scanlator).
 
 ### FR-07: OPDS 1.2 & OPDS-PSE Page Streaming

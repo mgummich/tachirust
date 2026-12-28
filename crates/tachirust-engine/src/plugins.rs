@@ -4,9 +4,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_PLUGIN_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -20,7 +17,7 @@ use tachirust_domain::{
 use tachirust_sources::{
     AidokuAixSource, DeclarativeSource, DeclarativeSourceSpec, WasmNativeSource, WasmPluginManifest,
 };
-use tachirust_storage::sanitize_filename;
+use tachirust_storage::{sanitize_filename, write_bytes_atomic};
 
 use crate::AppEngine;
 
@@ -151,7 +148,7 @@ impl AppEngine {
             .plugins_dir
             .join("declarative")
             .join(format!("{}.toml", sanitize_filename(&slug_str)));
-        write_file_atomic(&target_path, toml_raw.as_bytes()).await?;
+        write_bytes_atomic(&target_path, toml_raw.as_bytes()).await?;
 
         let desc = driver.descriptor().clone();
         self.db
@@ -200,7 +197,7 @@ impl AppEngine {
             .plugins_dir
             .join("aix")
             .join(format!("{}.aix", sanitize_filename(&slug_str)));
-        write_file_atomic(&target_path, aix_bytes).await?;
+        write_bytes_atomic(&target_path, aix_bytes).await?;
 
         let desc = probe.descriptor().clone();
         self.db
@@ -237,7 +234,7 @@ impl AppEngine {
 
         let stem = sanitize_filename(&slug_str);
         let wasm_path = self.plugins_dir.join("wasm").join(format!("{stem}.wasm"));
-        write_file_atomic(&wasm_path, wasm_bytes).await?;
+        write_bytes_atomic(&wasm_path, wasm_bytes).await?;
 
         if let Some(ref m) = manifest {
             let sidecar_path = self
@@ -246,7 +243,7 @@ impl AppEngine {
                 .join(format!("{stem}.manifest.json"));
             let m_bytes = serde_json::to_vec_pretty(m)
                 .map_err(|e| DomainError::Internal(format!("manifest serialize error: {e}")))?;
-            write_file_atomic(&sidecar_path, &m_bytes).await?;
+            write_bytes_atomic(&sidecar_path, &m_bytes).await?;
         }
 
         let desc = probe.descriptor().clone();
@@ -566,26 +563,6 @@ fn verify_optional_sha256(bytes: &[u8], expected_hex: Option<&str>) -> DomainRes
     if !actual.eq_ignore_ascii_case(exp) {
         return Err(DomainError::Validation(format!(
             "plugin SHA-256 mismatch: expected {exp}, computed {actual}"
-        )));
-    }
-    Ok(())
-}
-
-async fn write_file_atomic(target: &Path, bytes: &[u8]) -> DomainResult<()> {
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| DomainError::Storage(format!("failed creating plugin dir: {e}")))?;
-    }
-    let seq = NEXT_PLUGIN_TMP_ID.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!("tmp.{seq}"));
-    tokio::fs::write(&tmp, bytes)
-        .await
-        .map_err(|e| DomainError::Storage(format!("failed writing temp plugin file: {e}")))?;
-    if let Err(e) = tokio::fs::rename(&tmp, target).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(DomainError::Storage(format!(
-            "failed renaming plugin file: {e}"
         )));
     }
     Ok(())

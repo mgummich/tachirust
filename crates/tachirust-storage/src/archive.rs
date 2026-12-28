@@ -2,6 +2,10 @@ use std::cmp::Ordering;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use tokio::io::AsyncWriteExt;
+
+static NEXT_ATOMIC_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 use bytes::Bytes;
 use zip::write::SimpleFileOptions;
@@ -401,6 +405,46 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 
     ia.count().cmp(&ib.count()).then_with(|| a.cmp(b))
+}
+
+/// Crash-atomically writes `bytes` to `target` via a uniquely suffixed sibling staging file,
+/// flushing contents (`sync_all`) before renaming into place and removing staging files on error.
+pub async fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> DomainResult<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed creating parent dir: {e}")))?;
+    }
+    let seq = NEXT_ATOMIC_TMP_ID.fetch_add(1, AtomicOrdering::Relaxed);
+    let file_name = target
+        .file_name()
+        .map_or_else(|| "file".into(), |n| n.to_string_lossy());
+    let tmp_path = target.with_file_name(format!("{file_name}.tmp.{seq}"));
+
+    let write_res = async {
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        file.write_all(bytes).await?;
+        file.sync_all().await
+    }
+    .await;
+
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(DomainError::Storage(format!(
+            "failed writing staging file '{}': {e}",
+            tmp_path.display()
+        )));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp_path, target).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(DomainError::Storage(format!(
+            "failed atomic rename to '{}': {e}",
+            target.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

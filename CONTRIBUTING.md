@@ -38,7 +38,10 @@ Every crate in the workspace enforces strict compile-time guarantees:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --no-default-features
 cargo test --workspace --all-features
+cargo clippy --manifest-path sdk/tachirust-plugin-sdk/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path sdk/tachirust-plugin-sdk/Cargo.toml
 ```
 
 ### Commit Style

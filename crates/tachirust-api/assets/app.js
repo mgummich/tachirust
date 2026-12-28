@@ -54,6 +54,31 @@
     toast._timer = setTimeout(() => t.classList.add("hidden"), 3200);
   }
 
+  function buildCoverWrap(imageUrl, title, badgeText, extraImgAttrs = {}) {
+    const cover = el("div", { className: "cover-wrap" });
+    if (imageUrl) {
+      const img = el("img", Object.assign({ src: imageUrl, loading: "lazy", alt: title }, extraImgAttrs));
+      img.addEventListener("error", () => img.replaceWith(el("div", { className: "cover-fallback", text: title })));
+      cover.appendChild(img);
+    } else {
+      cover.appendChild(el("div", { className: "cover-fallback", text: title }));
+    }
+    if (badgeText) {
+      cover.appendChild(el("span", { className: "badge-top", text: badgeText }));
+    }
+    return cover;
+  }
+
+  function buildListRow(title, subtitle, trailing, rowAttrs = {}, subtitleAttrs = {}) {
+    return el("div", Object.assign({ className: "list-row" }, rowAttrs), [
+      el("div", {}, [
+        el("div", { className: "row-title", text: title }),
+        el("div", Object.assign({ className: "muted", text: subtitle }, subtitleAttrs)),
+      ]),
+      trailing,
+    ]);
+  }
+
   async function api(path, opts = {}) {
     const headers = Object.assign(
       { Accept: "application/json", "X-Requested-With": "TachiRustWebUI" },
@@ -148,20 +173,11 @@
       return;
     }
     for (const m of mangas) {
-      const cover = el("div", { className: "cover-wrap" });
-      if (m.cover_url || m.has_custom_cover) {
-        const img = el("img", { src: `/api/v1/mangas/${m.id}/cover`, loading: "lazy", alt: m.title });
-        img.addEventListener("error", () => img.replaceWith(el("div", { className: "cover-fallback", text: m.title })));
-        cover.appendChild(img);
-      } else {
-        cover.appendChild(el("div", { className: "cover-fallback", text: m.title }));
-      }
-      if (m.unread_count > 0) {
-        cover.appendChild(el("span", { className: "badge-top", text: `${m.unread_count} unread` }));
-      }
+      const coverUrl = m.cover_url || m.has_custom_cover ? `/api/v1/mangas/${m.id}/cover` : null;
+      const badge = m.unread_count > 0 ? `${m.unread_count} unread` : null;
       grid.appendChild(
         el("article", { className: "manga-card", onClick: () => openMangaDetail(m.id) }, [
-          cover,
+          buildCoverWrap(coverUrl, m.title, badge),
           el("div", { className: "card-title", text: m.title }),
         ])
       );
@@ -249,13 +265,8 @@
     const grid = $("browse-grid");
     grid.replaceChildren();
     for (const item of res.entries) {
-      const cover = el("div", { className: "cover-wrap" });
-      if (item.cover_url && item.cover_url.startsWith("http")) {
-        cover.appendChild(el("img", { src: item.cover_url, loading: "lazy", referrerpolicy: "no-referrer" }));
-      } else {
-        cover.appendChild(el("div", { className: "cover-fallback", text: item.title }));
-      }
-      cover.appendChild(el("span", { className: "badge-top", text: "+ Import" }));
+      const remoteCover = item.cover_url && item.cover_url.startsWith("http") ? item.cover_url : null;
+      const cover = buildCoverWrap(remoteCover, item.title, "+ Import", { referrerpolicy: "no-referrer" });
       grid.appendChild(
         el(
           "article",
@@ -528,8 +539,8 @@
       list.appendChild(
         el("div", { className: `chapter-row ${ch.is_read ? "read" : ""}` }, [
           el("div", {}, [
-            el("div", { style: "font-weight:600", text: ch.title }),
-            el("div", { className: "muted", style: "font-size:12px", text: metaParts.join(" • ") }),
+            el("div", { className: "row-title", text: ch.title }),
+            el("div", { className: "muted sub-note", text: metaParts.join(" • ") }),
           ]),
           el("div", { className: "row-actions" }, [
             el("button", {
@@ -718,15 +729,9 @@
     for (const j of res.jobs) {
       const pct = j.pages_total ? Math.round((j.pages_done / j.pages_total) * 100) : 0;
       list.appendChild(
-        el("div", { className: "list-row", id: `dl-job-${j.id}` }, [
-          el("div", {}, [
-            el("div", { style: "font-weight:600", text: `${j.manga_title} — ${j.chapter_title}` }),
-            el("div", {
-              className: "muted",
-              id: `dl-meta-${j.id}`,
-              text: `${j.state} • ${j.pages_done}/${j.pages_total || "?"} pages${j.last_error ? " • " + j.last_error : ""}`,
-            }),
-          ]),
+        buildListRow(
+          `${j.manga_title} — ${j.chapter_title}`,
+          `${j.state} • ${j.pages_done}/${j.pages_total || "?"} pages${j.last_error ? " • " + j.last_error : ""}`,
           el("div", { className: "row-actions" }, [
             el("div", { className: "progress-track" }, [
               el("div", { className: "progress-fill", id: `dl-bar-${j.id}`, style: `width:${pct}%` }),
@@ -752,7 +757,9 @@
               },
             }),
           ]),
-        ])
+          { id: `dl-job-${j.id}` },
+          { id: `dl-meta-${j.id}` }
+        )
       );
     }
   }
@@ -790,11 +797,9 @@
     tList.replaceChildren();
     for (const t of trackers) {
       tList.appendChild(
-        el("div", { className: "list-row" }, [
-          el("div", {}, [
-            el("div", { style: "font-weight:600", text: t.name }),
-            el("div", { className: "muted", text: t.connected ? "Connected" : "Not connected" }),
-          ]),
+        buildListRow(
+          t.name,
+          t.connected ? "Connected" : "Not connected",
           t.connected
             ? el("button", {
                 className: "btn danger",
@@ -805,8 +810,8 @@
                   loadPluginsTab();
                 },
               })
-            : el("span", { className: "pill", text: "Idle" }),
-        ])
+            : el("span", { className: "pill", text: "Idle" })
+        )
       );
     }
 
@@ -815,11 +820,9 @@
     for (const s of sources) {
       const removable = s.driver_kind !== "local" && s.driver_kind !== "native";
       srcList.appendChild(
-        el("div", { className: "list-row" }, [
-          el("div", {}, [
-            el("div", { style: "font-weight:600", text: `${s.name} (${s.slug})` }),
-            el("div", { className: "muted", text: `${s.driver_kind} • v${s.version} • ID ${s.numeric_id}` }),
-          ]),
+        buildListRow(
+          `${s.name} (${s.slug})`,
+          `${s.driver_kind} • v${s.version} • ID ${s.numeric_id}`,
           removable
             ? el("button", {
                 className: "btn danger",
@@ -832,8 +835,8 @@
                   refreshHealth();
                 },
               })
-            : el("span", { className: "pill", text: "Built-in" }),
-        ])
+            : el("span", { className: "pill", text: "Built-in" })
+        )
       );
     }
 
@@ -841,11 +844,9 @@
     rList.replaceChildren();
     for (const r of repos) {
       rList.appendChild(
-        el("div", { className: "list-row" }, [
-          el("div", {}, [
-            el("div", { style: "font-weight:600", text: r.name }),
-            el("div", { className: "muted", text: r.url }),
-          ]),
+        buildListRow(
+          r.name,
+          r.url,
           el("button", {
             className: "btn danger",
             type: "button",
@@ -854,8 +855,8 @@
               await api("/api/v1/plugins/repos", { method: "DELETE", json: { url: r.url } });
               loadPluginsTab();
             },
-          }),
-        ])
+          })
+        )
       );
     }
   }
@@ -886,14 +887,9 @@
     }
     for (const h of entries) {
       box.appendChild(
-        el("div", { className: "list-row" }, [
-          el("div", {}, [
-            el("div", { style: "font-weight:600", text: `${h.manga_title} — ${h.chapter_title}` }),
-            el("div", {
-              className: "muted",
-              text: `${h.is_read ? "Completed" : `Page ${h.last_page_read + 1}`}`,
-            }),
-          ]),
+        buildListRow(
+          `${h.manga_title} — ${h.chapter_title}`,
+          h.is_read ? "Completed" : `Page ${h.last_page_read + 1}`,
           el("div", { className: "row-actions" }, [
             el("button", {
               className: "btn secondary",
@@ -911,8 +907,8 @@
                 if (ch) openReader(ch);
               },
             }),
-          ]),
-        ])
+          ])
+        )
       );
     }
   }
@@ -1034,11 +1030,9 @@
       box.replaceChildren();
       for (const p of entries) {
         box.appendChild(
-          el("div", { className: "list-row" }, [
-            el("div", {}, [
-              el("div", { style: "font-weight:600", text: `${p.name} [${p.lang}] v${p.version}` }),
-              el("div", { className: "muted", text: `${p.slug} • ${p.driver_kind}` }),
-            ]),
+          buildListRow(
+            `${p.name} [${p.lang}] v${p.version}`,
+            `${p.slug} • ${p.driver_kind}`,
             el("button", {
               className: "btn primary",
               type: "button",
@@ -1057,8 +1051,8 @@
                 loadPluginsTab();
                 refreshHealth();
               },
-            }),
-          ])
+            })
+          )
         );
       }
     } catch (e) {

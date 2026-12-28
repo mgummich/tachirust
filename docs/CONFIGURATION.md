@@ -46,7 +46,7 @@ page_cache_max_mib = 512
 
 [network]
 # User-Agent sent on outbound HTTP requests.
-user_agent = "TachiRust/0.1 (+https://github.com/moreno/tachirust)"
+user_agent = "TachiRust/0.1.0"
 
 # Per-request HTTP timeout in seconds.
 request_timeout_secs = 30
@@ -57,9 +57,18 @@ min_host_interval_ms = 250
 # Keep false in production to block SSRF against loopback, RFC1918 LAN, and link-local IPs.
 allow_private_ips = false
 
+# Optional FlareSolverr RPC endpoint for Cloudflare 403/503 challenge resolution.
+# flaresolverr_url = "http://127.0.0.1:8191/v1"
+
+# Optional outbound HTTP, HTTPS, or SOCKS5 proxy.
+# proxy_url = "socks5://127.0.0.1:1080"
+
 [downloads]
 # Maximum concurrent chapter downloads across all sources.
 concurrent_chapters = 2
+
+# Maximum concurrent chapter downloads targeting a single content source.
+max_concurrent_per_source = 1
 
 # Auto-delete downloaded .cbz archive when a chapter is marked read.
 delete_after_read = false
@@ -73,6 +82,21 @@ fuel_budget = 50000000
 
 # Maximum wall-clock seconds per plugin call before epoch interruption.
 epoch_deadline_secs = 20
+
+[updater]
+# Background refresh interval in seconds (`0` = manual trigger only; `43200` = every 12 hours).
+interval_secs = 0
+skip_completed = true
+skip_unread = false
+skip_unstarted = false
+auto_download_new_chapters = false
+auto_download_scanlators = []
+exclude_scanlators = []
+
+[backups]
+# Scheduled `.tachibk` snapshot interval in seconds (`0` = manual only; `86400` = daily).
+interval_secs = 0
+max_retained = 7
 ```
 
 ---
@@ -88,7 +112,10 @@ epoch_deadline_secs = 20
 | `TACHIRUST_AUTH_USERNAME` | `auth.username` | `reader` |
 | `TACHIRUST_AUTH_PASSWORD` | `auth.password` | `s3cr3t-p4ssw0rd` |
 | `TACHIRUST_CONCURRENT_DOWNLOADS` | `downloads.concurrent_chapters` | `3` |
+| `TACHIRUST_MAX_DOWNLOADS_PER_SOURCE` | `downloads.max_concurrent_per_source` | `1` |
 | `TACHIRUST_ALLOW_PRIVATE_IPS` | `network.allow_private_ips` | `false` |
+| `TACHIRUST_FLARESOLVERR_URL` | `network.flaresolverr_url` | `http://flaresolverr:8191/v1` |
+| `TACHIRUST_PROXY_URL` | `network.proxy_url` | `socks5://127.0.0.1:1080` |
 | `TACHIRUST_ENABLE_EMBEDDED_UI` | `server.enable_embedded_ui` | `true` |
 | `TACHIRUST_ENABLE_SUWAYOMI_COMPAT` | `server.enable_suwayomi_compat` | `true` |
 | `TACHIRUST_ALLOWED_HOSTS` | `server.allowed_hosts` (comma-separated) | `manga.example.com` |
@@ -100,9 +127,9 @@ epoch_deadline_secs = 20
 On startup, TachiRust creates the following hierarchy inside `data_dir` automatically:
 
 - `db/tachirust.sqlite` — Primary SQLite WAL database.
-- `local/` — Drop local manga series directories or `.cbz` archives here to browse via the `local` source.
-  - `<Series Title>/cover.jpg` + `<Series Title>/Chapter 01.cbz` (or image subfolders)
-  - `<Single Volume>.cbz`
+- `local/` — Drop local manga series directories or `.cbz`, `.epub`, and image-embedded `.pdf` archives here to browse via the `local` source.
+  - `<Series Title>/cover.jpg` + `<Series Title>/Chapter 01.cbz` (or `.epub`, `.pdf`, or image subfolders)
+  - `<Single Volume>.cbz` / `.epub` / `.pdf`
 - `downloads/` — Completed atomic `<source>/<manga>/<chapter>.cbz` archives (with embedded `ComicInfo.xml`).
 - `downloads/.staging/` — Ephemeral download workspace automatically purged on crash recovery.
 - `cache/pages/` — Content-addressed remote page cache.

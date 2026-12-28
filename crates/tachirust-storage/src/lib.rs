@@ -6,7 +6,7 @@ pub mod comicinfo;
 pub mod db;
 pub mod ebook;
 
-pub use archive::{ArchiveManager, StagedPage, natural_cmp, sanitize_filename};
+pub use archive::{ArchiveManager, StagedPage, natural_cmp, sanitize_filename, write_bytes_atomic};
 pub use cache::DiskPageCache;
 pub use comicinfo::ComicInfo;
-pub use db::{DataPaths, SqliteStorage};
+pub use db::{BackupChapterMerge, DataPaths, SqliteStorage, UpsertTrackerToken};

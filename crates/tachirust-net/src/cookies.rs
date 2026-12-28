@@ -6,13 +6,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_JAR_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 use reqwest::cookie::CookieStore;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
+use tachirust_domain::unix_timestamp_secs_u64 as unix_now;
 use tracing::warn;
 use url::Url;
 
@@ -443,13 +443,6 @@ fn persist_snapshot_atomic(path: &Path, snapshot: &JarSnapshot) {
         let _ = std::fs::remove_file(&tmp_path);
         warn!(error = %e, "failed renaming persistent cookie jar");
     }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]

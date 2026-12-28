@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
-use tachirust_domain::{DomainError, DomainResult};
+use tachirust_domain::{DomainError, DomainResult, unix_timestamp_secs_u64 as unix_now_secs};
 
 use crate::ApiState;
 
@@ -250,10 +250,6 @@ impl BasicAuthCredentials {
             .ok()
             .and_then(|g| g.get(&token_hash).copied())
             .is_some_and(|exp| exp > now)
-    }
-
-    pub async fn verify_header(&self, auth_header: &str) -> bool {
-        self.verify_header_for_client(auth_header, None).await
     }
 
     pub async fn verify_header_for_client(
@@ -528,11 +524,4 @@ fn verify_argon2_phc(phc_str: &str, password: &str) -> bool {
     Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
-}
-
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }

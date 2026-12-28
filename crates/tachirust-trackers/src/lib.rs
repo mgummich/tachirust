@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -12,10 +11,10 @@ use tracing::{info, warn};
 
 use tachirust_domain::{
     DomainError, DomainResult, MangaId, MangaTrack, OAuthAuthorizeRequest, OAuthAuthorizeResponse,
-    TrackerAccountInfo, TrackerSearchItem, UpsertMangaTrack,
+    TrackerAccountInfo, TrackerSearchItem, UpsertMangaTrack, unix_timestamp_secs as unix_now_secs,
 };
 use tachirust_net::HardenedHttpClient;
-use tachirust_storage::SqliteStorage;
+use tachirust_storage::{SqliteStorage, UpsertTrackerToken};
 
 const OAUTH_STATE_TTL_SECS: i64 = 600;
 
@@ -296,15 +295,15 @@ impl TrackerHub {
             .filter(|&secs| secs > 0)
             .map(|secs| unix_now_secs().saturating_add(secs));
 
-        db.upsert_tracker_oauth_tokens(
+        db.upsert_tracker_oauth_tokens(&UpsertTrackerToken {
             tracker_id,
-            None,
-            &tok.access_token,
-            tok.refresh_token.as_deref(),
+            username: None,
+            access_token: &tok.access_token,
+            refresh_token: tok.refresh_token.as_deref(),
             expires_at,
-            Some(&session.client_id),
-            session.client_secret.as_deref(),
-        )
+            client_id: Some(&session.client_id),
+            client_secret: session.client_secret.as_deref(),
+        })
         .await?;
 
         self.list_accounts(db)
@@ -373,15 +372,15 @@ impl TrackerHub {
                         .expires_in
                         .filter(|&s| s > 0)
                         .map(|s| unix_now_secs().saturating_add(s));
-                    db.upsert_tracker_oauth_tokens(
+                    db.upsert_tracker_oauth_tokens(&UpsertTrackerToken {
                         tracker_id,
-                        rec.username.as_deref(),
-                        &fresh.access_token,
-                        fresh.refresh_token.as_deref().or(Some(refresh_tok)),
-                        new_exp,
-                        Some(client_id),
-                        rec.client_secret.as_deref(),
-                    )
+                        username: rec.username.as_deref(),
+                        access_token: &fresh.access_token,
+                        refresh_token: fresh.refresh_token.as_deref().or(Some(refresh_tok)),
+                        expires_at: new_exp,
+                        client_id: Some(client_id),
+                        client_secret: rec.client_secret.as_deref(),
+                    })
                     .await?;
                     info!(tracker = %tracker_id, "automatically renewed OAuth2 tracker access token");
                     return Ok(fresh.access_token);
@@ -511,13 +510,6 @@ fn random_hex(num_bytes: usize) -> DomainResult<String> {
     let mut buf = vec![0_u8; num_bytes];
     getrandom::fill(&mut buf).map_err(|e| DomainError::Internal(format!("CSPRNG failure: {e}")))?;
     Ok(hex::encode(buf))
-}
-
-fn unix_now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
 }
 
 // -----------------------------------------------------------------------------

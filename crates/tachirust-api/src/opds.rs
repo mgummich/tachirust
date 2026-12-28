@@ -13,6 +13,7 @@ use tokio::io::AsyncReadExt;
 
 use tachirust_domain::{
     ChapterId, DomainError, ListingKind, Manga, MangaFilter, MangaId, MangaSortField,
+    unix_timestamp_secs as current_unix_secs,
 };
 
 use crate::rest::{encode_query_component, media_response};
@@ -627,12 +628,6 @@ fn push_nav_entry(xml: &mut String, id: &str, title: &str, href: &str, summary: 
         escape(href)
     ));
     xml.push_str("  </entry>\n");
-}
-
-fn current_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
 fn xml_response(xml: String, content_type: &'static str) -> Response {

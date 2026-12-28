@@ -19,7 +19,7 @@ use tachirust_domain::{
     PublicationStatus, SourceDescriptor, SourceNumericId, UnmappedBackupSource, UpdateStrategy,
     UpsertMangaTrack,
 };
-use tachirust_storage::{SqliteStorage, sanitize_filename};
+use tachirust_storage::{BackupChapterMerge, SqliteStorage, sanitize_filename, write_bytes_atomic};
 
 use crate::proto::{
     ProtoBackup, ProtoBackupCategory, ProtoBackupChapter, ProtoBackupHistory, ProtoBackupManga,
@@ -197,14 +197,7 @@ impl BackupManager {
         let now_secs = (now_ms / 1000) as i64;
         let filename = format!("tachirust_{now_ms}.tachibk");
         let final_path = self.backups_dir.join(&filename);
-        let tmp_path = self.backups_dir.join(format!("{filename}.tmp"));
-
-        tokio::fs::write(&tmp_path, &bytes)
-            .await
-            .map_err(|e| DomainError::Storage(format!("failed writing temp backup: {e}")))?;
-        tokio::fs::rename(&tmp_path, &final_path)
-            .await
-            .map_err(|e| DomainError::Storage(format!("failed atomic backup rename: {e}")))?;
+        write_bytes_atomic(&final_path, &bytes).await?;
 
         let _ = self.rotate_old_backups().await;
 
@@ -427,19 +420,19 @@ impl BackupManager {
             for (idx, bch) in bm.chapters.iter().enumerate() {
                 let last_page = u32::try_from(bch.last_page_read.unwrap_or(0).max(0)).unwrap_or(0);
                 let uploaded_secs = bch.date_upload.map(to_secs);
-                tx.merge_backup_chapter(
-                    manga.id,
-                    &bch.url,
-                    &bch.name,
-                    bch.scanlator.as_deref(),
-                    bch.chapter_number.filter(|&n| n >= 0.0).map(f64::from),
-                    bch.source_order.unwrap_or((idx + 1) as i64),
-                    uploaded_secs,
-                    bch.read.unwrap_or(false),
-                    bch.bookmark.unwrap_or(false),
-                    last_page,
-                    last_read.get(bch.url.as_str()).copied(),
-                )
+                tx.merge_backup_chapter(&BackupChapterMerge {
+                    manga_id: manga.id,
+                    source_key: &bch.url,
+                    title: &bch.name,
+                    scanlator: bch.scanlator.as_deref(),
+                    chapter_number: bch.chapter_number.filter(|&n| n >= 0.0).map(f64::from),
+                    source_order: bch.source_order.unwrap_or((idx + 1) as i64),
+                    uploaded_at: uploaded_secs,
+                    is_read: bch.read.unwrap_or(false),
+                    is_bookmarked: bch.bookmark.unwrap_or(false),
+                    last_page_read: last_page,
+                    last_read_at: last_read.get(bch.url.as_str()).copied(),
+                })
                 .await?;
                 chapters_merged += 1;
             }

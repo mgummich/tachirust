@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Zero-code `DeclarativeSource` TOML + CSS scraper engine with lazy-image attribute chains, `Referer` injection, and built-in WordPress Madara preset generator.
   - Hot-install/uninstall REST endpoints (`/api/v1/plugins/*`), SHA-256 package verification, TachiRust + Aidoku `index.min.json` repository catalog sync, startup plugin auto-loader, and per-source JSON settings.
 - Phase 3 Frontend & Compatibility Layer:
-  - Embedded ultra-lightweight WebUI (`tachirust-api` feature `embedded-ui`, `< 35 KB` uncompressed, zero external CDN requests, strict CSP) covering Library FTS5 search, Categories, Source Catalog Browse, 3-mode Manga Reader (Webtoon, LTR, RTL), live SSE Download Queue, and browser `.wasm`/`.aix`/Madara Plugin Installer.
+  - Embedded ultra-lightweight WebUI (`tachirust-api` feature `embedded-ui`, zero external CDN requests, strict CSP) covering Library FTS5 search, Categories, Source Catalog Browse, 3-mode Manga Reader (Webtoon, LTR, RTL), live SSE Download Queue, and browser `.wasm`/`.aix`/Madara Plugin Installer.
   - Optional `tachirust-compat-suwayomi` crate (`compat-suwayomi` feature) mounting `/api/graphql` (queries, mutations, GraphiQL IDE, and `graphql-transport-ws` / `graphql-ws` WebSocket subscriptions) plus legacy singular `/api/v1/manga/*` media routes, mapping WASM/native sources cleanly onto virtual `SourceType` and `ExtensionType` GraphQL nodes.
 - Phase 4 Automation, Backups, Trackers & Hardening:
   - `tachirust-backup`: Clean-room Mihon `.tachibk` / `.proto.gz` protobuf exporter, 64 MiB decompression-bounded monotonic importer (preserving newer reading progress and unmapped numeric sources), and scheduled snapshot rotation.

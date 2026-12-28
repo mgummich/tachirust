@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT_CACHE_TMP_ID: AtomicU64 = AtomicU64::new(1);
-
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use tachirust_domain::{DomainError, DomainResult, MediaPayload};
 use tachirust_net::compute_etag;
 use tachirust_net::media::detect_image_mime;
+
+use crate::archive::write_bytes_atomic;
 
 /// Content-addressed disk cache for remote manga pages and cover images with bounded quota enforcement.
 pub struct DiskPageCache {
@@ -53,17 +53,7 @@ impl DiskPageCache {
         }
         let _ = detect_image_mime(bytes)?;
         let final_path = self.key_path(cache_key);
-        let seq = NEXT_CACHE_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = final_path.with_extension(format!("img.tmp.{seq}"));
-        tokio::fs::write(&tmp_path, bytes)
-            .await
-            .map_err(|e| DomainError::Storage(format!("cache write failed: {e}")))?;
-        if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(DomainError::Storage(format!(
-                "cache atomic rename failed: {e}"
-            )));
-        }
+        write_bytes_atomic(&final_path, bytes).await?;
 
         let count = self.writes_since_sweep.fetch_add(1, Ordering::Relaxed) + 1;
         if count.is_multiple_of(32) {

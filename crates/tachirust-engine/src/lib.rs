@@ -7,10 +7,8 @@ pub mod updater;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-
-static NEXT_COVER_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 use tokio::sync::{Notify, OnceCell, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -32,6 +30,7 @@ use tachirust_sources::{SourceRegistry, WasmSandboxLimits, WasmSandboxRuntime};
 use tachirust_storage::archive::{count_cbz_pages, read_cbz_page};
 use tachirust_storage::{
     ArchiveManager, ComicInfo, DataPaths, DiskPageCache, SqliteStorage, StagedPage,
+    write_bytes_atomic,
 };
 use tachirust_trackers::TrackerHub;
 
@@ -397,14 +396,6 @@ impl AppEngine {
         Ok((persisted, page_res.has_next_page))
     }
 
-    pub async fn register_source(
-        &self,
-        source: Arc<dyn tachirust_domain::MangaSource>,
-    ) -> DomainResult<()> {
-        self.db.upsert_source(source.descriptor()).await?;
-        self.sources.register(source)
-    }
-
     pub async fn source_listing(
         &self,
         slug: &str,
@@ -553,20 +544,7 @@ impl AppEngine {
         let final_path = self
             .cover_cache_dir
             .join(format!("custom_{}.{ext}", id.get()));
-        let seq = NEXT_COVER_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self
-            .cover_cache_dir
-            .join(format!("custom_{}.{ext}.tmp.{seq}", id.get()));
-
-        tokio::fs::write(&tmp_path, image_bytes)
-            .await
-            .map_err(|e| DomainError::Storage(format!("failed writing custom cover: {e}")))?;
-        if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(DomainError::Storage(format!(
-                "failed renaming custom cover: {e}"
-            )));
-        }
+        write_bytes_atomic(&final_path, image_bytes).await?;
 
         let previous = self.db.get_custom_cover_path(id).await?;
         let manga = self
