@@ -54,3 +54,19 @@ impl IntoResponse for ApiError {
         resp
     }
 }
+
+#[must_use]
+pub fn unauthorized_problem(detail: impl Into<String>) -> Response {
+    let body = ProblemDetails {
+        problem_type: "about:blank",
+        title: "Unauthorized",
+        status: StatusCode::UNAUTHORIZED.as_u16(),
+        detail: detail.into(),
+    };
+    let mut resp = (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    resp
+}

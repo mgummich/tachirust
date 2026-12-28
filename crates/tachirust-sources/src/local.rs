@@ -231,7 +231,7 @@ impl MangaSource for LocalSource {
         let cover_url = if let Some(rel_file) = find_dir_cover(&target).await {
             Some(format!("local-file://{manga_key}/{rel_file}"))
         } else {
-            find_first_archive_rel_name(&target)
+            find_first_matching_file(&target, |n| archive_scheme(n).is_some())
                 .await
                 .and_then(|arc_name| {
                     let scheme = archive_scheme(&arc_name)?;
@@ -527,25 +527,12 @@ async fn find_dir_cover(dir: &Path) -> Option<String> {
     None
 }
 
-async fn find_first_cbz_rel_name(dir: &Path) -> Option<String> {
+async fn find_first_matching_file(dir: &Path, predicate: impl Fn(&str) -> bool) -> Option<String> {
     let mut rd = tokio::fs::read_dir(dir).await.ok()?;
     let mut names = Vec::new();
     while let Ok(Some(e)) = rd.next_entry().await {
         let name = e.file_name().to_string_lossy().to_string();
-        if is_cbz_filename(&name) {
-            names.push(name);
-        }
-    }
-    names.sort_by(|a, b| natural_cmp(a, b));
-    names.into_iter().next()
-}
-
-async fn find_first_archive_rel_name(dir: &Path) -> Option<String> {
-    let mut rd = tokio::fs::read_dir(dir).await.ok()?;
-    let mut names = Vec::new();
-    while let Ok(Some(e)) = rd.next_entry().await {
-        let name = e.file_name().to_string_lossy().to_string();
-        if archive_scheme(&name).is_some() {
+        if predicate(&name) {
             names.push(name);
         }
     }
@@ -554,7 +541,9 @@ async fn find_first_archive_rel_name(dir: &Path) -> Option<String> {
 }
 
 async fn find_first_cbz_in_dir(dir: &Path) -> Option<PathBuf> {
-    find_first_cbz_rel_name(dir).await.map(|n| dir.join(n))
+    find_first_matching_file(dir, is_cbz_filename)
+        .await
+        .map(|n| dir.join(n))
 }
 
 fn file_mtime(meta: &std::fs::Metadata) -> i64 {

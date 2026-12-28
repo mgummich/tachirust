@@ -590,18 +590,28 @@ impl SqliteStorage {
             return Ok(Vec::new());
         }
 
-        // Batch-load category bindings in a single query (zero N+1 queries).
-        let cat_rows =
-            sqlx::query("SELECT manga_id, category_id FROM manga_categories ORDER BY category_id")
-                .fetch_all(&self.reader)
-                .await
-                .map_err(map_sqlx_err)?;
-        let mut cat_map: HashMap<i64, Vec<CategoryId>> = HashMap::new();
-        for r in cat_rows {
-            cat_map
-                .entry(r.get::<i64, _>("manga_id"))
-                .or_default()
-                .push(CategoryId(r.get::<i64, _>("category_id")));
+        // Batch-load category bindings scoped strictly to matched manga IDs (chunked <= 500 binds).
+        let manga_ids: Vec<i64> = rows.iter().map(|r| r.get::<i64, _>("id")).collect();
+        let mut cat_map: HashMap<i64, Vec<CategoryId>> = HashMap::with_capacity(manga_ids.len());
+        for chunk in manga_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let cat_sql = format!(
+                "SELECT manga_id, category_id FROM manga_categories \
+                 WHERE manga_id IN ({placeholders}) ORDER BY category_id"
+            );
+            let mut cq = sqlx::query(AssertSqlSafe(cat_sql));
+            for &mid in chunk {
+                cq = cq.bind(mid);
+            }
+            let cat_rows = cq.fetch_all(&self.reader).await.map_err(map_sqlx_err)?;
+            for r in cat_rows {
+                cat_map
+                    .entry(r.get::<i64, _>("manga_id"))
+                    .or_default()
+                    .push(CategoryId(r.get::<i64, _>("category_id")));
+            }
         }
 
         let mut out = Vec::with_capacity(rows.len());
@@ -1029,46 +1039,58 @@ impl SqliteStorage {
         &self,
         chapter_ids: &[ChapterId],
     ) -> DomainResult<Vec<DownloadJob>> {
+        if chapter_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let now = unix_now();
-        let mut created_ids = Vec::new();
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+        let mut next_p: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(priority), 0) FROM download_jobs")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        let mut created_ids = Vec::with_capacity(chapter_ids.len());
 
         for cid in chapter_ids {
-            let ch = self.get_chapter_with_pool(&self.writer, *cid).await?;
-            if ch.is_downloaded {
-                continue;
-            }
-            let max_row =
-                sqlx::query("SELECT COALESCE(MAX(priority), 0) AS max_p FROM download_jobs")
-                    .fetch_one(&self.writer)
+            let is_downloaded: Option<i64> =
+                sqlx::query_scalar("SELECT is_downloaded FROM chapters WHERE id = ?")
+                    .bind(cid.get())
+                    .fetch_optional(&mut *tx)
                     .await
                     .map_err(map_sqlx_err)?;
-            let next_p = max_row.get::<i64, _>("max_p") + 1;
+            let Some(dl_flag) = is_downloaded else {
+                return Err(DomainError::NotFound(format!("chapter {cid} not found")));
+            };
+            if dl_flag != 0 {
+                continue;
+            }
+            next_p = next_p.saturating_add(1);
 
-            sqlx::query(
+            let job_id: i64 = sqlx::query_scalar(
                 "INSERT INTO download_jobs (chapter_id, priority, state, pages_done, retry_count, created_at, updated_at)
                  VALUES (?, ?, 'queued', 0, 0, ?, ?)
                  ON CONFLICT(chapter_id) DO UPDATE SET
                     state = CASE WHEN download_jobs.state = 'failed' THEN 'queued' ELSE download_jobs.state END,
                     retry_count = CASE WHEN download_jobs.state IN ('failed', 'queued') THEN 0 ELSE download_jobs.retry_count END,
                     last_error = NULL,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at
+                 RETURNING id",
             )
             .bind(cid.get())
             .bind(next_p)
             .bind(now)
             .bind(now)
-            .execute(&self.writer)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
 
-            let row = sqlx::query("SELECT id FROM download_jobs WHERE chapter_id = ?")
-                .bind(cid.get())
-                .fetch_one(&self.writer)
-                .await
-                .map_err(map_sqlx_err)?;
-            created_ids.push(DownloadJobId(row.get::<i64, _>("id")));
+            created_ids.push(DownloadJobId(job_id));
         }
 
+        tx.commit().await.map_err(map_sqlx_err)?;
+        if created_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let all = self.list_download_jobs_with_pool(&self.writer).await?;
         Ok(all
             .into_iter()
@@ -1328,7 +1350,7 @@ impl SqliteStorage {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 4: Backup Helpers & External Tracker Persistence
+    // Backup Helpers & External Tracker Persistence
     // -------------------------------------------------------------------------
 
     pub async fn list_all_stored_sources(

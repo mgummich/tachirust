@@ -720,16 +720,13 @@ impl MutationRoot {
         input: SetEntityMetaInput,
     ) -> GqlResult<UpdateMangaPayload> {
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let mid = MangaId(i64::from(input.id));
-        let manga = engine.get_manga(mid).await.map_err(gql_err)?;
-        engine
-            .set_entity_meta("manga", mid.get(), &input.key, &input.value)
-            .await
-            .map_err(gql_err)?;
-        Ok(UpdateMangaPayload {
-            client_mutation_id: input.client_mutation_id,
-            manga: MangaType::from(manga),
-        })
+        mutate_manga_meta(
+            engine,
+            input.id,
+            input.client_mutation_id,
+            MetaOp::Set(&input.key, &input.value),
+        )
+        .await
     }
 
     async fn delete_manga_meta(
@@ -738,16 +735,13 @@ impl MutationRoot {
         input: DeleteEntityMetaInput,
     ) -> GqlResult<UpdateMangaPayload> {
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let mid = MangaId(i64::from(input.id));
-        let manga = engine.get_manga(mid).await.map_err(gql_err)?;
-        engine
-            .delete_entity_meta("manga", mid.get(), &input.key)
-            .await
-            .map_err(gql_err)?;
-        Ok(UpdateMangaPayload {
-            client_mutation_id: input.client_mutation_id,
-            manga: MangaType::from(manga),
-        })
+        mutate_manga_meta(
+            engine,
+            input.id,
+            input.client_mutation_id,
+            MetaOp::Delete(&input.key),
+        )
+        .await
     }
 
     async fn set_chapter_meta(
@@ -756,16 +750,13 @@ impl MutationRoot {
         input: SetEntityMetaInput,
     ) -> GqlResult<UpdateChapterPayload> {
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let cid = ChapterId(i64::from(input.id));
-        let ch = engine.get_chapter(cid).await.map_err(gql_err)?;
-        engine
-            .set_entity_meta("chapter", cid.get(), &input.key, &input.value)
-            .await
-            .map_err(gql_err)?;
-        Ok(UpdateChapterPayload {
-            client_mutation_id: input.client_mutation_id,
-            chapter: ChapterType::from(ch),
-        })
+        mutate_chapter_meta(
+            engine,
+            input.id,
+            input.client_mutation_id,
+            MetaOp::Set(&input.key, &input.value),
+        )
+        .await
     }
 
     async fn delete_chapter_meta(
@@ -774,16 +765,13 @@ impl MutationRoot {
         input: DeleteEntityMetaInput,
     ) -> GqlResult<UpdateChapterPayload> {
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let cid = ChapterId(i64::from(input.id));
-        let ch = engine.get_chapter(cid).await.map_err(gql_err)?;
-        engine
-            .delete_entity_meta("chapter", cid.get(), &input.key)
-            .await
-            .map_err(gql_err)?;
-        Ok(UpdateChapterPayload {
-            client_mutation_id: input.client_mutation_id,
-            chapter: ChapterType::from(ch),
-        })
+        mutate_chapter_meta(
+            engine,
+            input.id,
+            input.client_mutation_id,
+            MetaOp::Delete(&input.key),
+        )
+        .await
     }
 
     async fn set_category_meta(
@@ -792,21 +780,13 @@ impl MutationRoot {
         input: SetEntityMetaInput,
     ) -> GqlResult<CreateCategoryPayload> {
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let cat = engine
-            .list_categories()
-            .await
-            .map_err(gql_err)?
-            .into_iter()
-            .find(|c| c.id.get() == i64::from(input.id))
-            .ok_or_else(|| async_graphql::Error::new("category not found"))?;
-        engine
-            .set_entity_meta("category", cat.id.get(), &input.key, &input.value)
-            .await
-            .map_err(gql_err)?;
-        Ok(CreateCategoryPayload {
-            client_mutation_id: input.client_mutation_id,
-            category: CategoryType::from(cat),
-        })
+        mutate_category_meta(
+            engine,
+            input.id,
+            input.client_mutation_id,
+            MetaOp::Set(&input.key, &input.value),
+        )
+        .await
     }
 
     async fn delete_category_meta(
@@ -815,21 +795,13 @@ impl MutationRoot {
         input: DeleteEntityMetaInput,
     ) -> GqlResult<CreateCategoryPayload> {
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let cat = engine
-            .list_categories()
-            .await
-            .map_err(gql_err)?
-            .into_iter()
-            .find(|c| c.id.get() == i64::from(input.id))
-            .ok_or_else(|| async_graphql::Error::new("category not found"))?;
-        engine
-            .delete_entity_meta("category", cat.id.get(), &input.key)
-            .await
-            .map_err(gql_err)?;
-        Ok(CreateCategoryPayload {
-            client_mutation_id: input.client_mutation_id,
-            category: CategoryType::from(cat),
-        })
+        mutate_category_meta(
+            engine,
+            input.id,
+            input.client_mutation_id,
+            MetaOp::Delete(&input.key),
+        )
+        .await
     }
 
     async fn set_source_meta(
@@ -838,17 +810,13 @@ impl MutationRoot {
         input: SetSourceMetaInput,
     ) -> GqlResult<SourceMetaPayload> {
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let desc = engine
-            .find_source_descriptor(&input.source_id.0)
-            .map_err(gql_err)?;
-        engine
-            .set_entity_meta("source", desc.numeric_id.get(), &input.key, &input.value)
-            .await
-            .map_err(gql_err)?;
-        Ok(SourceMetaPayload {
-            client_mutation_id: input.client_mutation_id,
-            source: SourceType::from(desc),
-        })
+        mutate_source_meta(
+            engine,
+            &input.source_id.0,
+            input.client_mutation_id,
+            MetaOp::Set(&input.key, &input.value),
+        )
+        .await
     }
 
     async fn delete_source_meta(
@@ -857,17 +825,13 @@ impl MutationRoot {
         input: DeleteSourceMetaInput,
     ) -> GqlResult<SourceMetaPayload> {
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let desc = engine
-            .find_source_descriptor(&input.source_id.0)
-            .map_err(gql_err)?;
-        engine
-            .delete_entity_meta("source", desc.numeric_id.get(), &input.key)
-            .await
-            .map_err(gql_err)?;
-        Ok(SourceMetaPayload {
-            client_mutation_id: input.client_mutation_id,
-            source: SourceType::from(desc),
-        })
+        mutate_source_meta(
+            engine,
+            &input.source_id.0,
+            input.client_mutation_id,
+            MetaOp::Delete(&input.key),
+        )
+        .await
     }
 
     async fn update_source_preference(
@@ -1086,6 +1050,93 @@ async fn current_download_status(engine: &AppEngine) -> GqlResult<DownloadStatus
 
 fn gql_err(err: tachirust_domain::DomainError) -> async_graphql::Error {
     async_graphql::Error::new(err.to_string())
+}
+
+enum MetaOp<'a> {
+    Set(&'a str, &'a str),
+    Delete(&'a str),
+}
+
+async fn apply_entity_meta(
+    engine: &AppEngine,
+    entity_type: &str,
+    entity_id: i64,
+    op: MetaOp<'_>,
+) -> GqlResult<()> {
+    match op {
+        MetaOp::Set(key, value) => engine
+            .set_entity_meta(entity_type, entity_id, key, value)
+            .await
+            .map_err(gql_err),
+        MetaOp::Delete(key) => engine
+            .delete_entity_meta(entity_type, entity_id, key)
+            .await
+            .map_err(gql_err),
+    }
+}
+
+async fn mutate_manga_meta(
+    engine: &AppEngine,
+    id: i32,
+    client_mutation_id: Option<String>,
+    op: MetaOp<'_>,
+) -> GqlResult<UpdateMangaPayload> {
+    let mid = MangaId(i64::from(id));
+    let manga = engine.get_manga(mid).await.map_err(gql_err)?;
+    apply_entity_meta(engine, "manga", mid.get(), op).await?;
+    Ok(UpdateMangaPayload {
+        client_mutation_id,
+        manga: MangaType::from(manga),
+    })
+}
+
+async fn mutate_chapter_meta(
+    engine: &AppEngine,
+    id: i32,
+    client_mutation_id: Option<String>,
+    op: MetaOp<'_>,
+) -> GqlResult<UpdateChapterPayload> {
+    let cid = ChapterId(i64::from(id));
+    let ch = engine.get_chapter(cid).await.map_err(gql_err)?;
+    apply_entity_meta(engine, "chapter", cid.get(), op).await?;
+    Ok(UpdateChapterPayload {
+        client_mutation_id,
+        chapter: ChapterType::from(ch),
+    })
+}
+
+async fn mutate_category_meta(
+    engine: &AppEngine,
+    id: i32,
+    client_mutation_id: Option<String>,
+    op: MetaOp<'_>,
+) -> GqlResult<CreateCategoryPayload> {
+    let cat = engine
+        .list_categories()
+        .await
+        .map_err(gql_err)?
+        .into_iter()
+        .find(|c| c.id.get() == i64::from(id))
+        .ok_or_else(|| async_graphql::Error::new("category not found"))?;
+    apply_entity_meta(engine, "category", cat.id.get(), op).await?;
+    Ok(CreateCategoryPayload {
+        client_mutation_id,
+        category: CategoryType::from(cat),
+    })
+}
+
+async fn mutate_source_meta(
+    engine: &AppEngine,
+    source_id: &str,
+    client_mutation_id: Option<String>,
+    op: MetaOp<'_>,
+) -> GqlResult<SourceMetaPayload> {
+    let desc = engine.find_source_descriptor(source_id).map_err(gql_err)?;
+    apply_entity_meta(engine, "source", desc.numeric_id.get(), op).await?;
+    Ok(SourceMetaPayload {
+        client_mutation_id,
+        source: SourceType::from(desc),
+    })
 }
 
 async fn load_compat_settings(engine: &AppEngine) -> GqlResult<SettingsType> {

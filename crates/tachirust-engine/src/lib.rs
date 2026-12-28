@@ -7,8 +7,10 @@ pub mod updater;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_COVER_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 use tokio::sync::{Notify, OnceCell, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -551,16 +553,20 @@ impl AppEngine {
         let final_path = self
             .cover_cache_dir
             .join(format!("custom_{}.{ext}", id.get()));
+        let seq = NEXT_COVER_TMP_ID.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .cover_cache_dir
-            .join(format!("custom_{}.{ext}.tmp", id.get()));
+            .join(format!("custom_{}.{ext}.tmp.{seq}", id.get()));
 
         tokio::fs::write(&tmp_path, image_bytes)
             .await
             .map_err(|e| DomainError::Storage(format!("failed writing custom cover: {e}")))?;
-        tokio::fs::rename(&tmp_path, &final_path)
-            .await
-            .map_err(|e| DomainError::Storage(format!("failed renaming custom cover: {e}")))?;
+        if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(DomainError::Storage(format!(
+                "failed renaming custom cover: {e}"
+            )));
+        }
 
         let previous = self.db.get_custom_cover_path(id).await?;
         let manga = self
@@ -906,7 +912,7 @@ impl AppEngine {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 4: `.tachibk` Backups & External Progress Trackers
+    // `.tachibk` Backups & External Progress Trackers
     // -------------------------------------------------------------------------
 
     pub async fn export_backup_bytes(&self) -> DomainResult<Vec<u8>> {

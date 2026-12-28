@@ -412,6 +412,15 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
             .is_ok()
     );
 
+    // Second local series without a source cover file to verify custom-cover OPDS link emission
+    let nocover_ch1 = paths.local_dir.join("CustomCover Only").join("Chapter 01");
+    assert!(tokio::fs::create_dir_all(&nocover_ch1).await.is_ok());
+    assert!(
+        tokio::fs::write(nocover_ch1.join("01.png"), &rgb_png)
+            .await
+            .is_ok()
+    );
+
     let registry = SourceRegistry::new();
     if let Ok(local_src) = LocalSource::new(paths.local_dir.clone()) {
         assert!(registry.register(Arc::new(local_src)).is_ok());
@@ -425,6 +434,31 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
 
     let creds = BasicAuthCredentials::new("admin", "strong-phase4-pass");
     let app = build_router(Arc::clone(&engine), Some(creds));
+
+    // 0. Wrong credentials at POST /api/v1/auth/login must return 401 Unauthorized (RFC 9457, no WWW-Authenticate)
+    if let Ok(bad_login_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"username":"admin","password":"wrong-pass"}"#,
+        ))
+    {
+        let Ok(bad_login_resp) = app.clone().oneshot(bad_login_req).await;
+        assert_eq!(bad_login_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            !bad_login_resp
+                .headers()
+                .contains_key(header::WWW_AUTHENTICATE)
+        );
+        assert_eq!(
+            bad_login_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+    }
 
     // 1. Exchange credentials at POST /api/v1/auth/login -> receive Argon2-verified Bearer token & Set-Cookie
     let Ok(login_req) = Request::builder()
@@ -538,7 +572,7 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
         assert_eq!(rest_resp.status(), StatusCode::OK);
     }
 
-    // 6b. Phase 5 checks: Prometheus metrics, Library sorting, Custom Cover override, History, and OPDS latest/continue
+    // 6b. Verify Prometheus metrics, Library sorting, Custom Cover override, OPDS cover/timestamps, History, and OPDS feeds
     if let Ok(met_req) = Request::builder()
         .uri("/api/v1/metrics")
         .header(header::AUTHORIZATION, &bearer)
@@ -563,6 +597,63 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
     {
         let Ok(cov_resp) = app.clone().oneshot(cov_put).await;
         assert_eq!(cov_resp.status(), StatusCode::OK);
+    }
+
+    // Import series without a source cover, upload custom cover, and verify OPDS emits cover link & real timestamps
+    let mut custom_manga_id = 0_i64;
+    if let Ok(imp2_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/sources/local/import")
+        .header(header::AUTHORIZATION, &bearer)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            r#"{"source_key":"CustomCover Only","add_to_library":true}"#,
+        ))
+    {
+        let Ok(imp2_resp) = app.clone().oneshot(imp2_req).await;
+        assert_eq!(imp2_resp.status(), StatusCode::CREATED);
+        let imp2_bytes = imp2_resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        let imp2_json: serde_json::Value =
+            serde_json::from_slice(&imp2_bytes).unwrap_or(serde_json::Value::Null);
+        custom_manga_id = imp2_json["id"].as_i64().unwrap_or(0);
+    }
+    assert!(custom_manga_id > 0);
+    if let Ok(cov2_put) = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/mangas/{custom_manga_id}/cover"))
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::from(rgb_png.clone()))
+    {
+        let Ok(cov2_resp) = app.clone().oneshot(cov2_put).await;
+        assert_eq!(cov2_resp.status(), StatusCode::OK);
+    }
+    if let Ok(opds_lib_req) = Request::builder()
+        .uri("/api/opds/v1.2/library")
+        .header(header::AUTHORIZATION, &bearer)
+        .body(Body::empty())
+    {
+        let Ok(opds_lib_resp) = app.clone().oneshot(opds_lib_req).await;
+        assert_eq!(opds_lib_resp.status(), StatusCode::OK);
+        let xml_bytes = opds_lib_resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        let xml = String::from_utf8_lossy(&xml_bytes);
+        assert!(
+            xml.contains(&format!("/api/v1/mangas/{custom_manga_id}/cover")),
+            "OPDS library feed must emit cover link for manga with custom cover only"
+        );
+        assert!(
+            !xml.contains("2026-01-01T00:00:00Z"),
+            "OPDS feed must emit real RFC 3339 timestamps instead of placeholder date"
+        );
     }
 
     for uri in [
@@ -674,8 +765,6 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
 }
 
 fn build_solid_png_120x120() -> Vec<u8> {
-    // Minimal deterministic valid 120x120 PNG via `zip`/raw or pre-encoded? Use `image` via engine or tiny valid 1x1 PNG:
-    // Wait: let's encode a real 120x120 PNG using `png` or `image`? `tachirust-api` dev-deps can include `image`!
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
     let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(120, 120, Rgba([40, 120, 200, 255])));
     let mut cur = std::io::Cursor::new(Vec::new());

@@ -939,10 +939,6 @@ async fn uninstall_plugin(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// -----------------------------------------------------------------------------
-// Phase 4: Auth Login/Logout, Updater, `.tachibk` Backups & Progress Trackers
-// -----------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 struct LoginBody {
     username: String,
@@ -1000,10 +996,14 @@ async fn auth_login(
         .into_response());
     };
 
-    let (token, expires_at) = creds
+    let Ok((token, expires_at)) = creds
         .login_and_issue_token(&body.username, &body.password)
         .await
-        .map_err(|_| ApiError(DomainError::SsrfBlocked("invalid credentials".to_owned())))?;
+    else {
+        return Ok(crate::error::unauthorized_problem(
+            "invalid username or password",
+        ));
+    };
 
     let cookie =
         format!("{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
@@ -1192,17 +1192,23 @@ async fn complete_tracker_oauth_get(
         .engine
         .complete_tracker_oauth(&tracker_id, &params.code, &params.state)
         .await?;
+    let escaped_name = quick_xml::escape::escape(&info.name);
     let html = format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>TachiRust OAuth2</title></head>\
          <body style=\"font-family:sans-serif;background:#111318;color:#eef0f4;padding:2rem\">\
-         <h2>Connected to {}!</h2><p>You can close this tab and return to TachiRust.</p></body></html>",
-        info.name
+         <h2>Connected to {escaped_name}!</h2><p>You can close this tab and return to TachiRust.</p></body></html>"
     );
     let mut resp = (StatusCode::OK, html).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
 }
 
@@ -1274,7 +1280,7 @@ async fn unbind_manga_track(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) fn media_response(payload: MediaPayload, req_headers: &HeaderMap) -> Response {
+pub fn media_response(payload: MediaPayload, req_headers: &HeaderMap) -> Response {
     if let Some(inm) = req_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())

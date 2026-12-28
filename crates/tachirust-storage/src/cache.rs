@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+static NEXT_CACHE_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
@@ -51,13 +53,17 @@ impl DiskPageCache {
         }
         let _ = detect_image_mime(bytes)?;
         let final_path = self.key_path(cache_key);
-        let tmp_path = final_path.with_extension("img.tmp");
+        let seq = NEXT_CACHE_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = final_path.with_extension(format!("img.tmp.{seq}"));
         tokio::fs::write(&tmp_path, bytes)
             .await
             .map_err(|e| DomainError::Storage(format!("cache write failed: {e}")))?;
-        tokio::fs::rename(&tmp_path, &final_path)
-            .await
-            .map_err(|e| DomainError::Storage(format!("cache atomic rename failed: {e}")))?;
+        if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(DomainError::Storage(format!(
+                "cache atomic rename failed: {e}"
+            )));
+        }
 
         let count = self.writes_since_sweep.fetch_add(1, Ordering::Relaxed) + 1;
         if count.is_multiple_of(32) {
@@ -73,13 +79,19 @@ impl DiskPageCache {
             .await
             .map_err(|e| DomainError::Storage(format!("cache read_dir failed: {e}")))?;
 
+        // Only evict `.img` entries written by `put`; clean orphaned `.img.tmp.*` staging files too.
         while let Some(entry) = dir
             .next_entry()
             .await
             .map_err(|e| DomainError::Storage(format!("cache entry read failed: {e}")))?
         {
-            // Only evict files written by `put`; user-uploaded `custom_*` covers share this folder.
-            if !entry.file_name().to_string_lossy().contains(".img") {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.contains(".img.tmp.") {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+                continue;
+            }
+            if !name_str.ends_with(".img") {
                 continue;
             }
             if let Ok(meta) = entry.metadata().await
@@ -135,5 +147,22 @@ mod tests {
         assert!(cache.enforce_quota().await.is_ok());
         assert!(custom.exists());
         assert!(!cached.exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_puts_on_same_key_do_not_collide_on_temp_file() {
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let Ok(cache) = DiskPageCache::new(dir.path().to_path_buf(), 16).await else {
+            return;
+        };
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let (a, b, c, d) = tokio::join!(
+            cache.put("cover:42", &png),
+            cache.put("cover:42", &png),
+            cache.put("cover:42", &png),
+            cache.put("cover:42", &png),
+        );
+        assert!(a.is_ok() && b.is_ok() && c.is_ok() && d.is_ok());
+        assert!(cache.get("cover:42").await.is_some());
     }
 }

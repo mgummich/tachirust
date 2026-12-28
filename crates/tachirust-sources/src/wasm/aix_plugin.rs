@@ -87,6 +87,22 @@ pub struct AidokuAixSource {
 }
 
 impl AidokuAixSource {
+    /// Normalizes a raw Aidoku package `info.id` into TachiRust's canonical `aix.<id>` slug.
+    pub fn canonical_slug(raw_id: &str) -> DomainResult<SourceSlug> {
+        let clean_id: String = raw_id
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        SourceSlug::parse(format!("aix.{}", clean_id.trim_matches('.')))
+    }
+
     pub fn from_aix_bytes(
         runtime: Arc<WasmSandboxRuntime>,
         http: HardenedHttpClient,
@@ -99,20 +115,7 @@ impl AidokuAixSource {
         let mut linker = build_aidoku_linker(runtime.engine())?;
         define_safe_fallback_imports(&mut linker, &module)?;
 
-        let clean_id: String = manifest
-            .info
-            .id
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let slug = SourceSlug::parse(format!("aix.{}", clean_id.trim_matches('.')))?;
+        let slug = Self::canonical_slug(&manifest.info.id)?;
 
         let lang = manifest
             .info

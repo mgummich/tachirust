@@ -186,7 +186,7 @@ Optional query parameters:
 ## 4b. Authentication, Automated Updater, `.tachibk` Backups & Trackers
 
 ### `POST /api/v1/auth/login` | `POST /api/v1/auth/logout`
-Verifies username + password via **Argon2id** (supports `$argon2id$...` PHC hashes in `config.toml`), issuing a 256-bit `Bearer` token and `HttpOnly; SameSite=Lax` `tachirust_session` cookie; `/logout` revokes the session token immediately.
+Verifies username + password via **Argon2id** (supports `$argon2id$...` PHC hashes in `config.toml`), issuing a 256-bit `Bearer` token and `HttpOnly; SameSite=Lax` `tachirust_session` cookie (or returning `401 Unauthorized` `application/problem+json` on invalid credentials); `/logout` revokes the session token immediately.
 
 ### `GET /api/v1/updater/status` | `POST /api/v1/updater/run`
 Returns live library refresh progress or triggers a global/category update (`{ "category_id": null }`) applying skip policies and auto-download hooks.
@@ -246,7 +246,7 @@ Deletes a chapter's downloaded `.cbz` archive from disk and clears `is_downloade
 ## 7. Embedded WebUI & Optional Suwayomi Compatibility Adapter
 
 ### Embedded Lightweight WebUI (Feature `embedded-ui`)
-- `GET /` — Single-binary embedded SPA (`< 35 KB` uncompressed, zero external CDN dependencies) providing Library search, Categories, Catalog Browse, 3-mode Reader (Vertical Webtoon, Paged LTR, Manga RTL), live SSE Download Queue, and `.wasm`/`.aix`/Madara Plugin Installer.
+- `GET /` — Single-binary embedded SPA (zero external CDN dependencies) providing Library search, Categories, Catalog Browse, 3-mode Reader (Vertical Webtoon, Paged LTR, Manga RTL), live SSE Download Queue, and `.wasm`/`.aix`/Madara Plugin Installer.
 
 ### Optional Suwayomi Compatibility Layer (Crate `tachirust-compat-suwayomi`, Feature `compat-suwayomi`)
 - `POST /api/graphql` — GraphQL queries & mutations (`aboutServer`, `mangas`, `manga`, `chapters`, `categories`, `sources`, `extensions`, `downloadStatus`, `fetchSourceManga`, `fetchMangaAndChapters`, `fetchChapterPages`, `updateManga`, `updateChapter`, `updateChapters`, `createCategory`, `enqueueChapterDownloads`, `startDownloader`, `stopDownloader`).

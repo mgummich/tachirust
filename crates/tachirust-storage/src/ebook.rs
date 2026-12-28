@@ -534,7 +534,7 @@ fn locate_pdf_image_streams(pdf: &[u8]) -> DomainResult<Vec<PdfImageStream>> {
         let Some((obj_num, body_start)) = find_next_indirect_obj(pdf, pos) else {
             break;
         };
-        let Some(dict_end) = find_subslice(pdf, body_start, b">>") else {
+        let Some(dict_end) = find_balanced_dict_end(pdf, body_start) else {
             pos = body_start + 1;
             continue;
         };
@@ -855,6 +855,58 @@ fn find_next_indirect_obj(pdf: &[u8], mut i: usize) -> Option<(u32, usize)> {
     None
 }
 
+/// Finds the byte index of the outer closing `>>` matching `<<` at `dict_open`, handling nested dictionaries.
+fn find_balanced_dict_end(pdf: &[u8], dict_open: usize) -> Option<usize> {
+    if pdf.get(dict_open..dict_open + 2) != Some(b"<<") {
+        return None;
+    }
+    let mut depth = 0_u32;
+    let mut paren_depth = 0_u32;
+    let mut i = dict_open;
+    while i < pdf.len() {
+        let b = pdf[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < pdf.len() && !matches!(pdf[i], b'\n' | b'\r') {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < pdf.len() && &pdf[i..i + 2] == b"<<" {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < pdf.len() && &pdf[i..i + 2] == b">>" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn find_subslice(haystack: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
     haystack
         .get(from..)?
@@ -1011,7 +1063,7 @@ mod tests {
         let mut pdf = Vec::new();
         pdf.extend_from_slice(b"%PDF-1.4\n");
         pdf.extend_from_slice(
-            b"1 0 obj << /Type /Page /Resources << /XObject << /Im0 5 0 R >> >> >> endobj\n",
+            b"1 0 obj << /Resources << /XObject << /Im0 5 0 R >> >> /Type /Page >> endobj\n",
         );
         pdf.extend_from_slice(
             b"2 0 obj << /Type /Page /Resources << /XObject << /Im0 4 0 R >> >> >> endobj\n",
@@ -1027,7 +1079,7 @@ mod tests {
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
         pdf.extend_from_slice(
             format!(
-                "5 0 obj << /Type /XObject /Subtype /Image /Width 10 /Height 10 /Filter /DCTDecode /Length {} >>\nstream\n",
+                "5 0 obj << /Type /XObject /Subtype /Image /DecodeParms << /Predictor 1 >> /Width 10 /Height 10 /Filter /DCTDecode /Length {} >>\nstream\n",
                 jpg_a.len()
             )
             .as_bytes(),

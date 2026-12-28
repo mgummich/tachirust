@@ -4,6 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PLUGIN_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -520,19 +523,7 @@ pub fn parse_repo_index_payload(
 
     // 2. Aidoku `index.min.json` entries (`sources` array)
     for s in raw.sources {
-        let clean_id: String = s
-            .id
-            .to_ascii_lowercase()
-            .chars()
-            .map(|c| {
-                if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let Ok(slug) = SourceSlug::parse(format!("aix.{}", clean_id.trim_matches('.'))) else {
+        let Ok(slug) = AidokuAixSource::canonical_slug(&s.id) else {
             continue;
         };
         let dl = resolve_repo_asset(&s.file, base_url.as_ref());
@@ -586,13 +577,17 @@ async fn write_file_atomic(target: &Path, bytes: &[u8]) -> DomainResult<()> {
             .await
             .map_err(|e| DomainError::Storage(format!("failed creating plugin dir: {e}")))?;
     }
-    let tmp = target.with_extension("tmp");
+    let seq = NEXT_PLUGIN_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("tmp.{seq}"));
     tokio::fs::write(&tmp, bytes)
         .await
         .map_err(|e| DomainError::Storage(format!("failed writing temp plugin file: {e}")))?;
-    tokio::fs::rename(&tmp, target)
-        .await
-        .map_err(|e| DomainError::Storage(format!("failed renaming plugin file: {e}")))?;
+    if let Err(e) = tokio::fs::rename(&tmp, target).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(DomainError::Storage(format!(
+            "failed renaming plugin file: {e}"
+        )));
+    }
     Ok(())
 }
 

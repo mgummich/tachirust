@@ -26,7 +26,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 
 use tachirust_api::ApiError;
-use tachirust_domain::{ChapterId, DomainError, MangaId, MediaPayload};
+use tachirust_api::rest::media_response;
+use tachirust_domain::{ChapterId, DomainError, MangaId};
 use tachirust_engine::AppEngine;
 
 pub use schema::{MutationRoot, QueryRoot, SubscriptionRoot};
@@ -190,7 +191,7 @@ async fn legacy_manga_thumbnail(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let payload = state.engine.get_manga_cover(MangaId(id)).await?;
-    Ok(compat_media_response(payload, &headers))
+    Ok(media_response(payload, &headers))
 }
 
 async fn legacy_manga_chapter_page(
@@ -213,28 +214,5 @@ async fn legacy_manga_chapter_page(
         .engine
         .stream_chapter_page(target.id, page, false)
         .await?;
-    Ok(compat_media_response(payload, &headers))
-}
-
-fn compat_media_response(payload: MediaPayload, req_headers: &HeaderMap) -> Response {
-    if let Some(inm) = req_headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && inm == payload.etag
-    {
-        return StatusCode::NOT_MODIFIED.into_response();
-    }
-
-    let mut resp = (StatusCode::OK, payload.bytes).into_response();
-    if let Ok(ct) = HeaderValue::from_str(&payload.content_type) {
-        resp.headers_mut().insert(header::CONTENT_TYPE, ct);
-    }
-    if let Ok(etag) = HeaderValue::from_str(&payload.etag) {
-        resp.headers_mut().insert(header::ETAG, etag);
-    }
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=86400"),
-    );
-    resp
+    Ok(media_response(payload, &headers))
 }

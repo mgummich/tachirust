@@ -1,12 +1,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use tachirust_domain::{DomainError, DomainResult};
 
 use crate::cookies::PersistentCookieJar;
+use crate::ssrf::validate_url_target;
 
 #[derive(Debug, Clone)]
 pub struct ClearanceTokens {
@@ -19,12 +21,14 @@ pub struct FlareSolverrBridge {
     endpoint_url: String,
     client: reqwest::Client,
     jar: Arc<PersistentCookieJar>,
+    allow_private_ips: bool,
 }
 
 impl FlareSolverrBridge {
     pub fn new(
         endpoint_url: impl Into<String>,
         jar: Arc<PersistentCookieJar>,
+        allow_private_ips: bool,
     ) -> DomainResult<Self> {
         let endpoint_url = endpoint_url.into().trim().to_owned();
         let parsed = url::Url::parse(&endpoint_url).map_err(|e| {
@@ -38,6 +42,7 @@ impl FlareSolverrBridge {
 
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(70))
+            .redirect(Policy::none())
             .build()
             .map_err(|e| {
                 DomainError::Network(format!("failed building FlareSolverr client: {e}"))
@@ -47,6 +52,7 @@ impl FlareSolverrBridge {
             endpoint_url,
             client,
             jar,
+            allow_private_ips,
         })
     }
 
@@ -92,6 +98,15 @@ impl FlareSolverrBridge {
         let sol = parsed.solution.ok_or_else(|| {
             DomainError::Network("FlareSolverr returned ok without solution".to_owned())
         })?;
+
+        // FlareSolverr's headless browser follows redirects outside our DNS resolver; verify the
+        // final resolved URL did not redirect onto a private/loopback SSRF target.
+        if let Some(ref resolved_raw) = sol.url {
+            let final_url = url::Url::parse(resolved_raw).map_err(|e| {
+                DomainError::Validation(format!("FlareSolverr returned invalid final URL: {e}"))
+            })?;
+            validate_url_target(&final_url, self.allow_private_ips)?;
+        }
 
         if let Some(h) = host
             && !sol.cookies.is_empty()
@@ -155,6 +170,7 @@ struct FlareResponse {
 
 #[derive(Debug, Deserialize)]
 struct FlareSolution {
+    url: Option<String>,
     #[serde(default)]
     response: String,
     #[serde(default)]

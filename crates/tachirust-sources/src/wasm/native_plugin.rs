@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{debug, info, warn};
-use wasmtime::{Caller, Extern, Instance, Linker, Module, Store};
+use wasmtime::{Caller, Instance, Linker, Module, Store};
 
 use tachirust_domain::{
     ContentRating, DomainError, DomainResult, DriverKind, FilterValue, ImageRequest, ListingKind,
@@ -555,7 +555,6 @@ fn build_native_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
                     _ => return -1,
                 };
                 if write_guest_bytes(&mut caller, dst_ptr, &slice) {
-                    let _ = Extern::Memory;
                     i32::try_from(slice.len()).unwrap_or(-1)
                 } else {
                     -1

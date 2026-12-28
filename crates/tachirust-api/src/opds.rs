@@ -298,16 +298,19 @@ async fn manga_acquisition_feed(
     let manga = state.engine.get_manga(mid).await?;
     let chapters = state.engine.list_chapters(mid).await?;
 
-    let mut xml = feed_header(
+    let feed_updated = unix_to_rfc3339_utc(manga.updated_at);
+    let mut xml = feed_header_with_updated(
         &format!("urn:tachirust:opds:manga:{id}"),
         &manga.title,
         &format!("/api/opds/v1.2/mangas/{id}"),
+        &feed_updated,
     );
 
     for ch in chapters {
         let count_attr = ch
             .page_count
             .map_or_else(String::new, |c| format!(" pse:count=\"{c}\""));
+        let entry_updated = unix_to_rfc3339_utc(ch.uploaded_at.unwrap_or(ch.fetched_at));
 
         xml.push_str("  <entry>\n");
         xml.push_str(&format!(
@@ -315,14 +318,14 @@ async fn manga_acquisition_feed(
             ch.id
         ));
         xml.push_str(&format!("    <title>{}</title>\n", escape(&ch.title)));
-        xml.push_str("    <updated>2026-01-01T00:00:00Z</updated>\n");
+        xml.push_str(&format!("    <updated>{entry_updated}</updated>\n"));
         if let Some(ref author) = manga.author {
             xml.push_str(&format!(
                 "    <author><name>{}</name></author>\n",
                 escape(author)
             ));
         }
-        if manga.cover_url.is_some() {
+        if manga.cover_url.is_some() || manga.has_custom_cover {
             xml.push_str(&format!(
                 "    <link rel=\"http://opds-spec.org/image\" href=\"/api/v1/mangas/{id}/cover\" type=\"image/jpeg\"/>\n"
             ));
@@ -420,12 +423,19 @@ async fn stream_pse_page(
 }
 
 fn render_manga_list_feed(id: &str, title: &str, self_href: &str, mangas: &[Manga]) -> Response {
-    let mut xml = feed_header(id, title, self_href);
+    let latest_ts = mangas
+        .iter()
+        .map(|m| m.updated_at)
+        .max()
+        .unwrap_or_else(current_unix_secs);
+    let feed_updated = unix_to_rfc3339_utc(latest_ts);
+    let mut xml = feed_header_with_updated(id, title, self_href, &feed_updated);
     for m in mangas {
+        let entry_updated = unix_to_rfc3339_utc(m.updated_at);
         xml.push_str("  <entry>\n");
         xml.push_str(&format!("    <id>urn:tachirust:opds:manga:{}</id>\n", m.id));
         xml.push_str(&format!("    <title>{}</title>\n", escape(&m.title)));
-        xml.push_str("    <updated>2026-01-01T00:00:00Z</updated>\n");
+        xml.push_str(&format!("    <updated>{entry_updated}</updated>\n"));
         if let Some(ref author) = m.author {
             xml.push_str(&format!(
                 "    <author><name>{}</name></author>\n",
@@ -438,7 +448,7 @@ fn render_manga_list_feed(id: &str, title: &str, self_href: &str, mangas: &[Mang
                 escape(desc)
             ));
         }
-        if m.cover_url.is_some() {
+        if m.cover_url.is_some() || m.has_custom_cover {
             xml.push_str(&format!(
                 "    <link rel=\"http://opds-spec.org/image\" href=\"/api/v1/mangas/{}/cover\" type=\"image/jpeg\"/>\n\
                  <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/api/v1/mangas/{}/cover\" type=\"image/jpeg\"/>\n",
@@ -457,6 +467,11 @@ fn render_manga_list_feed(id: &str, title: &str, self_href: &str, mangas: &[Mang
 }
 
 fn feed_header(id: &str, title: &str, self_href: &str) -> String {
+    let now_iso = unix_to_rfc3339_utc(current_unix_secs());
+    feed_header_with_updated(id, title, self_href, &now_iso)
+}
+
+fn feed_header_with_updated(id: &str, title: &str, self_href: &str, updated_iso: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <feed xmlns=\"http://www.w3.org/2005/Atom\" \
@@ -465,22 +480,24 @@ fn feed_header(id: &str, title: &str, self_href: &str) -> String {
                xmlns:pse=\"http://vaemendis.net/opds-pse/ns\">\n\
            <id>{}</id>\n\
            <title>{}</title>\n\
-           <updated>2026-01-01T00:00:00Z</updated>\n\
+           <updated>{}</updated>\n\
            <link rel=\"self\" href=\"{}\" type=\"{ATOM_MIME}\"/>\n\
            <link rel=\"start\" href=\"/api/opds/v1.2\" type=\"{ATOM_MIME}\"/>\n\
            <link rel=\"search\" href=\"/api/opds/v1.2/opensearch.xml\" \
                  type=\"application/opensearchdescription+xml\"/>\n",
         escape(id),
         escape(title),
+        escape(updated_iso),
         escape(self_href)
     )
 }
 
 fn push_nav_entry(xml: &mut String, id: &str, title: &str, href: &str, summary: &str) {
+    let now_iso = unix_to_rfc3339_utc(current_unix_secs());
     xml.push_str("  <entry>\n");
     xml.push_str(&format!("    <id>{}</id>\n", escape(id)));
     xml.push_str(&format!("    <title>{}</title>\n", escape(title)));
-    xml.push_str("    <updated>2026-01-01T00:00:00Z</updated>\n");
+    xml.push_str(&format!("    <updated>{now_iso}</updated>\n"));
     xml.push_str(&format!(
         "    <content type=\"text\">{}</content>\n",
         escape(summary)
@@ -490,6 +507,12 @@ fn push_nav_entry(xml: &mut String, id: &str, title: &str, href: &str, summary: 
         escape(href)
     ));
     xml.push_str("  </entry>\n");
+}
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
 fn xml_response(xml: String, content_type: &'static str) -> Response {

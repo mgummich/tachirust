@@ -5,7 +5,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static NEXT_JAR_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 use reqwest::cookie::CookieStore;
 use reqwest::header::HeaderValue;
@@ -77,7 +80,14 @@ impl PersistentCookieJar {
 
     pub fn set_clearance(&self, host: &str, tokens: ClearanceTokens, pairs: &[(String, String)]) {
         let key = host.trim().trim_start_matches('.').to_ascii_lowercase();
-        if key.is_empty() {
+        if key.is_empty() || !is_registrable_cookie_domain(&key, "") {
+            return;
+        }
+        if !tokens
+            .cookie_header
+            .bytes()
+            .all(|b| (0x20..0x7F).contains(&b))
+        {
             return;
         }
 
@@ -93,6 +103,9 @@ impl PersistentCookieJar {
                 },
             );
             for (name, value) in pairs {
+                if !is_valid_cookie_token(name) || !is_valid_cookie_value(value) {
+                    continue;
+                }
                 upsert_cookie(
                     &mut guard.cookies,
                     StoredCookie {
@@ -217,10 +230,14 @@ fn parse_set_cookie(
     let name_val = segments.next()?.trim();
     let (raw_name, raw_val) = name_val.split_once('=')?;
     let name = raw_name.trim();
-    if name.is_empty() || name.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+    if name.is_empty() || !is_valid_cookie_token(name) {
         return None;
     }
-    let value = raw_val.trim().to_owned();
+    let trimmed_val = raw_val.trim();
+    if !is_valid_cookie_value(trimmed_val) {
+        return None;
+    }
+    let value = trimmed_val.to_owned();
 
     let mut domain: Option<String> = None;
     let mut path: Option<String> = None;
@@ -254,8 +271,8 @@ fn parse_set_cookie(
 
     let (eff_domain, host_only) = match domain {
         Some(d) => {
-            // Reject cross-origin Domain attributes that do not suffix-match the request host.
-            if !domain_matches(req_host, &d, false) || !d.contains('.') && d != req_host {
+            // Reject cross-origin or bare TLD/country-SLD Domain attributes.
+            if !domain_matches(req_host, &d, false) || !is_registrable_cookie_domain(&d, req_host) {
                 return None;
             }
             (d, false)
@@ -286,6 +303,57 @@ fn parse_set_cookie(
         secure,
         expires_at,
     }))
+}
+
+fn is_valid_cookie_token(name: &str) -> bool {
+    name.bytes().all(|b| {
+        (0x21..0x7F).contains(&b)
+            && !matches!(
+                b,
+                b'(' | b')'
+                    | b'<'
+                    | b'>'
+                    | b'@'
+                    | b','
+                    | b';'
+                    | b':'
+                    | b'\\'
+                    | b'"'
+                    | b'/'
+                    | b'['
+                    | b']'
+                    | b'?'
+                    | b'='
+                    | b'{'
+                    | b'}'
+            )
+    })
+}
+
+fn is_valid_cookie_value(val: &str) -> bool {
+    val.bytes()
+        .all(|b| (0x20..0x7F).contains(&b) && b != b';' && b != b'\\')
+}
+
+fn is_registrable_cookie_domain(cookie_domain: &str, req_host: &str) -> bool {
+    if cookie_domain == req_host {
+        return true;
+    }
+    let labels: Vec<&str> = cookie_domain.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    // Reject common 2-label country-code public suffixes such as `co.uk`, `com.au`, `co.jp`.
+    if labels.len() == 2
+        && labels[1].len() == 2
+        && matches!(
+            labels[0],
+            "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "ne" | "or"
+        )
+    {
+        return false;
+    }
+    true
 }
 
 fn upsert_cookie(cookies: &mut Vec<StoredCookie>, incoming: StoredCookie) {
@@ -352,7 +420,8 @@ fn persist_snapshot_atomic(path: &Path, snapshot: &JarSnapshot) {
     let Ok(bytes) = serde_json::to_vec_pretty(snapshot) else {
         return;
     };
-    let tmp_path = path.with_extension("json.tmp");
+    let seq = NEXT_JAR_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.tmp.{seq}"));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -371,6 +440,7 @@ fn persist_snapshot_atomic(path: &Path, snapshot: &JarSnapshot) {
         return;
     }
     if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
         warn!(error = %e, "failed renaming persistent cookie jar");
     }
 }
@@ -443,6 +513,35 @@ mod tests {
         assert!(cl.is_some());
         if let Some(c) = cl {
             assert_eq!(c.user_agent.as_deref(), Some("Mozilla/5.0 Test"));
+        }
+
+        // Reject country-code public suffixes (`co.uk`), separator chars in cookie names, and injected FlareSolverr pairs
+        if let Ok(uk_url) = Url::parse("https://shop.co.uk/catalog") {
+            let bad_hdrs = [
+                HeaderValue::from_static("supercookie=1; Domain=.co.uk; Path=/"),
+                HeaderValue::from_static("bad@name=1; Path=/"),
+            ];
+            reloaded.set_cookies(&mut bad_hdrs.iter(), &uk_url);
+            reloaded.set_clearance(
+                "co.uk",
+                ClearanceTokens {
+                    cookie_header: "super=1".to_owned(),
+                    user_agent: None,
+                },
+                &[("super".to_owned(), "1".to_owned())],
+            );
+            reloaded.set_clearance(
+                "shop.co.uk",
+                ClearanceTokens {
+                    cookie_header: "ok=1".to_owned(),
+                    user_agent: None,
+                },
+                &[
+                    ("bad\x07name".to_owned(), "1".to_owned()),
+                    ("cf".to_owned(), "val;injected=1".to_owned()),
+                ],
+            );
+            assert!(reloaded.cookies(&uk_url).is_none());
         }
     }
 }

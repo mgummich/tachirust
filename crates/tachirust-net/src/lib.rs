@@ -115,6 +115,7 @@ impl HardenedHttpClient {
             Some(url) => Some(Arc::new(FlareSolverrBridge::new(
                 url,
                 Arc::clone(&cookie_jar),
+                allow_private,
             )?)),
             None => None,
         };

@@ -1,4 +1,4 @@
-//! Zero-dependency embedded lightweight WebUI (`< 35 KB` uncompressed) compiled into the single binary.
+//! Zero-dependency embedded lightweight WebUI compiled into the single binary.
 
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode, header};
