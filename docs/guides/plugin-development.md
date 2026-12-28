@@ -71,7 +71,7 @@ curl -X POST http://127.0.0.1:4567/api/v1/plugins/declarative \
 ## 2. Authoring a TachiRust Native `.wasm` Source
 
 ### Quick Start with `tachirust-plugin-sdk` (Rust)
-Use the included [`crates/tachirust-plugin-sdk`](../../crates/tachirust-plugin-sdk) guest SDK (`#![deny(unsafe_code)]`) so you never write raw FFI pointers by hand:
+Use the included [`crates/tachirust-plugin-sdk`](https://github.com/moreno/tachirust/tree/main/crates/tachirust-plugin-sdk) guest SDK (`#![deny(unsafe_code)]`) so you never write raw FFI pointers by hand:
 
 ```rust
 use tachirust_plugin_sdk::{GuestSource, PluginManifest, export_plugin, host};
@@ -87,7 +87,7 @@ impl GuestSource for MySource {
 export_plugin!(MySource);
 ```
 
-See [`crates/tachirust-plugin-sdk/examples/sample_source.rs`](../../crates/tachirust-plugin-sdk/examples/sample_source.rs) for a complete example.
+See [`crates/tachirust-plugin-sdk/examples/sample_source.rs`](https://github.com/moreno/tachirust/blob/main/crates/tachirust-plugin-sdk/examples/sample_source.rs) for a complete example.
 
 ### Low-Level Host ABI (Any `wasm32-unknown-unknown` Language)
 Compile any language targeting `wasm32-unknown-unknown` (`cdylib`). The sandboxed guest has zero WASI access and communicates exclusively through host imports in the `"tachirust"` namespace:

@@ -13,8 +13,12 @@ make check
 cargo test -p tachirust-api --test regressions rest_and_opds_keyset_pagination
 cargo test -p tachirust-storage --lib keyset_cursor_pagination
 
-# Verify doctests, runnable examples, and zero broken Markdown links
+# Verify doctests, runnable examples, Markdown links, and MkDocs strict build
 make docs-check
+
+# Build or live-preview the Material for MkDocs static site (mkdocs.yml -> site/)
+make docs-build
+make docs-serve
 
 # Build stripped release server binary (target/release/tachirust)
 make build

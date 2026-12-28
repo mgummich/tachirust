@@ -22,7 +22,7 @@ docker compose -f examples/docker-compose.yml --profile flaresolverr up -d
 ## 2. Hardened Linux `systemd` Service
 
 1. Copy the release binary to `/usr/local/bin/tachirust` (`chmod 0755`).
-2. Install the unit file from [`examples/systemd/tachirust.service`](../../examples/systemd/tachirust.service):
+2. Install the unit file from [`examples/systemd/tachirust.service`](https://github.com/moreno/tachirust/blob/main/examples/systemd/tachirust.service):
    ```sh
    sudo cp examples/systemd/tachirust.service /etc/systemd/system/tachirust.service
    sudo systemctl daemon-reload

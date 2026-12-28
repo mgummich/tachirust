@@ -24,4 +24,4 @@ Welcome to the **TachiRust** documentation hub, organized using the [Diátaxis](
 
 ## Machine & AI Indexes
 - [`llms.txt`](llms.txt) — Curated Diátaxis table of contents and crate map for LLM/AI assistants.
-- [Examples Directory](../examples/config.toml) — Sample `config.toml`, `docker-compose.yml`, and hardened `systemd` unit.
+- [Examples Directory](https://github.com/moreno/tachirust/tree/main/examples) — Sample `config.toml`, `docker-compose.yml`, and hardened `systemd` unit.

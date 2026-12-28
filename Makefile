@@ -1,9 +1,10 @@
 # Standardized Developer Interface for TachiRust
-.PHONY: setup dev fmt lint test check build docs-check
+.PHONY: setup dev fmt lint test check build docs-check docs-build docs-serve
 
 SDK_MANIFEST := crates/tachirust-plugin-sdk/Cargo.toml
 SDK_LOCK     := crates/tachirust-plugin-sdk/Cargo.lock
 CARGO_FLAGS  ?=
+MKDOCS_PKG   := mkdocs-material>=9.6,<10
 
 setup:
 	rustup component add rustfmt clippy 2>/dev/null || true
@@ -65,3 +66,26 @@ missing = []; \
  and not (md.parent / target).resolve().exists()]; \
 print("\n".join(missing)) if missing else print(f"Verified {len(md_files)} Markdown files with 0 broken links."); \
 sys.exit(1 if missing else 0)'
+	@if command -v mkdocs >/dev/null 2>&1; then \
+		mkdocs build --strict -d site; \
+	elif command -v uvx >/dev/null 2>&1 && NO_MKDOCS_2_WARNING=1 uvx --offline --with "$(MKDOCS_PKG)" mkdocs --version >/dev/null 2>&1; then \
+		NO_MKDOCS_2_WARNING=1 uvx --offline --with "$(MKDOCS_PKG)" mkdocs build --strict -d site; \
+	fi
+
+docs-build:
+	@if command -v mkdocs >/dev/null 2>&1; then \
+		NO_MKDOCS_2_WARNING=1 mkdocs build --strict -d site; \
+	elif command -v uvx >/dev/null 2>&1; then \
+		NO_MKDOCS_2_WARNING=1 uvx --with "$(MKDOCS_PKG)" mkdocs build --strict -d site; \
+	else \
+		echo "Install mkdocs-material (pip install '$(MKDOCS_PKG)') or uv first." >&2; exit 1; \
+	fi
+
+docs-serve:
+	@if command -v mkdocs >/dev/null 2>&1; then \
+		NO_MKDOCS_2_WARNING=1 mkdocs serve; \
+	elif command -v uvx >/dev/null 2>&1; then \
+		NO_MKDOCS_2_WARNING=1 uvx --with "$(MKDOCS_PKG)" mkdocs serve; \
+	else \
+		echo "Install mkdocs-material (pip install '$(MKDOCS_PKG)') or uv first." >&2; exit 1; \
+	fi
