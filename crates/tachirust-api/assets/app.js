@@ -6,11 +6,15 @@
     categories: [],
     selectedCat: null,
     sources: [],
+    sourceFilters: [],
+    filterValues: {},
     browsePage: 1,
     browseHasNext: false,
     currentManga: null,
     currentChapters: [],
     downloadsPaused: false,
+    authEnabled: false,
+    sseStarted: false,
     reader: {
       chapter: null,
       pages: [],
@@ -51,12 +55,19 @@
   }
 
   async function api(path, opts = {}) {
-    const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    const headers = Object.assign(
+      { Accept: "application/json", "X-Requested-With": "TachiRustWebUI" },
+      opts.headers || {}
+    );
     if (opts.json !== undefined) {
       headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.json);
     }
     const resp = await fetch(path, Object.assign({}, opts, { headers }));
+    if (resp.status === 401 && path !== "/api/v1/auth/login") {
+      $("login-modal").classList.remove("hidden");
+      throw new Error("Authentication required");
+    }
     if (resp.status === 204) return null;
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -121,6 +132,10 @@
     if (q) params.set("q", q);
     if (state.selectedCat !== null) params.set("category_id", String(state.selectedCat));
     if ($("lib-unread").checked) params.set("unread_only", "true");
+    if ($("lib-downloaded").checked) params.set("downloaded_only", "true");
+    if ($("lib-tracked").checked) params.set("tracked_only", "true");
+    const st = $("lib-status").value;
+    if (st) params.set("status", st);
     const [sortBy, sortDesc] = ($("lib-sort").value || "title:false").split(":");
     params.set("sort_by", sortBy);
     params.set("sort_desc", sortDesc);
@@ -163,7 +178,47 @@
       sel.appendChild(el("option", { value: s.slug, text: `${s.name} [${s.lang}] (${s.driver_kind})` }));
     }
     if (prev && state.sources.some((s) => s.slug === prev)) sel.value = prev;
+    await loadSourceFilters();
     await runBrowse(1);
+  }
+
+  async function loadSourceFilters() {
+    const slug = $("browse-source").value;
+    const bar = $("browse-filters");
+    bar.replaceChildren();
+    state.sourceFilters = [];
+    state.filterValues = {};
+    if (!slug) return;
+    try {
+      state.sourceFilters = await api(`/api/v1/sources/${encodeURIComponent(slug)}/filters`);
+    } catch {
+      return;
+    }
+    for (const f of state.sourceFilters) {
+      if (f.kind === "select" || f.kind === "sort") {
+        const s = el("select", {
+          className: "select compact",
+          onChange: (ev) => {
+            state.filterValues[f.id] = ev.target.value;
+          },
+        });
+        for (const opt of f.options || []) {
+          const item = el("option", { value: opt.value, text: opt.label });
+          if (String(f.default_value ?? "") === opt.value) item.selected = true;
+          s.appendChild(item);
+        }
+        bar.appendChild(el("label", { className: "filter-item" }, [el("span", { text: `${f.name}:` }), s]));
+      } else if (f.kind === "check") {
+        const chk = el("input", {
+          type: "checkbox",
+          onChange: (ev) => {
+            state.filterValues[f.id] = ev.target.checked;
+          },
+        });
+        if (f.default_value === true) chk.checked = true;
+        bar.appendChild(el("label", { className: "filter-item" }, [chk, el("span", { text: f.name })]));
+      }
+    }
   }
 
   async function runBrowse(page) {
@@ -172,11 +227,16 @@
     state.browsePage = Math.max(1, page);
     const mode = $("browse-mode").value;
     const q = $("browse-query").value.trim();
+    const activeFilters = Object.entries(state.filterValues)
+      .filter(([, v]) => v !== "" && v !== undefined && v !== null)
+      .map(([id, value]) => ({ id, value }));
 
     let res;
-    if (mode === "search" || q) {
-      const p = new URLSearchParams({ q, page: String(state.browsePage) });
-      res = await api(`/api/v1/sources/${encodeURIComponent(slug)}/search?${p}`);
+    if (mode === "search" || q || activeFilters.length > 0) {
+      res = await api(`/api/v1/sources/${encodeURIComponent(slug)}/search`, {
+        method: "POST",
+        json: { q, page: state.browsePage, filters: activeFilters },
+      });
     } else {
       res = await api(`/api/v1/sources/${encodeURIComponent(slug)}/listings/${mode}?page=${state.browsePage}`);
     }
@@ -227,18 +287,156 @@
     }
     $("view-detail").classList.remove("hidden");
 
-    const [manga, chapters] = await Promise.all([
+    const [manga, chapters, categories, tracks, trackers] = await Promise.all([
       api(`/api/v1/mangas/${mangaId}`),
       api(`/api/v1/mangas/${mangaId}/chapters`),
+      api("/api/v1/categories"),
+      api(`/api/v1/mangas/${mangaId}/tracks`),
+      api("/api/v1/trackers"),
     ]);
     state.currentManga = manga;
     state.currentChapters = chapters;
+    state.categories = categories;
 
     const hdr = $("detail-header");
     hdr.replaceChildren();
-    const coverImg = manga.cover_url
-      ? el("img", { className: "detail-cover", src: `/api/v1/mangas/${manga.id}/cover`, alt: manga.title })
+    const coverImg = manga.cover_url || manga.has_custom_cover
+      ? el("img", {
+          className: "detail-cover",
+          src: `/api/v1/mangas/${manga.id}/cover?t=${manga.updated_at}`,
+          alt: manga.title,
+        })
       : el("div", { className: "detail-cover cover-fallback", text: manga.title });
+
+    const coverInput = el("input", {
+      type: "file",
+      accept: "image/*",
+      className: "hidden",
+      onChange: async (ev) => {
+        const f = ev.target.files[0];
+        if (!f) return;
+        try {
+          await api(`/api/v1/mangas/${manga.id}/cover`, {
+            method: "PUT",
+            headers: { "Content-Type": f.type || "application/octet-stream" },
+            body: f,
+          });
+          toast("Updated custom cover");
+          openMangaDetail(manga.id);
+        } catch (e) {
+          toast(`Cover upload failed: ${e.message}`);
+        }
+      },
+    });
+
+    const catAssigned = new Set(manga.category_ids || []);
+    const catPanel = el("div", { className: "sub-panel" }, [
+      el("div", { className: "muted", style: "font-size:12px", text: "Categories (click to toggle):" }),
+      el(
+        "div",
+        { className: "chip-bar", style: "margin:0" },
+        categories.length === 0
+          ? [el("span", { className: "muted", style: "font-size:12px", text: "No categories created yet." })]
+          : categories.map((cat) =>
+              el("button", {
+                className: `chip ${catAssigned.has(cat.id) ? "active" : ""}`,
+                type: "button",
+                text: cat.name,
+                onClick: async () => {
+                  const next = new Set(catAssigned);
+                  if (next.has(cat.id)) next.delete(cat.id);
+                  else next.add(cat.id);
+                  await api(`/api/v1/mangas/${manga.id}/categories`, {
+                    method: "PUT",
+                    json: { category_ids: Array.from(next) },
+                  });
+                  openMangaDetail(manga.id);
+                },
+              })
+            )
+      ),
+    ]);
+
+    const connectedTrackers = trackers.filter((t) => t.connected);
+    const trackRows = tracks.map((tr) =>
+      el("div", { className: "form-row", style: "align-items:center" }, [
+        el("span", { className: "pill accent", text: tr.tracker_id }),
+        el("span", { text: `${tr.title} • Ch. ${tr.last_chapter_read} • Score ${tr.score}` }),
+        el("button", {
+          className: "btn secondary",
+          type: "button",
+          text: "Score",
+          onClick: async () => {
+            const raw = window.prompt("New score (0–10):", String(tr.score || 0));
+            if (raw === null) return;
+            const sc = Number(raw);
+            if (Number.isNaN(sc)) return;
+            await api(`/api/v1/mangas/${manga.id}/tracks`, {
+              method: "PUT",
+              json: Object.assign({}, tr, { score: sc }),
+            });
+            openMangaDetail(manga.id);
+          },
+        }),
+        el("button", {
+          className: "btn danger",
+          type: "button",
+          text: "Unbind",
+          onClick: async () => {
+            await api(`/api/v1/mangas/${manga.id}/tracks/${encodeURIComponent(tr.tracker_id)}`, {
+              method: "DELETE",
+            });
+            openMangaDetail(manga.id);
+          },
+        }),
+      ])
+    );
+
+    const bindRow =
+      connectedTrackers.length > 0
+        ? el("div", { className: "form-row" }, [
+            ...connectedTrackers.map((ct) =>
+              el("button", {
+                className: "btn secondary",
+                type: "button",
+                text: `+ Bind ${ct.name}`,
+                onClick: async () => {
+                  const q = window.prompt(`Search ${ct.name}:`, manga.title);
+                  if (!q || !q.trim()) return;
+                  try {
+                    const hits = await api(
+                      `/api/v1/trackers/${encodeURIComponent(ct.tracker_id)}/search?q=${encodeURIComponent(q.trim())}`
+                    );
+                    if (hits.length === 0) return toast(`No results on ${ct.name}`);
+                    const pick = hits[0];
+                    await api(`/api/v1/mangas/${manga.id}/tracks`, {
+                      method: "PUT",
+                      json: {
+                        tracker_id: ct.tracker_id,
+                        remote_id: pick.remote_id,
+                        remote_url: pick.remote_url,
+                        title: pick.title,
+                        total_chapters: pick.total_chapters || 0,
+                        status: 1,
+                        score: 0,
+                      },
+                    });
+                    toast(`Bound to ${pick.title}`);
+                    openMangaDetail(manga.id);
+                  } catch (e) {
+                    toast(`Tracker search failed: ${e.message}`);
+                  }
+                },
+              })
+            ),
+          ])
+        : el("span", { className: "muted", style: "font-size:12px", text: "Connect AniList/MAL/MangaUpdates in Plugins tab to sync progress." });
+
+    const trackerPanel = el("div", { className: "sub-panel" }, [
+      el("div", { className: "muted", style: "font-size:12px", text: "Progress Trackers:" }),
+      ...trackRows,
+      bindRow,
+    ]);
 
     const info = el("div", {}, [
       el("h2", { style: "margin:0 0 6px", text: manga.title }),
@@ -295,7 +493,27 @@
             openMangaDetail(manga.id);
           },
         }),
+        el("button", {
+          className: "btn secondary",
+          type: "button",
+          text: "Upload Cover",
+          onClick: () => coverInput.click(),
+        }),
+        manga.has_custom_cover
+          ? el("button", {
+              className: "btn danger",
+              type: "button",
+              text: "Reset Cover",
+              onClick: async () => {
+                await api(`/api/v1/mangas/${manga.id}/cover`, { method: "DELETE" });
+                openMangaDetail(manga.id);
+              },
+            })
+          : null,
+        coverInput,
       ]),
+      catPanel,
+      trackerPanel,
     ]);
     hdr.append(coverImg, info);
 
@@ -319,6 +537,19 @@
               type: "button",
               text: "Read",
               onClick: () => openReader(ch),
+            }),
+            el("button", {
+              className: "btn secondary",
+              type: "button",
+              text: "⇈ Prev Read",
+              title: "Mark this and all earlier chapters read",
+              onClick: async () => {
+                await api(`/api/v1/mangas/${manga.id}/chapters/${ch.id}/read-previous`, {
+                  method: "POST",
+                  json: { is_read: true },
+                });
+                openMangaDetail(manga.id);
+              },
             }),
             el("button", {
               className: "btn secondary",
@@ -527,7 +758,8 @@
   }
 
   function startSseStream() {
-    if (typeof EventSource === "undefined") return;
+    if (state.sseStarted || typeof EventSource === "undefined") return;
+    state.sseStarted = true;
     const es = new EventSource("/api/v1/events");
     es.addEventListener("download.progress", (ev) => {
       const msg = JSON.parse(ev.data || "{}");
@@ -690,7 +922,10 @@
   });
   $("lib-search").addEventListener("input", () => loadLibrary());
   $("lib-sort").addEventListener("change", () => loadLibrary());
+  $("lib-status").addEventListener("change", () => loadLibrary());
   $("lib-unread").addEventListener("change", () => loadLibrary());
+  $("lib-downloaded").addEventListener("change", () => loadLibrary());
+  $("lib-tracked").addEventListener("change", () => loadLibrary());
   $("btn-new-cat").addEventListener("click", async () => {
     const name = window.prompt("New category name:");
     if (!name || !name.trim()) return;
@@ -701,7 +936,27 @@
     loadLibrary();
   });
 
+  $("browse-source").addEventListener("change", async () => {
+    await loadSourceFilters();
+    runBrowse(1);
+  });
   $("btn-browse-go").addEventListener("click", () => runBrowse(1));
+  $("btn-open-url").addEventListener("click", async () => {
+    const u = $("deep-url-input").value.trim();
+    if (!u) return toast("Paste a manga URL first");
+    try {
+      toast("Resolving URL…");
+      const res = await api("/api/v1/sources/lookup-url", {
+        method: "POST",
+        json: { url: u, import: true },
+      });
+      $("deep-url-input").value = "";
+      if (res.manga) openMangaDetail(res.manga.id);
+      else toast(`Matched ${res.source_slug}: ${res.manga_key}`);
+    } catch (e) {
+      toast(`URL lookup failed: ${e.message}`);
+    }
+  });
   $("btn-page-prev").addEventListener("click", () => runBrowse(state.browsePage - 1));
   $("btn-page-next").addEventListener("click", () => runBrowse(state.browsePage + 1));
   $("btn-detail-back").addEventListener("click", () => switchTab(state.tab));
@@ -877,7 +1132,72 @@
     }
   });
 
-  refreshHealth();
-  loadLibrary();
-  startSseStream();
+  $("btn-oauth-tracker").addEventListener("click", async () => {
+    const id = $("tracker-id").value;
+    const clientId = $("tracker-client-id").value.trim();
+    if (!clientId) return toast("Enter your OAuth2 Client ID first");
+    try {
+      const res = await api(`/api/v1/trackers/${id}/oauth/authorize`, {
+        method: "POST",
+        json: {
+          client_id: clientId,
+          redirect_uri: `${window.location.origin}/api/v1/trackers/${id}/oauth/callback`,
+        },
+      });
+      window.open(res.authorize_url, "_blank", "noopener");
+      toast("Complete OAuth2 sign-in in the opened tab");
+    } catch (e) {
+      toast(`OAuth2 error: ${e.message}`);
+    }
+  });
+
+  $("login-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    $("login-error").classList.add("hidden");
+    try {
+      await api("/api/v1/auth/login", {
+        method: "POST",
+        json: {
+          username: $("login-user").value.trim(),
+          password: $("login-pass").value,
+        },
+      });
+      $("login-pass").value = "";
+      $("login-modal").classList.add("hidden");
+      $("btn-logout").classList.remove("hidden");
+      bootAuthenticated();
+    } catch (e) {
+      $("login-error").textContent = e.message;
+      $("login-error").classList.remove("hidden");
+    }
+  });
+
+  $("btn-logout").addEventListener("click", async () => {
+    await api("/api/v1/auth/logout", { method: "POST" }).catch(() => {});
+    $("btn-logout").classList.add("hidden");
+    $("login-modal").classList.remove("hidden");
+  });
+
+  function bootAuthenticated() {
+    refreshHealth();
+    loadLibrary();
+    startSseStream();
+  }
+
+  async function initBoot() {
+    try {
+      const st = await api("/api/v1/auth/status");
+      state.authEnabled = Boolean(st.auth_enabled);
+      if (state.authEnabled && !st.authenticated) {
+        $("login-modal").classList.remove("hidden");
+        return;
+      }
+      if (state.authEnabled) $("btn-logout").classList.remove("hidden");
+      bootAuthenticated();
+    } catch {
+      bootAuthenticated();
+    }
+  }
+
+  initBoot();
 })();

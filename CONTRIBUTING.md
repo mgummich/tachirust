@@ -31,11 +31,12 @@ Every crate in the workspace enforces strict compile-time guarantees:
 ## 3. Development Workflow
 
 ### Prerequisites
-- Rust `1.89+` (2024 edition)
+- Rust `1.94+` (2024 edition)
 
 ### Local Checks Before Opening a PR
 ```sh
 cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```

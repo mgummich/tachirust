@@ -70,12 +70,33 @@ curl -X POST http://127.0.0.1:4567/api/v1/plugins/declarative \
 
 ## 2. Authoring a TachiRust Native `.wasm` Source
 
+### Quick Start with `tachirust-plugin-sdk` (Rust)
+Use the included [`sdk/tachirust-plugin-sdk`](../sdk/tachirust-plugin-sdk) guest SDK (`#![deny(unsafe_code)]`) so you never write raw FFI pointers by hand:
+
+```rust
+use tachirust_plugin_sdk::{GuestSource, PluginManifest, export_plugin, host};
+
+#[derive(Default)]
+struct MySource;
+
+impl GuestSource for MySource {
+    fn manifest() -> PluginManifest { /* ... */ }
+    // implement fetch_listing, search, fetch_manga_details, fetch_chapters, fetch_page_list
+}
+
+export_plugin!(MySource);
+```
+
+See [`sdk/tachirust-plugin-sdk/examples/sample_source.rs`](../sdk/tachirust-plugin-sdk/examples/sample_source.rs) for a complete example.
+
+### Low-Level Host ABI (Any `wasm32-unknown-unknown` Language)
 Compile any language targeting `wasm32-unknown-unknown` (`cdylib`). The sandboxed guest has zero WASI access and communicates exclusively through host imports in the `"tachirust"` namespace:
 
 ### Host Imports (`"tachirust"`)
 | Function | Signature | Description |
 | :--- | :--- | :--- |
 | `http_get` | `(url_ptr: i32, url_len: i32, hdr_ptr: i32, hdr_len: i32) -> i32` | SSRF-guarded HTTP GET; returns positive arena `rid` or `-1` |
+| `http_post` | `(url_ptr: i32, url_len: i32, hdr_ptr: i32, hdr_len: i32, body_ptr: i32, body_len: i32) -> i32` | SSRF-guarded HTTP POST; returns positive arena `rid` or `-1` |
 | `html_select` | `(html_rid: i32, sel_ptr: i32, sel_len: i32) -> i32` | Runs CSS selector on HTML buffer `rid`; returns JSON array `[{text, html, outer_html, attrs}]` `rid` |
 | `settings_json` | `() -> i32` | Returns arena `rid` containing per-source `config_json` bytes |
 | `buf_len` | `(rid: i32) -> i32` | Byte length of arena buffer `rid` |

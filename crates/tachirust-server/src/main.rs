@@ -1,11 +1,12 @@
 mod config;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -36,9 +37,11 @@ async fn run() -> DomainResult<()> {
                 "tachirust {}\n\
                  100% safe-Rust, JVM-free manga library & OPDS-PSE server\n\n\
                  USAGE:\n  \
-                   tachirust [--config <PATH>]\n\n\
+                   tachirust [--config <PATH>]\n  \
+                   tachirust --healthcheck [--config <PATH>]\n\n\
                  OPTIONS:\n  \
                    -c, --config <PATH>   Path to TOML configuration file (default: ./config.toml if present)\n  \
+                   --healthcheck         Probe local HTTP liveness endpoint and exit 0/1 (for containers)\n  \
                    -V, --version         Print version information\n  \
                    -h, --help            Print help",
                 env!("CARGO_PKG_VERSION")
@@ -48,6 +51,9 @@ async fn run() -> DomainResult<()> {
         CliAction::PrintVersion => {
             println!("tachirust {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
+        }
+        CliAction::Healthcheck(cfg) => {
+            return run_healthcheck(&cfg).await;
         }
         CliAction::Run(cfg) => *cfg,
     };
@@ -96,6 +102,7 @@ async fn run() -> DomainResult<()> {
         allow_private_ips: cfg.network.allow_private_ips,
         flaresolverr_url: cfg.network.flaresolverr_url,
         proxy_url: cfg.network.proxy_url,
+        cookie_jar_path: Some(paths.root.join("cookies.json")),
     })?;
 
     let registry = SourceRegistry::new();
@@ -108,6 +115,7 @@ async fn run() -> DomainResult<()> {
             sqlite_read_connections: cfg.storage.sqlite_read_connections,
             page_cache_max_mib: cfg.storage.page_cache_max_mib,
             concurrent_downloads: cfg.downloads.concurrent_chapters,
+            max_concurrent_per_source: cfg.downloads.max_concurrent_per_source,
             delete_after_read: cfg.downloads.delete_after_read,
             wasm_limits: WasmSandboxLimits {
                 max_memory_bytes: cfg.wasm.max_memory_mib.saturating_mul(1024 * 1024),
@@ -120,6 +128,8 @@ async fn run() -> DomainResult<()> {
                 skip_unread: cfg.updater.skip_unread,
                 skip_unstarted: cfg.updater.skip_unstarted,
                 auto_download_new_chapters: cfg.updater.auto_download_new_chapters,
+                auto_download_scanlators: cfg.updater.auto_download_scanlators,
+                exclude_scanlators: cfg.updater.exclude_scanlators,
             },
             backup: BackupConfig {
                 interval_secs: cfg.backups.interval_secs,
@@ -206,4 +216,52 @@ fn build_optional_compat_router(engine: &Arc<AppEngine>, enabled: bool) -> axum:
     #[cfg(not(feature = "compat-suwayomi"))]
     let _ = (engine, enabled);
     axum::Router::new()
+}
+
+async fn run_healthcheck(cfg: &crate::config::AppConfig) -> DomainResult<()> {
+    let configured: SocketAddr = cfg.server.bind_addr.parse().map_err(|e| {
+        DomainError::Validation(format!(
+            "invalid server.bind_addr '{}': {e}",
+            cfg.server.bind_addr
+        ))
+    })?;
+    let target_ip = if configured.ip().is_unspecified() {
+        match configured.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        }
+    } else {
+        configured.ip()
+    };
+    let addr = SocketAddr::new(target_ip, configured.port());
+
+    let probe = async {
+        let mut stream = TcpStream::connect(addr)
+            .await
+            .map_err(|e| DomainError::Network(format!("healthcheck connect {addr} failed: {e}")))?;
+        stream
+            .write_all(
+                b"GET /api/v1/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .map_err(|e| DomainError::Network(format!("healthcheck write failed: {e}")))?;
+        let mut buf = [0_u8; 512];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| DomainError::Network(format!("healthcheck read failed: {e}")))?;
+        let head = String::from_utf8_lossy(&buf[..n]);
+        if head.starts_with("HTTP/1.1 200 ") || head.starts_with("HTTP/1.0 200 ") {
+            Ok(())
+        } else {
+            let status_line = head.lines().next().unwrap_or("<empty>");
+            Err(DomainError::Network(format!(
+                "unhealthy HTTP response: {status_line}"
+            )))
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(4), probe)
+        .await
+        .map_err(|_| DomainError::Network("healthcheck timed out after 4s".to_owned()))?
 }

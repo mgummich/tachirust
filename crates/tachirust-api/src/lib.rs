@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod error;
 pub mod opds;
+pub mod openapi;
 pub mod rest;
 #[cfg(feature = "embedded-ui")]
 pub mod webui;

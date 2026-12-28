@@ -1,0 +1,22 @@
+[package]
+name = "tachirust-plugin-sdk"
+description = "Safe Rust guest SDK for authoring sandboxed TachiRust .wasm content sources"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+authors = ["Moreno Gummich <github@tacolove.de>"]
+repository = "https://github.com/moreno/tachirust"
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

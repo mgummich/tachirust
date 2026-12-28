@@ -200,5 +200,67 @@ async fn suwayomi_graphql_queries_mutations_subscriptions_and_legacy_media_route
     }
     drop(sub_stream);
 
+    // 8. Verify upstream Suwayomi-WebUI parity queries/mutations: settings, setSettings, *.meta, source.filters, updateStatusChanged
+    let settings_res = post_gql(
+        &app,
+        r#"mutation {
+            setSettings(input: { settings: { webUIFlavor: "Custom", maxSourcesInParallel: 6 } }) {
+                settings { webUIFlavor maxSourcesInParallel downloadAsCbz }
+            }
+            setGlobalMeta(input: { meta: { key: "theme", value: "oled-dark" } }) {
+                meta { key value }
+            }
+        }"#,
+    )
+    .await;
+    assert_eq!(
+        settings_res["data"]["setSettings"]["settings"]["webUIFlavor"],
+        "Custom"
+    );
+    assert_eq!(
+        settings_res["data"]["setSettings"]["settings"]["maxSourcesInParallel"],
+        6
+    );
+    assert_eq!(
+        settings_res["data"]["setGlobalMeta"]["meta"]["value"],
+        "oled-dark"
+    );
+
+    let meta_res = post_gql(
+        &app,
+        &format!(
+            "mutation {{
+                setMangaMeta(input: {{ id: {manga_id}, key: \"readerMode\", value: \"rtl\" }}) {{
+                    manga {{ id meta {{ key value }} }}
+                }}
+            }}"
+        ),
+    )
+    .await;
+    assert_eq!(
+        meta_res["data"]["setMangaMeta"]["manga"]["meta"][0]["value"],
+        "rtl"
+    );
+
+    let boot_query = post_gql(
+        &app,
+        "query {
+            settings { webUIFlavor downloadAsCbz }
+            metas { totalCount nodes { key value } }
+            updateStatus { isRunning total completed }
+            sources { nodes { iconUrl filters { id name } preferences { key value } } }
+        }",
+    )
+    .await;
+    assert_eq!(boot_query["data"]["settings"]["webUIFlavor"], "Custom");
+    assert_eq!(boot_query["data"]["metas"]["totalCount"], 1);
+    assert_eq!(boot_query["data"]["updateStatus"]["isRunning"], false);
+
+    let mut upd_sub =
+        schema.execute_stream("subscription { updateStatusChanged { isRunning total completed } }");
+    let first_upd = upd_sub.next().await;
+    assert!(first_upd.is_some());
+    drop(upd_sub);
+
     engine.shutdown().await;
 }

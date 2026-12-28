@@ -304,8 +304,20 @@ pub async fn require_basic_auth(
         return next.run(req).await;
     };
 
-    // Allow unauthenticated POST /api/v1/auth/login so clients can obtain a session token.
-    if req.method() == Method::POST && req.uri().path() == "/api/v1/auth/login" {
+    // Allow unauthenticated liveness probes, login/status endpoints, and public WebUI static shell assets.
+    let path = req.uri().path();
+    if (req.method() == Method::POST && path == "/api/v1/auth/login")
+        || (req.method() == Method::GET
+            && matches!(
+                path,
+                "/api/v1/health/live"
+                    | "/api/v1/auth/status"
+                    | "/"
+                    | "/assets/style.css"
+                    | "/assets/app.js"
+                    | "/favicon.svg"
+            ))
+    {
         return next.run(req).await;
     }
 
@@ -325,11 +337,19 @@ pub async fn require_basic_auth(
         return next.run(req).await;
     }
 
+    let is_webui_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("TachiRustWebUI"));
+
     let mut resp = (StatusCode::UNAUTHORIZED, "Authentication required").into_response();
-    resp.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"TachiRust\", charset=\"UTF-8\""),
-    );
+    if !is_webui_xhr {
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"TachiRust\", charset=\"UTF-8\""),
+        );
+    }
     resp
 }
 

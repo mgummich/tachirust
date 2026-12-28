@@ -3277,6 +3277,7 @@ version = "0.1.0"
 dependencies = [
  "async-graphql",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http-body-util",
@@ -3343,6 +3344,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tachirust-domain",
+ "tempfile",
  "tokio",
  "tracing",
  "url",
@@ -3396,7 +3398,9 @@ name = "tachirust-storage"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "flate2",
  "hex",
+ "image",
  "quick-xml",
  "serde",
  "serde_json",
@@ -3415,6 +3419,8 @@ name = "tachirust-trackers"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "getrandom 0.2.17",
+ "hex",
  "serde",
  "serde_json",
  "tachirust-domain",

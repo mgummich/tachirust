@@ -22,6 +22,12 @@ services:
     mem_limit: 384m
     security_opt:
       - no-new-privileges:true
+    healthcheck:
+      test: ["/usr/local/bin/tachirust", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest

@@ -16,7 +16,7 @@ TachiRust is an independent, clean-room manga server written in 100% Rust (zero 
    - **HTTP / RFC 9457** Problem Details for HTTP APIs, Server-Sent Events (WHATWG SSE), and OAuth 2.0 (RFC 6749).
 3. **Open Ecosystem Wire Formats**:
    - **Aidoku `.aix` WASM Package Format**: Public `source.json` manifest specification and documented WebAssembly host import ABI (`std`, `net`, `html`, `json`, `defaults`, `env`).
-   - **TachiRust WIT ABI**: First-party WebAssembly Component Model interface (`tachirust:source@0.1.0`).
+   - **TachiRust Native WASM ABI**: First-party sandboxed core-WASM JSON & handle-arena host ABI (`tachirust::*` host imports, `tachirust_*` guest exports).
    - **Mihon `.tachibk` / `.proto.gz` Backup Wire Schema**: Publicly documented gzip-compressed Protocol Buffers backup container (`Backup`, `BackupManga`, `BackupChapter`, `BackupCategory`, `BackupTracking`, `BackupHistory`) exported by Mihon's user-facing debug schema dump.
    - **Public GraphQL Introspection Contract (Optional Compat Crate Only)**: If the optional `tachirust-compat-suwayomi` adapter crate is built, it may target only the public wire-level GraphQL SDL / HTTP endpoint contract required by client frontends, never upstream server implementation code.
 
@@ -39,12 +39,12 @@ TachiRust is an independent, clean-room manga server written in 100% Rust (zero 
 ## 3. Black-Box Functional Requirements
 
 ### FR-01: Multi-Driver Source & Plugin System (JVM-Free)
-- **FR-01.1 Local Source**: Index `<data_dir>/local/` supporting directory-per-series, directory-per-chapter, and `.cbz`/`.zip` archives; parse embedded `ComicInfo.xml` and local cover images (`cover.{jpg,png,webp,avif}`).
+- **FR-01.1 Local Source**: Index `<data_dir>/local/` supporting directory-per-series, directory-per-chapter, `.cbz`/`.zip`, `.epub`, and image-embedded `.pdf` archives; parse embedded `ComicInfo.xml` / OPF metadata and local cover images (`cover.{jpg,png,webp,avif}`).
 - **FR-01.2 Native Rust Engines**: Built-in compiled sources for high-volume APIs and common layouts:
   - **MangaDex API v5** native async driver.
   - **Declarative CSS/JSON Scraper Engine** supporting configurable Madara / WP-Manga / MangaBox site definitions via signed/validated TOML descriptors.
 - **FR-01.3 WASM Plugin Runtime**:
-  - Load and execute `.wasm` (TachiRust WIT ABI) and `.aix` (Aidoku ZIP package containing `source.json`, `main.wasm`, `icon.png`, optional `filters.json` / `settings.json`).
+  - Load and execute `.wasm` (TachiRust Native WASM ABI with `tachirust-plugin-sdk`) and `.aix` (Aidoku ZIP package containing `source.json`, `main.wasm`, `icon.png`, optional `filters.json` / `settings.json`).
   - Manage remote plugin repositories (JSON index URLs): fetch index, install, update, uninstall, and persist per-source user settings.
 - **FR-01.4 Dual Source Identifier**: Every source carries a canonical string ID (e.g., `local`, `native.mangadex`, `aix.en.example`) and a deterministic 63-bit positive integer ID (`i64`) for backup and legacy client mapping.
 

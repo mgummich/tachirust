@@ -1,11 +1,12 @@
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::info;
 
 use tachirust_domain::{DomainError, DomainResult};
+
+use crate::cookies::PersistentCookieJar;
 
 #[derive(Debug, Clone)]
 pub struct ClearanceTokens {
@@ -17,11 +18,14 @@ pub struct ClearanceTokens {
 pub struct FlareSolverrBridge {
     endpoint_url: String,
     client: reqwest::Client,
-    clearances: RwLock<HashMap<String, ClearanceTokens>>,
+    jar: Arc<PersistentCookieJar>,
 }
 
 impl FlareSolverrBridge {
-    pub fn new(endpoint_url: impl Into<String>) -> DomainResult<Self> {
+    pub fn new(
+        endpoint_url: impl Into<String>,
+        jar: Arc<PersistentCookieJar>,
+    ) -> DomainResult<Self> {
         let endpoint_url = endpoint_url.into().trim().to_owned();
         let parsed = url::Url::parse(&endpoint_url).map_err(|e| {
             DomainError::Validation(format!("invalid network.flaresolverr_url: {e}"))
@@ -42,16 +46,13 @@ impl FlareSolverrBridge {
         Ok(Self {
             endpoint_url,
             client,
-            clearances: RwLock::new(HashMap::new()),
+            jar,
         })
     }
 
     #[must_use]
     pub fn get_clearance(&self, host: &str) -> Option<ClearanceTokens> {
-        self.clearances
-            .read()
-            .ok()
-            .and_then(|g| g.get(&host.to_ascii_lowercase()).cloned())
+        self.jar.get_clearance(host)
     }
 
     pub async fn solve_get(&self, target_url: &str, host: Option<&str>) -> DomainResult<Vec<u8>> {
@@ -101,21 +102,17 @@ impl FlareSolverrBridge {
                 .map(|c| format!("{}={}", c.name, c.value))
                 .collect::<Vec<_>>()
                 .join("; ");
-            if let Ok(mut guard) = self.clearances.write() {
-                if guard.len() > 512 {
-                    guard.clear();
-                }
-                guard.insert(
-                    h.to_ascii_lowercase(),
-                    ClearanceTokens {
-                        cookie_header: cookie_str,
-                        user_agent: sol.user_agent,
-                    },
-                );
-                info!(host = %h, "cached Cloudflare clearance cookies via FlareSolverr");
-            } else {
-                warn!("FlareSolverr clearance cache lock poisoned");
-            }
+            let pairs: Vec<(String, String)> =
+                sol.cookies.into_iter().map(|c| (c.name, c.value)).collect();
+            self.jar.set_clearance(
+                h,
+                ClearanceTokens {
+                    cookie_header: cookie_str,
+                    user_agent: sol.user_agent,
+                },
+                &pairs,
+            );
+            info!(host = %h, "cached & persisted Cloudflare clearance cookies via FlareSolverr");
         }
 
         Ok(sol.response.into_bytes())

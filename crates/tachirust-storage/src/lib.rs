@@ -4,6 +4,7 @@ pub mod archive;
 pub mod cache;
 pub mod comicinfo;
 pub mod db;
+pub mod ebook;
 
 pub use archive::{ArchiveManager, StagedPage, natural_cmp, sanitize_filename};
 pub use cache::DiskPageCache;

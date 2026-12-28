@@ -343,6 +343,7 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
 
     // 8. Verify Embedded Lightweight WebUI assets & Content-Security-Policy header
     let app2 = build_router(Arc::clone(&engine2), None);
+    #[cfg(feature = "embedded-ui")]
     for (route, expected_ct) in [
         ("/", "text/html; charset=utf-8"),
         ("/assets/style.css", "text/css; charset=utf-8"),
@@ -367,6 +368,11 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
                 );
             }
         }
+    }
+    #[cfg(not(feature = "embedded-ui"))]
+    if let Ok(ui_req) = Request::builder().uri("/").body(Body::empty()) {
+        let Ok(ui_resp) = app2.clone().oneshot(ui_req).await;
+        assert_eq!(ui_resp.status(), StatusCode::NOT_FOUND);
     }
 
     // 9. Hot-uninstall `wasm.hot`
@@ -561,9 +567,15 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
 
     for uri in [
         "/api/v1/mangas?sort_by=unread_count&sort_desc=true",
+        "/api/v1/mangas?downloaded_only=false&tracked_only=false&status=unknown",
         "/api/v1/history?limit=10",
+        "/api/v1/openapi.json",
+        "/api/v1/sources/local/filters",
+        "/api/v1/sources/local/icon",
         "/api/opds/v1.2/latest",
         "/api/opds/v1.2/continue",
+        "/api/opds/v1.2/sources",
+        "/api/opds/v1.2/sources/local",
     ] {
         if let Ok(r) = Request::builder()
             .uri(uri)
@@ -573,6 +585,60 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
             let Ok(resp) = app.clone().oneshot(r).await;
             assert_eq!(resp.status(), StatusCode::OK, "failed route {uri}");
         }
+    }
+
+    // 6c. Unauthenticated liveness probe & WebUI XHR 401 behavior + OAuth2 PKCE authorize + mark-previous-read
+    if let Ok(live_req) = Request::builder()
+        .uri("/api/v1/health/live")
+        .body(Body::empty())
+    {
+        let Ok(live_resp) = app.clone().oneshot(live_req).await;
+        assert_eq!(live_resp.status(), StatusCode::OK);
+    }
+    if let Ok(xhr_req) = Request::builder()
+        .uri("/api/v1/health")
+        .header("X-Requested-With", "TachiRustWebUI")
+        .body(Body::empty())
+    {
+        let Ok(xhr_resp) = app.clone().oneshot(xhr_req).await;
+        assert_eq!(xhr_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            !xhr_resp.headers().contains_key(header::WWW_AUTHENTICATE),
+            "WebUI XHR must suppress browser Basic Auth popup"
+        );
+    }
+    if let Ok(prev_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/mangas/1/chapters/1/read-previous")
+        .header(header::AUTHORIZATION, &bearer)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"is_read":true}"#))
+    {
+        let Ok(prev_resp) = app.clone().oneshot(prev_req).await;
+        assert_eq!(prev_resp.status(), StatusCode::OK);
+    }
+    if let Ok(oauth_req) = Request::builder()
+        .method("POST")
+        .uri("/api/v1/trackers/myanimelist/oauth/authorize")
+        .header(header::AUTHORIZATION, &bearer)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"client_id":"demo-mal-client"}"#))
+    {
+        let Ok(oauth_resp) = app.clone().oneshot(oauth_req).await;
+        assert_eq!(oauth_resp.status(), StatusCode::OK);
+        let bytes = oauth_resp
+            .into_body()
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        let js: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        assert!(
+            js["authorize_url"]
+                .as_str()
+                .is_some_and(|u| u.contains("code_challenge="))
+        );
     }
 
     if let Ok(cov_del) = Request::builder()

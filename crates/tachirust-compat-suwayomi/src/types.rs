@@ -11,8 +11,9 @@ use async_graphql::{
 use serde::{Deserialize, Serialize};
 
 use tachirust_domain::{
-    Category, Chapter, ContentRating, DownloadJob, DownloadState, DriverKind, Manga, MangaFilter,
-    MangaId, PublicationStatus, RemotePluginEntry, SourceDescriptor,
+    Category, Chapter, ContentRating, DownloadJob, DownloadState, DriverKind, FilterFieldKind,
+    Manga, MangaFilter, MangaId, PublicationStatus, RemotePluginEntry, SourceDescriptor,
+    SourceFilterDescriptor,
 };
 use tachirust_engine::AppEngine;
 
@@ -108,6 +109,21 @@ pub struct AboutServerPayload {
     pub discord: String,
 }
 
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct MetaType {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct GlobalMetaNodeList {
+    pub nodes: Vec<MetaType>,
+    pub total_count: usize,
+    pub page_info: PageInfo,
+}
+
 // -----------------------------------------------------------------------------
 // MangaType
 // -----------------------------------------------------------------------------
@@ -136,10 +152,11 @@ pub struct MangaType {
 impl From<Manga> for MangaType {
     fn from(m: Manga) -> Self {
         let id_i32 = i32::try_from(m.id.get()).unwrap_or(i32::MAX);
-        let thumb = m
-            .cover_url
-            .as_ref()
-            .map(|_| format!("/api/v1/manga/{}/thumbnail", m.id.get()));
+        let thumb = if m.cover_url.is_some() || m.has_custom_cover {
+            Some(format!("/api/v1/manga/{}/thumbnail", m.id.get()))
+        } else {
+            None
+        };
         Self {
             id: id_i32,
             source_id: LongString(m.source_numeric_id.get().to_string()),
@@ -195,6 +212,11 @@ impl MangaType {
             .filter(|c| manga.category_ids.contains(&c.id))
             .collect();
         Ok(CategoryNodeList::from_vec(matched))
+    }
+
+    async fn meta(&self, ctx: &Context<'_>) -> GqlResult<Vec<MetaType>> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        load_meta_vec(engine, "manga", i64::from(self.id)).await
     }
 }
 
@@ -276,6 +298,11 @@ impl ChapterType {
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
         Ok(MangaType::from(m))
     }
+
+    async fn meta(&self, ctx: &Context<'_>) -> GqlResult<Vec<MetaType>> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        load_meta_vec(engine, "chapter", i64::from(self.id)).await
+    }
 }
 
 #[derive(Debug, Clone, SimpleObject)]
@@ -349,6 +376,11 @@ impl CategoryType {
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
         Ok(MangaNodeList::from_vec(list))
     }
+
+    async fn meta(&self, ctx: &Context<'_>) -> GqlResult<Vec<MetaType>> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        load_meta_vec(engine, "category", i64::from(self.id)).await
+    }
 }
 
 #[derive(Debug, Clone, SimpleObject)]
@@ -405,8 +437,8 @@ impl SourceType {
         &self.desc.lang
     }
 
-    async fn icon_url(&self) -> &'static str {
-        "/favicon.svg"
+    async fn icon_url(&self) -> String {
+        format!("/api/v1/sources/{}/icon", self.desc.slug)
     }
 
     async fn home_url(&self) -> Option<&str> {
@@ -431,6 +463,37 @@ impl SourceType {
 
     async fn extension(&self) -> ExtensionType {
         ExtensionType::from_installed(&self.desc)
+    }
+
+    async fn filters(&self, ctx: &Context<'_>) -> GqlResult<Vec<SourceFilterType>> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let list = engine
+            .source_filters(self.desc.slug.as_str())
+            .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+        Ok(list.into_iter().map(SourceFilterType::from).collect())
+    }
+
+    async fn preferences(&self, ctx: &Context<'_>) -> GqlResult<Vec<SourcePreferenceType>> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let val = engine
+            .get_source_settings(self.desc.slug.as_str())
+            .await
+            .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+        let mut out = Vec::new();
+        if let Some(obj) = val.as_object() {
+            for (k, v) in obj {
+                out.push(SourcePreferenceType {
+                    key: k.clone(),
+                    value: v.to_string(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn meta(&self, ctx: &Context<'_>) -> GqlResult<Vec<MetaType>> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        load_meta_vec(engine, "source", self.desc.numeric_id.get()).await
     }
 }
 
@@ -477,7 +540,7 @@ impl ExtensionType {
             version_code: v_i32,
             version_code_long: LongString(d.version.to_string()),
             version_name: format!("1.{}.0", d.version),
-            icon_url: "/favicon.svg".to_owned(),
+            icon_url: format!("/api/v1/sources/{}/icon", d.slug),
             repo: None,
             is_installed: true,
             has_update: false,
@@ -596,6 +659,9 @@ pub struct MangaConditionInput {
     pub in_library: Option<bool>,
     pub category_id: Option<i32>,
     pub query: Option<String>,
+    pub unread: Option<bool>,
+    pub downloaded: Option<bool>,
+    pub tracked: Option<bool>,
 }
 
 #[derive(Debug, Default, InputObject)]
@@ -609,6 +675,14 @@ pub struct ChapterConditionInput {
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
+pub struct SourceFilterChangeInput {
+    pub position: Option<i32>,
+    pub id: Option<String>,
+    pub state: Option<String>,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
 pub struct FetchSourceMangaInput {
     pub client_mutation_id: Option<String>,
     pub source: LongString,
@@ -616,6 +690,7 @@ pub struct FetchSourceMangaInput {
     pub kind: FetchSourceMangaType,
     pub page: i32,
     pub query: Option<String>,
+    pub filters: Option<Vec<SourceFilterChangeInput>>,
 }
 
 #[derive(Debug, SimpleObject)]
@@ -868,4 +943,344 @@ pub struct UpdateMangaCategoriesInput {
 pub struct DeleteDownloadedChapterInput {
     pub client_mutation_id: Option<String>,
     pub id: i32,
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct SourceFilterType {
+    pub id: String,
+    pub name: String,
+    pub filter_type: String,
+    pub options: Vec<String>,
+    pub default_value: String,
+}
+
+impl From<SourceFilterDescriptor> for SourceFilterType {
+    fn from(d: SourceFilterDescriptor) -> Self {
+        let filter_type = match d.kind {
+            FilterFieldKind::Text => "Text",
+            FilterFieldKind::Select => "Select",
+            FilterFieldKind::MultiSelect => "Group",
+            FilterFieldKind::TriState => "TriState",
+            FilterFieldKind::Sort => "Sort",
+            FilterFieldKind::Check => "CheckBox",
+        }
+        .to_owned();
+        Self {
+            id: d.id,
+            name: d.name,
+            filter_type,
+            options: d.options.into_iter().map(|o| o.label).collect(),
+            default_value: d.default_value.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct SourcePreferenceType {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
+pub struct SettingsType {
+    pub ip: String,
+    pub port: i32,
+    pub socks_proxy_enabled: bool,
+    pub socks_proxy_host: String,
+    pub socks_proxy_port: String,
+    #[graphql(name = "webUIFlavor")]
+    #[serde(rename = "webUIFlavor")]
+    pub web_ui_flavor: String,
+    pub initial_open_in_browser_enabled: bool,
+    #[graphql(name = "webUIInterface")]
+    #[serde(rename = "webUIInterface")]
+    pub web_ui_interface: String,
+    #[graphql(name = "webUIChannel")]
+    #[serde(rename = "webUIChannel")]
+    pub web_ui_channel: String,
+    #[graphql(name = "webUIUpdateCheckInterval")]
+    #[serde(rename = "webUIUpdateCheckInterval")]
+    pub web_ui_update_check_interval: f64,
+    pub download_as_cbz: bool,
+    pub downloads_path: String,
+    pub auto_download_new_chapters: bool,
+    pub exclude_entry_with_unread_chapters: bool,
+    pub auto_download_new_chapters_limit: i32,
+    pub basic_auth_enabled: bool,
+    pub basic_auth_username: String,
+    pub extension_repos: Vec<String>,
+    pub max_sources_in_parallel: i32,
+    pub local_source_path: String,
+    pub flare_solverr_enabled: bool,
+    pub flare_solverr_url: String,
+    pub flare_solverr_timeout: i32,
+    pub backup_path: String,
+    pub backup_time: String,
+    pub backup_interval: i32,
+    #[graphql(name = "backupTTL")]
+    #[serde(rename = "backupTTL")]
+    pub backup_ttl: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
+pub struct PartialSettingsType {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socks_proxy_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socks_proxy_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socks_proxy_port: Option<String>,
+    #[graphql(name = "webUIFlavor")]
+    #[serde(rename = "webUIFlavor", skip_serializing_if = "Option::is_none")]
+    pub web_ui_flavor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_open_in_browser_enabled: Option<bool>,
+    #[graphql(name = "webUIInterface")]
+    #[serde(rename = "webUIInterface", skip_serializing_if = "Option::is_none")]
+    pub web_ui_interface: Option<String>,
+    #[graphql(name = "webUIChannel")]
+    #[serde(rename = "webUIChannel", skip_serializing_if = "Option::is_none")]
+    pub web_ui_channel: Option<String>,
+    #[graphql(name = "webUIUpdateCheckInterval")]
+    #[serde(
+        rename = "webUIUpdateCheckInterval",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub web_ui_update_check_interval: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_as_cbz: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_download_new_chapters: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_entry_with_unread_chapters: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_download_new_chapters_limit: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basic_auth_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub basic_auth_username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_repos: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sources_in_parallel: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_source_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flare_solverr_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flare_solverr_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flare_solverr_timeout: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup_interval: Option<i32>,
+    #[graphql(name = "backupTTL")]
+    #[serde(rename = "backupTTL", skip_serializing_if = "Option::is_none")]
+    pub backup_ttl: Option<i32>,
+}
+
+impl Default for SettingsType {
+    fn default() -> Self {
+        Self {
+            ip: "127.0.0.1".to_owned(),
+            port: 4567,
+            socks_proxy_enabled: false,
+            socks_proxy_host: String::new(),
+            socks_proxy_port: String::new(),
+            web_ui_flavor: "WebUI".to_owned(),
+            initial_open_in_browser_enabled: false,
+            web_ui_interface: "browser".to_owned(),
+            web_ui_channel: "stable".to_owned(),
+            web_ui_update_check_interval: 0.0,
+            download_as_cbz: true,
+            downloads_path: "./data/downloads".to_owned(),
+            auto_download_new_chapters: false,
+            exclude_entry_with_unread_chapters: false,
+            auto_download_new_chapters_limit: 0,
+            basic_auth_enabled: false,
+            basic_auth_username: String::new(),
+            extension_repos: Vec::new(),
+            max_sources_in_parallel: 4,
+            local_source_path: "./data/local".to_owned(),
+            flare_solverr_enabled: false,
+            flare_solverr_url: String::new(),
+            flare_solverr_timeout: 60,
+            backup_path: "./data/backups".to_owned(),
+            backup_time: "00:00".to_owned(),
+            backup_interval: 1,
+            backup_ttl: 7,
+        }
+    }
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct SetSettingsInput {
+    pub client_mutation_id: Option<String>,
+    pub settings: PartialSettingsType,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct SetSettingsPayload {
+    pub client_mutation_id: Option<String>,
+    pub settings: SettingsType,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct SetGlobalMetaInput {
+    pub client_mutation_id: Option<String>,
+    pub meta: MetaPairInput,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct MetaPairInput {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct DeleteGlobalMetaInput {
+    pub client_mutation_id: Option<String>,
+    pub key: String,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct GlobalMetaPayload {
+    pub client_mutation_id: Option<String>,
+    pub meta: Option<MetaType>,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct SetEntityMetaInput {
+    pub client_mutation_id: Option<String>,
+    pub id: i32,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct DeleteEntityMetaInput {
+    pub client_mutation_id: Option<String>,
+    pub id: i32,
+    pub key: String,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct SetSourceMetaInput {
+    pub client_mutation_id: Option<String>,
+    pub source_id: LongString,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct DeleteSourceMetaInput {
+    pub client_mutation_id: Option<String>,
+    pub source_id: LongString,
+    pub key: String,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct SourceMetaPayload {
+    pub client_mutation_id: Option<String>,
+    pub source: SourceType,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateSourcePreferenceInput {
+    pub client_mutation_id: Option<String>,
+    pub source: LongString,
+    pub key: String,
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateSourcePreferencePayload {
+    pub client_mutation_id: Option<String>,
+    pub source: SourceType,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct InstallExternalExtensionInput {
+    pub client_mutation_id: Option<String>,
+    pub extension_file_base64: Option<String>,
+    pub download_url: Option<String>,
+    pub driver_kind: Option<String>,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateExtensionInput {
+    pub client_mutation_id: Option<String>,
+    pub id: String,
+    pub install: Option<bool>,
+    pub uninstall: Option<bool>,
+    pub update: Option<bool>,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct UpdateExtensionPayload {
+    pub client_mutation_id: Option<String>,
+    pub extension: Option<ExtensionType>,
+}
+
+#[derive(Debug, InputObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct RestoreBackupInput {
+    pub client_mutation_id: Option<String>,
+    pub backup_base64: String,
+}
+
+#[derive(Debug, SimpleObject)]
+#[graphql(rename_fields = "camelCase")]
+pub struct RestoreBackupPayload {
+    pub client_mutation_id: Option<String>,
+    pub mangas_restored: usize,
+    pub chapters_merged: usize,
+    pub categories_restored: usize,
+    pub missing_sources: Vec<String>,
+}
+
+pub(crate) async fn load_meta_vec(
+    engine: &AppEngine,
+    kind: &str,
+    id: i64,
+) -> GqlResult<Vec<MetaType>> {
+    let pairs = engine
+        .list_entity_meta(kind, id)
+        .await
+        .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+    Ok(pairs
+        .into_iter()
+        .map(|(key, value)| MetaType { key, value })
+        .collect())
 }

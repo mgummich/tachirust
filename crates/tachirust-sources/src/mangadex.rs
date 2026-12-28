@@ -4,9 +4,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use tachirust_domain::{
-    ContentRating, DomainError, DomainResult, DriverKind, FilterValue, ImageRequest, ListingKind,
-    MangaDetails, MangaPage, MangaSource, MangaSummary, MediaPayload, PageRef, PublicationStatus,
-    RemoteChapter, SourceDescriptor, SourceSlug,
+    ContentRating, DomainError, DomainResult, DriverKind, FilterFieldKind, FilterOption,
+    FilterValue, ImageRequest, ListingKind, MangaDetails, MangaPage, MangaSource, MangaSummary,
+    MediaPayload, PageRef, PublicationStatus, RemoteChapter, SourceDescriptor,
+    SourceFilterDescriptor, SourceSlug,
 };
 use tachirust_net::HardenedHttpClient;
 
@@ -53,6 +54,154 @@ impl MangaSource for MangaDexSource {
         &self.descriptor
     }
 
+    fn filter_schema(&self) -> Vec<SourceFilterDescriptor> {
+        vec![
+            SourceFilterDescriptor {
+                id: "sort".to_owned(),
+                name: "Sort Order".to_owned(),
+                kind: FilterFieldKind::Select,
+                options: vec![
+                    FilterOption {
+                        value: "followedCount".to_owned(),
+                        label: "Most Followed".to_owned(),
+                    },
+                    FilterOption {
+                        value: "latestUploadedChapter".to_owned(),
+                        label: "Latest Upload".to_owned(),
+                    },
+                    FilterOption {
+                        value: "relevance".to_owned(),
+                        label: "Best Match".to_owned(),
+                    },
+                    FilterOption {
+                        value: "rating".to_owned(),
+                        label: "Highest Rated".to_owned(),
+                    },
+                    FilterOption {
+                        value: "createdAt".to_owned(),
+                        label: "Recently Added".to_owned(),
+                    },
+                ],
+                default_value: serde_json::json!("relevance"),
+            },
+            SourceFilterDescriptor {
+                id: "status".to_owned(),
+                name: "Publication Status".to_owned(),
+                kind: FilterFieldKind::Select,
+                options: vec![
+                    FilterOption {
+                        value: String::new(),
+                        label: "Any".to_owned(),
+                    },
+                    FilterOption {
+                        value: "ongoing".to_owned(),
+                        label: "Ongoing".to_owned(),
+                    },
+                    FilterOption {
+                        value: "completed".to_owned(),
+                        label: "Completed".to_owned(),
+                    },
+                    FilterOption {
+                        value: "hiatus".to_owned(),
+                        label: "Hiatus".to_owned(),
+                    },
+                    FilterOption {
+                        value: "cancelled".to_owned(),
+                        label: "Cancelled".to_owned(),
+                    },
+                ],
+                default_value: serde_json::json!(""),
+            },
+            SourceFilterDescriptor {
+                id: "demographic".to_owned(),
+                name: "Demographic".to_owned(),
+                kind: FilterFieldKind::Select,
+                options: vec![
+                    FilterOption {
+                        value: String::new(),
+                        label: "Any".to_owned(),
+                    },
+                    FilterOption {
+                        value: "shounen".to_owned(),
+                        label: "Shounen".to_owned(),
+                    },
+                    FilterOption {
+                        value: "shoujo".to_owned(),
+                        label: "Shoujo".to_owned(),
+                    },
+                    FilterOption {
+                        value: "seinen".to_owned(),
+                        label: "Seinen".to_owned(),
+                    },
+                    FilterOption {
+                        value: "josei".to_owned(),
+                        label: "Josei".to_owned(),
+                    },
+                ],
+                default_value: serde_json::json!(""),
+            },
+            SourceFilterDescriptor {
+                id: "content_rating".to_owned(),
+                name: "Content Rating".to_owned(),
+                kind: FilterFieldKind::MultiSelect,
+                options: vec![
+                    FilterOption {
+                        value: "safe".to_owned(),
+                        label: "Safe".to_owned(),
+                    },
+                    FilterOption {
+                        value: "suggestive".to_owned(),
+                        label: "Suggestive".to_owned(),
+                    },
+                    FilterOption {
+                        value: "erotica".to_owned(),
+                        label: "Erotica".to_owned(),
+                    },
+                ],
+                default_value: serde_json::json!(["safe", "suggestive"]),
+            },
+            SourceFilterDescriptor {
+                id: "original_lang".to_owned(),
+                name: "Original Language".to_owned(),
+                kind: FilterFieldKind::Select,
+                options: vec![
+                    FilterOption {
+                        value: String::new(),
+                        label: "Any".to_owned(),
+                    },
+                    FilterOption {
+                        value: "ja".to_owned(),
+                        label: "Japanese".to_owned(),
+                    },
+                    FilterOption {
+                        value: "ko".to_owned(),
+                        label: "Korean".to_owned(),
+                    },
+                    FilterOption {
+                        value: "zh".to_owned(),
+                        label: "Chinese".to_owned(),
+                    },
+                ],
+                default_value: serde_json::json!(""),
+            },
+        ]
+    }
+
+    fn resolve_deep_url(&self, raw_url: &str) -> Option<(String, Option<String>)> {
+        let parsed = url::Url::parse(raw_url.trim()).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if host != "mangadex.org" && host != "www.mangadex.org" {
+            return None;
+        }
+        let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        match segs.as_slice() {
+            ["title" | "manga", uuid, ..] if validate_md_id(uuid).is_ok() => {
+                Some(((*uuid).to_owned(), None))
+            }
+            _ => None,
+        }
+    }
+
     async fn fetch_listing(&self, kind: ListingKind, page: u32) -> DomainResult<MangaPage> {
         let offset = page.saturating_sub(1).saturating_mul(LISTING_LIMIT);
         let order_param = match kind {
@@ -70,17 +219,114 @@ impl MangaSource for MangaDexSource {
     async fn search(
         &self,
         query: &str,
-        _filters: &[FilterValue],
+        filters: &[FilterValue],
         page: u32,
     ) -> DomainResult<MangaPage> {
         let offset = page.saturating_sub(1).saturating_mul(LISTING_LIMIT);
-        let encoded_q: String =
-            url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect();
-        let url = format!(
-            "{API_BASE}/manga?limit={LISTING_LIMIT}&offset={offset}&includes[]=cover_art\
-             &contentRating[]=safe&contentRating[]=suggestive&title={encoded_q}"
-        );
-        let resp: MdCollection<MdMangaData> = self.http.get_json(&url, &BTreeMap::new()).await?;
+        let mut qs =
+            format!("{API_BASE}/manga?limit={LISTING_LIMIT}&offset={offset}&includes[]=cover_art");
+
+        let trimmed_q = query.trim();
+        if !trimmed_q.is_empty() {
+            let encoded_q: String =
+                url::form_urlencoded::byte_serialize(trimmed_q.as_bytes()).collect();
+            qs.push_str(&format!("&title={encoded_q}"));
+        }
+
+        let mut ratings: Vec<String> = Vec::new();
+        let mut sort_field: Option<String> = None;
+
+        for f in filters {
+            match f.id.as_str() {
+                "status" => {
+                    if let Some(s) = f
+                        .value
+                        .as_str()
+                        .filter(|v| matches!(*v, "ongoing" | "completed" | "hiatus" | "cancelled"))
+                    {
+                        qs.push_str(&format!("&status[]={s}"));
+                    }
+                }
+                "demographic" => {
+                    if let Some(d) = f.value.as_str().filter(|v| {
+                        matches!(*v, "shounen" | "shoujo" | "seinen" | "josei" | "none")
+                    }) {
+                        qs.push_str(&format!("&publicationDemographic[]={d}"));
+                    }
+                }
+                "original_lang" => {
+                    if let Some(lang) = f.value.as_str().filter(|v| {
+                        !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+                    }) {
+                        qs.push_str(&format!("&originalLanguage[]={lang}"));
+                    }
+                }
+                "sort" => {
+                    if let Some(ord) = f.value.as_str().filter(|v| {
+                        matches!(
+                            *v,
+                            "followedCount"
+                                | "latestUploadedChapter"
+                                | "relevance"
+                                | "rating"
+                                | "createdAt"
+                                | "title"
+                        )
+                    }) {
+                        sort_field = Some(ord.to_owned());
+                    }
+                }
+                "content_rating" => {
+                    if let Some(arr) = f.value.as_array() {
+                        for v in arr.iter().filter_map(serde_json::Value::as_str) {
+                            if matches!(v, "safe" | "suggestive" | "erotica" | "pornographic") {
+                                ratings.push(v.to_owned());
+                            }
+                        }
+                    } else if let Some(s) = f.value.as_str() {
+                        for v in s.split(',').map(str::trim) {
+                            if matches!(v, "safe" | "suggestive" | "erotica" | "pornographic") {
+                                ratings.push(v.to_owned());
+                            }
+                        }
+                    }
+                }
+                "included_tags" => {
+                    if let Some(arr) = f.value.as_array() {
+                        for tag_id in arr.iter().filter_map(serde_json::Value::as_str) {
+                            if validate_md_id(tag_id).is_ok() {
+                                qs.push_str(&format!("&includedTags[]={tag_id}"));
+                            }
+                        }
+                    }
+                }
+                "excluded_tags" => {
+                    if let Some(arr) = f.value.as_array() {
+                        for tag_id in arr.iter().filter_map(serde_json::Value::as_str) {
+                            if validate_md_id(tag_id).is_ok() {
+                                qs.push_str(&format!("&excludedTags[]={tag_id}"));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if ratings.is_empty() {
+            qs.push_str("&contentRating[]=safe&contentRating[]=suggestive");
+        } else {
+            for r in ratings {
+                qs.push_str(&format!("&contentRating[]={r}"));
+            }
+        }
+
+        if let Some(ord) = sort_field {
+            let dir = if ord == "title" { "asc" } else { "desc" };
+            qs.push_str(&format!("&order[{ord}]={dir}"));
+        }
+
+        let resp: MdCollection<MdMangaData> = self.http.get_json(&qs, &BTreeMap::new()).await?;
         Ok(to_manga_page(resp, &self.lang))
     }
 

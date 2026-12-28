@@ -15,8 +15,11 @@ All core JSON endpoints live under `/api/v1`. Errors follow **RFC 9457 Problem D
 
 ## 1. System & Events
 
-### `GET /api/v1/health`
-Returns server liveness, version, source count, library count, and download queue summary.
+### `GET /api/v1/health` | `GET /api/v1/health/live`
+`/health` returns authenticated server health, version, source count, library count, and download queue summary. `/health/live` is an unauthenticated zero-metadata container liveness probe (`{"status":"ok"}`) used by `tachirust --healthcheck`.
+
+### `GET /api/v1/openapi.json`
+Machine-readable **OpenAPI 3.1.0** schema covering all REST v1 endpoints, security schemes, and RFC 9457 error responses.
 
 ### `GET /api/v1/metrics`
 Prometheus / OpenMetrics (`text/plain; version=0.0.4`) exposition endpoint exporting library, source, queue, and updater gauges.
@@ -44,8 +47,14 @@ Lists registered sources (`slug`, `numeric_id`, `driver_kind`, `name`, `lang`, `
 ### `GET /api/v1/sources/{slug}/listings/{kind}?page=1`
 Fetches catalog pages where `{kind}` is `popular` or `latest`.
 
-### `GET /api/v1/sources/{slug}/search?q={query}&page=1`
-Searches a source catalog by keyword.
+### `GET /api/v1/sources/{slug}/filters` | `GET /api/v1/sources/{slug}/icon`
+Returns typed filter descriptors (`text`, `select`, `multi_select`, `tri_state`, `sort`, `check`) or streams the source icon image.
+
+### `GET /api/v1/sources/{slug}/search?q={query}&page=1&filters={json}` | `POST /api/v1/sources/{slug}/search`
+Searches a source catalog by keyword and typed `FilterValue` array (`{ "q": "...", "page": 1, "filters": [{"id": "status", "value": "ongoing"}] }`).
+
+### `POST /api/v1/sources/lookup-url`
+Resolves a pasted manga or chapter URL across all installed sources (`{ "url": "https://...", "import": true }`).
 
 ### `POST /api/v1/sources/{slug}/import`
 Fetches full manga details + chapters from `{slug}` by `source_key` and persists the manga in SQLite (optionally adding directly to library).
@@ -98,6 +107,9 @@ Query parameters:
 - `q` (SQLite FTS5 full-text search across title, author, artist, description, genres)
 - `category_id` (filter by category ID; `0` returns uncategorized library items)
 - `unread_only` (`true` | `false`)
+- `downloaded_only` (`true` | `false`)
+- `tracked_only` (`true` | `false`)
+- `status` (`ongoing` | `completed` | `on_hiatus` | `cancelled` | `licensed` | `publishing_finished`)
 - `sort_by` (`title` | `unread_count` | `last_read` | `latest_upload` | `date_added`)
 - `sort_desc` (`true` | `false`)
 
@@ -152,8 +164,8 @@ Updates reading progress or bookmark state:
 }
 ```
 
-### `POST /api/v1/chapters/batch`
-Atomically updates multiple chapters (`chapter_ids`, `is_read`, `is_bookmarked`).
+### `POST /api/v1/chapters/batch` | `POST /api/v1/mangas/{id}/chapters/{chapter_id}/read-previous`
+Atomically updates multiple chapters (`chapter_ids`, `is_read`, `is_bookmarked`), or marks `{chapter_id}` and all earlier chapters (`source_order <= target`) read/unread in one call.
 
 ### `GET /api/v1/chapters/{id}/pages`
 Resolves and returns the chapter page count and page descriptors.
@@ -182,8 +194,8 @@ Returns live library refresh progress or triggers a global/category update (`{ "
 ### `GET /api/v1/backups` | `POST /api/v1/backups` | `GET /api/v1/backups/export` | `POST /api/v1/backups/import`
 Lists or creates rotated `.tachibk` snapshots on disk, streams a live `.tachibk` download, or monotonically imports a `.tachibk` / `.proto.gz` archive (raw gzip body or `{ "backup_base64": "..." }`) while preserving unmapped source entries.
 
-### `GET /api/v1/trackers` | `PUT|DELETE /api/v1/trackers/{id}/account` | `GET /api/v1/trackers/{id}/search?q=` | `POST /api/v1/trackers/sync`
-Manages **AniList**, **MyAnimeList**, and **MangaUpdates** accounts, searches remote titles, and flushes pending tracker outbox entries; `GET|PUT|DELETE /api/v1/mangas/{id}/tracks` manages per-manga bindings.
+### `GET /api/v1/trackers` | `PUT|DELETE /api/v1/trackers/{id}/account` | `POST /api/v1/trackers/{id}/oauth/authorize` | `GET|POST /api/v1/trackers/{id}/oauth/callback` | `GET /api/v1/trackers/{id}/search?q=` | `POST /api/v1/trackers/sync`
+Manages **AniList**, **MyAnimeList**, and **MangaUpdates** accounts (via direct API token or interactive **OAuth2 + PKCE** flow with automatic refresh-token renewal), searches remote titles, and flushes pending tracker outbox entries; `GET|PUT|DELETE /api/v1/mangas/{id}/tracks` manages per-manga bindings.
 
 ---
 
@@ -223,7 +235,9 @@ Deletes a chapter's downloaded `.cbz` archive from disk and clears `is_downloade
 | `GET /api/opds/v1.2/unread` | Navigation | Library series with unread chapters |
 | `GET /api/opds/v1.2/continue` | Navigation | Continue Reading feed ordered by recent reading activity |
 | `GET /api/opds/v1.2/latest` | Navigation | Library series ordered by latest chapter upload |
-| `GET /api/opds/v1.2/mangas/{id}` | Acquisition | Chapter entries with `.cbz` download + OPDS-PSE stream link |
+| `GET /api/opds/v1.2/sources` | Navigation | Registered content sources feed |
+| `GET /api/opds/v1.2/sources/{slug}` | Navigation | Remote/local source catalog feed (`?q=&page=`) |
+| `GET /api/opds/v1.2/mangas/{id}` | Acquisition | Chapter entries with `.cbz` download + OPDS-PSE stream link (`pse:count`, `pse:lastRead`, `pse:lastReadDate`) |
 | `GET /api/opds/v1.2/chapters/{id}/cbz` | Binary | `application/vnd.comicbook+zip` download |
 | `GET /api/opds/v1.2/chapters/{id}/stream?page={n}` | Image | OPDS-PSE 0-based page stream (updates `last_page_read`) |
 

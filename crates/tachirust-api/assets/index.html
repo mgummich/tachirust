@@ -26,6 +26,8 @@
         </button>
         <button class="nav-btn" data-tab="plugins" type="button">Plugins &amp; OPDS</button>
       </nav>
+      <div class="spacer"></div>
+      <button id="btn-logout" class="btn secondary hidden" type="button">Sign Out</button>
     </aside>
 
     <main class="main-area">
@@ -40,9 +42,24 @@
             <option value="latest_upload:true">Sort: Latest Upload</option>
             <option value="date_added:true">Sort: Date Added</option>
           </select>
+          <select id="lib-status" class="select">
+            <option value="">Status: Any</option>
+            <option value="ongoing">Ongoing</option>
+            <option value="completed">Completed</option>
+            <option value="on_hiatus">On Hiatus</option>
+            <option value="cancelled">Cancelled</option>
+          </select>
           <label class="chk-label">
             <input id="lib-unread" type="checkbox" />
-            <span>Unread only</span>
+            <span>Unread</span>
+          </label>
+          <label class="chk-label">
+            <input id="lib-downloaded" type="checkbox" />
+            <span>Downloaded</span>
+          </label>
+          <label class="chk-label">
+            <input id="lib-tracked" type="checkbox" />
+            <span>Tracked</span>
           </label>
           <button id="btn-new-cat" class="btn secondary" type="button">+ Category</button>
         </header>
@@ -69,7 +86,11 @@
           </select>
           <input id="browse-query" class="input" type="search" placeholder="Search catalog…" />
           <button id="btn-browse-go" class="btn primary" type="button">Fetch</button>
+          <div class="spacer"></div>
+          <input id="deep-url-input" class="input" type="url" placeholder="Paste source URL to open…" />
+          <button id="btn-open-url" class="btn secondary" type="button">Open URL</button>
         </header>
+        <div id="browse-filters" class="filter-bar"></div>
         <div id="browse-grid" class="manga-grid"></div>
         <footer class="pager">
           <button id="btn-page-prev" class="btn secondary" type="button">Previous</button>
@@ -163,8 +184,12 @@
                 <option value="myanimelist">MyAnimeList</option>
                 <option value="mangaupdates">MangaUpdates</option>
               </select>
-              <input id="tracker-token" class="input" type="password" placeholder="OAuth / Bearer Access Token" />
-              <button id="btn-connect-tracker" class="btn primary" type="button">Connect</button>
+              <input id="tracker-token" class="input" type="password" placeholder="Direct Access Token" />
+              <button id="btn-connect-tracker" class="btn primary" type="button">Save Token</button>
+            </div>
+            <div class="form-row">
+              <input id="tracker-client-id" class="input" placeholder="OAuth2 Client ID (AniList / MAL)" />
+              <button id="btn-oauth-tracker" class="btn secondary" type="button">OAuth2 PKCE Login</button>
             </div>
             <div id="trackers-list" class="stack-list compact"></div>
           </div>
@@ -199,6 +224,17 @@
       <button id="btn-ch-next" class="btn secondary" type="button">Next Ch</button>
     </header>
     <div id="reader-stage" class="reader-stage"></div>
+  </div>
+
+  <div id="login-modal" class="modal-backdrop hidden">
+    <form id="login-form" class="modal-box">
+      <h3>Sign in to TachiRust</h3>
+      <p class="muted">Enter your server credentials to start an Argon2id session.</p>
+      <input id="login-user" class="input" autocomplete="username" placeholder="Username" required />
+      <input id="login-pass" class="input" type="password" autocomplete="current-password" placeholder="Password" required />
+      <div id="login-error" class="danger-text hidden"></div>
+      <button id="btn-login-submit" class="btn primary" type="submit">Sign In</button>
+    </form>
   </div>
 
   <div id="toast" class="toast hidden"></div>

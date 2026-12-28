@@ -1,20 +1,33 @@
 //! Clean-room external manga tracker connectors (AniList, MyAnimeList, MangaUpdates)
 //! with non-blocking SQLite outbox progress synchronization.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
-use tracing::warn;
+use tracing::{info, warn};
 
 use tachirust_domain::{
-    DomainError, DomainResult, MangaId, MangaTrack, TrackerAccountInfo, TrackerSearchItem,
-    UpsertMangaTrack,
+    DomainError, DomainResult, MangaId, MangaTrack, OAuthAuthorizeRequest, OAuthAuthorizeResponse,
+    TrackerAccountInfo, TrackerSearchItem, UpsertMangaTrack,
 };
 use tachirust_net::HardenedHttpClient;
 use tachirust_storage::SqliteStorage;
+
+const OAUTH_STATE_TTL_SECS: i64 = 600;
+
+#[derive(Debug, Clone)]
+struct PendingOAuthSession {
+    tracker_id: String,
+    client_id: String,
+    client_secret: Option<String>,
+    redirect_uri: Option<String>,
+    code_verifier: String,
+    expires_at: i64,
+}
 
 /// The user's existing list entry on the tracker site.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,6 +60,8 @@ pub trait TrackerProvider: Send + Sync {
 #[derive(Clone)]
 pub struct TrackerHub {
     providers: Arc<BTreeMap<String, Arc<dyn TrackerProvider>>>,
+    http: Option<HardenedHttpClient>,
+    oauth_sessions: Arc<RwLock<HashMap<String, PendingOAuthSession>>>,
 }
 
 impl TrackerHub {
@@ -56,12 +71,14 @@ impl TrackerHub {
         for p in [
             Arc::new(AniListTracker { http: http.clone() }) as Arc<dyn TrackerProvider>,
             Arc::new(MyAnimeListTracker { http: http.clone() }) as Arc<dyn TrackerProvider>,
-            Arc::new(MangaUpdatesTracker { http }) as Arc<dyn TrackerProvider>,
+            Arc::new(MangaUpdatesTracker { http: http.clone() }) as Arc<dyn TrackerProvider>,
         ] {
             map.insert(p.id().to_owned(), p);
         }
         Self {
             providers: Arc::new(map),
+            http: Some(http),
+            oauth_sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -73,6 +90,8 @@ impl TrackerHub {
         }
         Self {
             providers: Arc::new(map),
+            http: None,
+            oauth_sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -85,17 +104,295 @@ impl TrackerHub {
     pub async fn list_accounts(&self, db: &SqliteStorage) -> DomainResult<Vec<TrackerAccountInfo>> {
         let mut out = Vec::with_capacity(self.providers.len());
         for p in self.providers.values() {
-            let stored = db.get_tracker_token(p.id()).await?;
+            let stored = db.get_tracker_token_record(p.id()).await?;
             out.push(TrackerAccountInfo {
                 tracker_id: p.id().to_owned(),
                 name: p.name().to_owned(),
                 sync_id: p.sync_id(),
                 connected: stored.is_some(),
-                username: stored.as_ref().and_then(|(u, _, _)| u.clone()),
-                updated_at: stored.map(|(_, _, ts)| ts),
+                username: stored.as_ref().and_then(|r| r.username.clone()),
+                oauth_supported: matches!(p.id(), "anilist" | "myanimelist"),
+                has_refresh_token: stored
+                    .as_ref()
+                    .and_then(|r| r.refresh_token.as_ref())
+                    .is_some(),
+                updated_at: stored.map(|r| r.updated_at),
             });
         }
         Ok(out)
+    }
+
+    /// Generates an OAuth2 + PKCE authorization redirect URL and stores the ephemeral `state` + `code_verifier`.
+    pub fn begin_oauth(
+        &self,
+        tracker_id: &str,
+        req: &OAuthAuthorizeRequest,
+    ) -> DomainResult<OAuthAuthorizeResponse> {
+        let _ = self.provider(tracker_id)?;
+        let client_id = req.client_id.trim();
+        if client_id.is_empty() {
+            return Err(DomainError::Validation(
+                "OAuth2 client_id must not be empty".to_owned(),
+            ));
+        }
+
+        let state = random_hex(16)?;
+        // 64 hex characters satisfies RFC 7636 [43..=128] PKCE verifier length requirements.
+        let code_verifier = random_hex(32)?;
+        let redirect_clean = req
+            .redirect_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let authorize_url = match tracker_id {
+            "anilist" => {
+                let mut u = url::Url::parse("https://anilist.co/api/v2/oauth/authorize")
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
+                {
+                    let mut qp = u.query_pairs_mut();
+                    qp.append_pair("client_id", client_id);
+                    qp.append_pair("response_type", "code");
+                    qp.append_pair("state", &state);
+                    if let Some(ref redir) = redirect_clean {
+                        qp.append_pair("redirect_uri", redir);
+                    }
+                }
+                u.into()
+            }
+            "myanimelist" => {
+                let mut u = url::Url::parse("https://myanimelist.net/v1/oauth2/authorize")
+                    .map_err(|e| DomainError::Internal(e.to_string()))?;
+                {
+                    let mut qp = u.query_pairs_mut();
+                    qp.append_pair("response_type", "code");
+                    qp.append_pair("client_id", client_id);
+                    qp.append_pair("code_challenge", &code_verifier);
+                    qp.append_pair("code_challenge_method", "plain");
+                    qp.append_pair("state", &state);
+                    if let Some(ref redir) = redirect_clean {
+                        qp.append_pair("redirect_uri", redir);
+                    }
+                }
+                u.into()
+            }
+            other => {
+                return Err(DomainError::Validation(format!(
+                    "tracker '{other}' uses direct API token login rather than browser OAuth2"
+                )));
+            }
+        };
+
+        let now = unix_now_secs();
+        let mut guard = self
+            .oauth_sessions
+            .write()
+            .map_err(|_| DomainError::Internal("OAuth session lock poisoned".to_owned()))?;
+        guard.retain(|_, s| s.expires_at > now);
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(
+            state.clone(),
+            PendingOAuthSession {
+                tracker_id: tracker_id.to_owned(),
+                client_id: client_id.to_owned(),
+                client_secret: req
+                    .client_secret
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                redirect_uri: redirect_clean,
+                code_verifier,
+                expires_at: now + OAUTH_STATE_TTL_SECS,
+            },
+        );
+
+        Ok(OAuthAuthorizeResponse {
+            tracker_id: tracker_id.to_owned(),
+            authorize_url,
+            state,
+        })
+    }
+
+    /// Completes an OAuth2 + PKCE callback by exchanging `code` for access/refresh tokens.
+    pub async fn complete_oauth(
+        &self,
+        db: &SqliteStorage,
+        tracker_id: &str,
+        code: &str,
+        state: &str,
+    ) -> DomainResult<TrackerAccountInfo> {
+        let _ = self.provider(tracker_id)?;
+        if code.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "OAuth2 authorization code must not be empty".to_owned(),
+            ));
+        }
+        let now = unix_now_secs();
+        let session = {
+            let mut guard = self
+                .oauth_sessions
+                .write()
+                .map_err(|_| DomainError::Internal("OAuth session lock poisoned".to_owned()))?;
+            guard
+                .remove(state.trim())
+                .filter(|s| s.tracker_id == tracker_id && s.expires_at > now)
+                .ok_or_else(|| {
+                    DomainError::Validation("invalid or expired OAuth2 state token".to_owned())
+                })?
+        };
+
+        let http = self.http.as_ref().ok_or_else(|| {
+            DomainError::Internal("TrackerHub initialized without HTTP client".to_owned())
+        })?;
+
+        let tok: OAuthTokenResp = match tracker_id {
+            "anilist" => {
+                http.post_json(
+                    "https://anilist.co/api/v2/oauth/token",
+                    &BTreeMap::new(),
+                    &json!({
+                        "grant_type": "authorization_code",
+                        "client_id": session.client_id,
+                        "client_secret": session.client_secret,
+                        "redirect_uri": session.redirect_uri,
+                        "code": code.trim(),
+                    }),
+                )
+                .await?
+            }
+            "myanimelist" => {
+                let mut form = vec![
+                    ("client_id", session.client_id.clone()),
+                    ("grant_type", "authorization_code".to_owned()),
+                    ("code", code.trim().to_owned()),
+                    ("code_verifier", session.code_verifier.clone()),
+                ];
+                if let Some(ref sec) = session.client_secret {
+                    form.push(("client_secret", sec.clone()));
+                }
+                if let Some(ref redir) = session.redirect_uri {
+                    form.push(("redirect_uri", redir.clone()));
+                }
+                http.post_form(
+                    "https://myanimelist.net/v1/oauth2/token",
+                    &BTreeMap::new(),
+                    &form,
+                )
+                .await?
+            }
+            other => {
+                return Err(DomainError::Validation(format!(
+                    "OAuth2 callback unsupported for '{other}'"
+                )));
+            }
+        };
+
+        let expires_at = tok
+            .expires_in
+            .filter(|&secs| secs > 0)
+            .map(|secs| unix_now_secs().saturating_add(secs));
+
+        db.upsert_tracker_oauth_tokens(
+            tracker_id,
+            None,
+            &tok.access_token,
+            tok.refresh_token.as_deref(),
+            expires_at,
+            Some(&session.client_id),
+            session.client_secret.as_deref(),
+        )
+        .await?;
+
+        self.list_accounts(db)
+            .await?
+            .into_iter()
+            .find(|a| a.tracker_id == tracker_id)
+            .ok_or_else(|| DomainError::NotFound(format!("tracker '{tracker_id}' not found")))
+    }
+
+    async fn resolve_valid_token(
+        &self,
+        db: &SqliteStorage,
+        tracker_id: &str,
+    ) -> DomainResult<String> {
+        let rec = db.get_tracker_token_record(tracker_id).await?.ok_or_else(|| {
+            DomainError::Validation(format!(
+                "tracker '{tracker_id}' is not connected; configure an access token or OAuth2 login first"
+            ))
+        })?;
+
+        let now = unix_now_secs();
+        let needs_refresh = rec.expires_at.is_some_and(|exp| exp <= now + 300);
+        if needs_refresh
+            && let (Some(http), Some(refresh_tok), Some(client_id)) = (
+                self.http.as_ref(),
+                rec.refresh_token.as_deref(),
+                rec.client_id.as_deref(),
+            )
+        {
+            let refresh_res: DomainResult<OAuthTokenResp> = match tracker_id {
+                "myanimelist" => {
+                    let mut form = vec![
+                        ("client_id", client_id.to_owned()),
+                        ("grant_type", "refresh_token".to_owned()),
+                        ("refresh_token", refresh_tok.to_owned()),
+                    ];
+                    if let Some(ref sec) = rec.client_secret {
+                        form.push(("client_secret", sec.clone()));
+                    }
+                    http.post_form(
+                        "https://myanimelist.net/v1/oauth2/token",
+                        &BTreeMap::new(),
+                        &form,
+                    )
+                    .await
+                }
+                "anilist" => {
+                    http.post_json(
+                        "https://anilist.co/api/v2/oauth/token",
+                        &BTreeMap::new(),
+                        &json!({
+                            "grant_type": "refresh_token",
+                            "client_id": client_id,
+                            "client_secret": rec.client_secret,
+                            "refresh_token": refresh_tok,
+                        }),
+                    )
+                    .await
+                }
+                _ => Err(DomainError::Validation("no refresh endpoint".to_owned())),
+            };
+
+            match refresh_res {
+                Ok(fresh) => {
+                    let new_exp = fresh
+                        .expires_in
+                        .filter(|&s| s > 0)
+                        .map(|s| unix_now_secs().saturating_add(s));
+                    db.upsert_tracker_oauth_tokens(
+                        tracker_id,
+                        rec.username.as_deref(),
+                        &fresh.access_token,
+                        fresh.refresh_token.as_deref().or(Some(refresh_tok)),
+                        new_exp,
+                        Some(client_id),
+                        rec.client_secret.as_deref(),
+                    )
+                    .await?;
+                    info!(tracker = %tracker_id, "automatically renewed OAuth2 tracker access token");
+                    return Ok(fresh.access_token);
+                }
+                Err(err) => {
+                    warn!(tracker = %tracker_id, error = %err, "OAuth2 token refresh failed; trying stored token");
+                }
+            }
+        }
+
+        Ok(rec.access_token)
     }
 
     pub async fn connect_account(
@@ -126,11 +423,7 @@ impl TrackerHub {
         query: &str,
     ) -> DomainResult<Vec<TrackerSearchItem>> {
         let p = self.provider(tracker_id)?;
-        let (_, token, _) = db.get_tracker_token(tracker_id).await?.ok_or_else(|| {
-            DomainError::Validation(format!(
-                "tracker '{tracker_id}' is not connected; configure an access token first"
-            ))
-        })?;
+        let token = self.resolve_valid_token(db, tracker_id).await?;
         p.search(&token, query).await
     }
 
@@ -156,7 +449,7 @@ impl TrackerHub {
             let Ok(provider) = self.provider(&track.tracker_id) else {
                 continue;
             };
-            let Ok(Some((_, token, _))) = db.get_tracker_token(&track.tracker_id).await else {
+            let Ok(token) = self.resolve_valid_token(db, &track.tracker_id).await else {
                 continue;
             };
 
@@ -205,6 +498,27 @@ fn bearer_headers(token: &str) -> BTreeMap<String, String> {
         format!("Bearer {}", token.trim()),
     );
     h
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthTokenResp {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+}
+
+fn random_hex(num_bytes: usize) -> DomainResult<String> {
+    let mut buf = vec![0_u8; num_bytes];
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| DomainError::Internal(format!("CSPRNG failure: {e}")))?;
+    Ok(hex::encode(buf))
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 // -----------------------------------------------------------------------------

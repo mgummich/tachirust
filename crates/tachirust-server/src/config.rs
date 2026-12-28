@@ -7,6 +7,7 @@ use tachirust_domain::{DomainError, DomainResult};
 pub(crate) enum CliAction {
     PrintHelp,
     PrintVersion,
+    Healthcheck(Box<AppConfig>),
     Run(Box<AppConfig>),
 }
 
@@ -98,6 +99,7 @@ impl Default for NetworkSection {
 #[serde(default)]
 pub(crate) struct DownloadsSection {
     pub(crate) concurrent_chapters: usize,
+    pub(crate) max_concurrent_per_source: usize,
     pub(crate) delete_after_read: bool,
 }
 
@@ -105,6 +107,7 @@ impl Default for DownloadsSection {
     fn default() -> Self {
         Self {
             concurrent_chapters: 2,
+            max_concurrent_per_source: 1,
             delete_after_read: false,
         }
     }
@@ -136,6 +139,8 @@ pub(crate) struct UpdaterSection {
     pub(crate) skip_unread: bool,
     pub(crate) skip_unstarted: bool,
     pub(crate) auto_download_new_chapters: bool,
+    pub(crate) auto_download_scanlators: Vec<String>,
+    pub(crate) exclude_scanlators: Vec<String>,
 }
 
 impl Default for UpdaterSection {
@@ -146,6 +151,8 @@ impl Default for UpdaterSection {
             skip_unread: false,
             skip_unstarted: false,
             auto_download_new_chapters: false,
+            auto_download_scanlators: Vec::new(),
+            exclude_scanlators: Vec::new(),
         }
     }
 }
@@ -169,11 +176,13 @@ impl Default for BackupsSection {
 pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
     let mut args = std::env::args().skip(1);
     let mut explicit_config_path: Option<PathBuf> = None;
+    let mut healthcheck_mode = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliAction::PrintHelp),
             "-V" | "--version" => return Ok(CliAction::PrintVersion),
+            "--healthcheck" => healthcheck_mode = true,
             "-c" | "--config" => {
                 let p = args.next().ok_or_else(|| {
                     DomainError::Validation("missing file path after --config".to_owned())
@@ -208,7 +217,11 @@ pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
     };
 
     apply_env_overrides(&mut cfg)?;
-    Ok(CliAction::Run(Box::new(cfg)))
+    if healthcheck_mode {
+        Ok(CliAction::Healthcheck(Box::new(cfg)))
+    } else {
+        Ok(CliAction::Run(Box::new(cfg)))
+    }
 }
 
 fn load_toml_file(path: &Path) -> DomainResult<AppConfig> {
@@ -246,6 +259,13 @@ fn apply_env_overrides(cfg: &mut AppConfig) -> DomainResult<()> {
     {
         cfg.downloads.concurrent_chapters = v.parse().map_err(|_| {
             DomainError::Validation(format!("invalid TACHIRUST_CONCURRENT_DOWNLOADS='{v}'"))
+        })?;
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_MAX_DOWNLOADS_PER_SOURCE")
+        && !v.is_empty()
+    {
+        cfg.downloads.max_concurrent_per_source = v.parse().map_err(|_| {
+            DomainError::Validation(format!("invalid TACHIRUST_MAX_DOWNLOADS_PER_SOURCE='{v}'"))
         })?;
     }
     if let Ok(v) = std::env::var("TACHIRUST_ALLOW_PRIVATE_IPS")

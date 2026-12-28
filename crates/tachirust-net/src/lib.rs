@@ -1,12 +1,14 @@
 //! Hardened outbound networking (`rustls`, SSRF DNS/IP guard, per-host token bucket,
 //! FlareSolverr anti-bot challenge hook, and media header validation).
 
+pub mod cookies;
 pub mod flaresolverr;
 pub mod media;
 pub mod ratelimit;
 pub mod ssrf;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use tachirust_domain::{DomainError, DomainResult, MediaPayload};
 
+use crate::cookies::PersistentCookieJar;
 use crate::flaresolverr::{FlareSolverrBridge, looks_like_anti_bot_challenge};
 use crate::media::detect_image_mime;
 use crate::ratelimit::HostRateLimiter;
@@ -36,6 +39,7 @@ pub struct NetworkConfig {
     pub allow_private_ips: bool,
     pub flaresolverr_url: Option<String>,
     pub proxy_url: Option<String>,
+    pub cookie_jar_path: Option<PathBuf>,
 }
 
 impl Default for NetworkConfig {
@@ -47,6 +51,7 @@ impl Default for NetworkConfig {
             allow_private_ips: false,
             flaresolverr_url: None,
             proxy_url: None,
+            cookie_jar_path: None,
         }
     }
 }
@@ -54,6 +59,7 @@ impl Default for NetworkConfig {
 #[derive(Clone)]
 pub struct HardenedHttpClient {
     client: reqwest::Client,
+    cookie_jar: Arc<PersistentCookieJar>,
     limiter: Arc<HostRateLimiter>,
     allow_private_ips: bool,
     flaresolverr: Option<Arc<FlareSolverrBridge>>,
@@ -73,6 +79,7 @@ impl HardenedHttpClient {
         });
 
         let resolver = Arc::new(HardenedDnsResolver::new(allow_private));
+        let cookie_jar = Arc::new(PersistentCookieJar::new(cfg.cookie_jar_path));
 
         let mut builder = reqwest::Client::builder()
             .user_agent(cfg.user_agent)
@@ -80,7 +87,7 @@ impl HardenedHttpClient {
             .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(30))
-            .cookie_store(true)
+            .cookie_provider(Arc::clone(&cookie_jar))
             .redirect(redirect_policy)
             .dns_resolver(resolver);
 
@@ -105,16 +112,25 @@ impl HardenedHttpClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(url) => Some(Arc::new(FlareSolverrBridge::new(url)?)),
+            Some(url) => Some(Arc::new(FlareSolverrBridge::new(
+                url,
+                Arc::clone(&cookie_jar),
+            )?)),
             None => None,
         };
 
         Ok(Self {
             client,
+            cookie_jar,
             limiter: Arc::new(HostRateLimiter::new(cfg.min_host_interval)),
             allow_private_ips: allow_private,
             flaresolverr,
         })
+    }
+
+    #[must_use]
+    pub fn cookie_jar(&self) -> &Arc<PersistentCookieJar> {
+        &self.cookie_jar
     }
 
     async fn prepare_url(&self, raw_url: &str) -> DomainResult<url::Url> {
@@ -172,6 +188,16 @@ impl HardenedHttpClient {
             .map_err(|e| DomainError::Network(format!("JSON decode error from '{raw_url}': {e}")))
     }
 
+    pub async fn post_form<Resp: DeserializeOwned>(
+        &self,
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        form_fields: &[(&str, String)],
+    ) -> DomainResult<Resp> {
+        self.send_form(reqwest::Method::POST, raw_url, headers, form_fields)
+            .await
+    }
+
     pub async fn patch_form<Resp: DeserializeOwned>(
         &self,
         raw_url: &str,
@@ -226,6 +252,56 @@ impl HardenedHttpClient {
 
         serde_json::from_slice(&bytes)
             .map_err(|e| DomainError::Network(format!("JSON decode error from '{raw_url}': {e}")))
+    }
+
+    pub async fn send_raw_bounded(
+        &self,
+        method_raw: &str,
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<Vec<u8>>,
+        max_bytes: usize,
+    ) -> DomainResult<Bytes> {
+        let method = reqwest::Method::from_bytes(method_raw.trim().as_bytes()).map_err(|e| {
+            DomainError::Validation(format!("invalid HTTP method '{method_raw}': {e}"))
+        })?;
+        if method == reqwest::Method::GET && body.is_none() {
+            return self.get_bytes_bounded(raw_url, headers, max_bytes).await;
+        }
+
+        let url = self.prepare_url(raw_url).await?;
+        let host = url.host_str().map(ToOwned::to_owned);
+        let mut merged_headers = headers.clone();
+
+        if let (Some(fs), Some(h)) = (&self.flaresolverr, host.as_deref())
+            && let Some(clearance) = fs.get_clearance(h)
+        {
+            merged_headers
+                .entry("Cookie".to_owned())
+                .or_insert(clearance.cookie_header);
+            if let Some(ua) = clearance.user_agent {
+                merged_headers.entry("User-Agent".to_owned()).or_insert(ua);
+            }
+        }
+
+        let header_map = to_header_map(&merged_headers)?;
+        let mut req = self.client.request(method, url).headers(header_map);
+        if let Some(payload) = body {
+            req = req.body(payload);
+        }
+
+        let resp = req.send().await.map_err(|e| map_reqwest_err(raw_url, &e))?;
+        let status = resp.status();
+        let bytes = read_bounded_body(raw_url, resp, max_bytes).await?;
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
+            return Err(DomainError::Network(format!(
+                "HTTP {} from '{}': {preview}",
+                status.as_u16(),
+                raw_url
+            )));
+        }
+        Ok(bytes)
     }
 
     pub async fn get_bytes_bounded(

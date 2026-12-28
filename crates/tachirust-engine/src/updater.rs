@@ -21,6 +21,10 @@ pub struct UpdaterConfig {
     pub skip_unread: bool,
     pub skip_unstarted: bool,
     pub auto_download_new_chapters: bool,
+    /// Optional global scanlator allowlist for auto-downloads (empty = allow all).
+    pub auto_download_scanlators: Vec<String>,
+    /// Optional global scanlator blocklist for auto-downloads.
+    pub exclude_scanlators: Vec<String>,
 }
 
 impl Default for UpdaterConfig {
@@ -31,6 +35,8 @@ impl Default for UpdaterConfig {
             skip_unread: false,
             skip_unstarted: false,
             auto_download_new_chapters: false,
+            auto_download_scanlators: Vec::new(),
+            exclude_scanlators: Vec::new(),
         }
     }
 }
@@ -155,22 +161,34 @@ impl AppEngine {
             match self.refresh_manga(manga.id).await {
                 Ok(_) => {
                     if let Ok(after) = self.db.list_chapters(manga.id).await {
-                        let new_cids: Vec<ChapterId> = after
+                        let new_chapters: Vec<_> = after
                             .into_iter()
                             .filter(|c| !prev_ids.contains(&c.id) && !c.is_read && !c.is_downloaded)
-                            .map(|c| c.id)
                             .collect();
-                        manga_new = new_cids.len();
+                        manga_new = new_chapters.len();
                         total_new_chapters = total_new_chapters.saturating_add(manga_new);
 
                         let cat_auto_dl = manga
                             .category_ids
                             .iter()
                             .any(|cid| cat_map.get(cid).is_some_and(|c| c.auto_download));
-                        if !new_cids.is_empty()
+                        if !new_chapters.is_empty()
                             && (self.updater_cfg.auto_download_new_chapters || cat_auto_dl)
                         {
-                            let _ = self.enqueue_downloads(&new_cids).await;
+                            let filtered_cids: Vec<ChapterId> = new_chapters
+                                .into_iter()
+                                .filter(|c| {
+                                    scanlator_matches_rules(
+                                        c.scanlator.as_deref(),
+                                        manga.scanlator_filter.as_deref(),
+                                        &self.updater_cfg,
+                                    )
+                                })
+                                .map(|c| c.id)
+                                .collect();
+                            if !filtered_cids.is_empty() {
+                                let _ = self.enqueue_downloads(&filtered_cids).await;
+                            }
                         }
                     }
                 }
@@ -236,5 +254,51 @@ fn should_update_manga(
             return false;
         }
     }
+    true
+}
+
+fn scanlator_matches_rules(
+    scanlator: Option<&str>,
+    manga_rule: Option<&str>,
+    cfg: &UpdaterConfig,
+) -> bool {
+    let actual = scanlator.unwrap_or("").trim().to_ascii_lowercase();
+
+    // 1. Global excluded scanlators
+    if cfg
+        .exclude_scanlators
+        .iter()
+        .any(|ex| !ex.trim().is_empty() && actual.contains(&ex.trim().to_ascii_lowercase()))
+    {
+        return false;
+    }
+
+    // 2. Per-manga rule (`"GroupA, GroupB"` allowlist and/or `"!BadGroup"` blocklist tokens)
+    if let Some(raw_rule) = manga_rule.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut allow_tokens = Vec::new();
+        for tok in raw_rule.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(blocked) = tok.strip_prefix('!') {
+                let b = blocked.trim().to_ascii_lowercase();
+                if !b.is_empty() && actual.contains(&b) {
+                    return false;
+                }
+            } else {
+                allow_tokens.push(tok.to_ascii_lowercase());
+            }
+        }
+        if !allow_tokens.is_empty() {
+            return allow_tokens.iter().any(|al| actual.contains(al));
+        }
+        return true;
+    }
+
+    // 3. Global allowlist fallback when configured
+    if !cfg.auto_download_scanlators.is_empty() {
+        return cfg
+            .auto_download_scanlators
+            .iter()
+            .any(|al| !al.trim().is_empty() && actual.contains(&al.trim().to_ascii_lowercase()));
+    }
+
     true
 }

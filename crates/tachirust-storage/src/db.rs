@@ -10,11 +10,12 @@ use tachirust_domain::{
     DomainError, DomainResult, DownloadJob, DownloadJobId, DownloadState, Manga, MangaDetails,
     MangaFilter, MangaId, MangaPatch, MangaSortField, MangaSummary, MangaTrack, PluginRepo,
     PublicationStatus, ReadingHistoryEntry, RemoteChapter, SourceDescriptor, SourceNumericId,
-    SourceSlug, UpdateStrategy, UpsertMangaTrack,
+    SourceSlug, TrackerTokenRecord, UpdateStrategy, UpsertMangaTrack,
 };
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase4_trackers.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_phase6_parity.sql");
 const MAX_DOWNLOAD_ATTEMPTS: i64 = 3;
 
 #[derive(Debug, Clone)]
@@ -114,6 +115,19 @@ impl SqliteStorage {
             .map_err(|e| {
                 DomainError::Storage(format!("failed running SQLite migration 0002: {e}"))
             })?;
+
+        sqlx::raw_sql(MIGRATION_0003)
+            .execute(&writer)
+            .await
+            .map_err(|e| {
+                DomainError::Storage(format!("failed running SQLite migration 0003: {e}"))
+            })?;
+
+        ensure_column(&writer, "mangas", "scanlator_filter", "TEXT").await?;
+        ensure_column(&writer, "tracker_accounts", "refresh_token", "TEXT").await?;
+        ensure_column(&writer, "tracker_accounts", "expires_at", "INTEGER").await?;
+        ensure_column(&writer, "tracker_accounts", "client_id", "TEXT").await?;
+        ensure_column(&writer, "tracker_accounts", "client_secret", "TEXT").await?;
 
         let read_opts = SqliteConnectOptions::new()
             .filename(db_path)
@@ -459,6 +473,24 @@ impl SqliteStorage {
         self.get_manga_with_pool(&self.reader, id).await
     }
 
+    pub async fn find_manga_by_source_key(
+        &self,
+        numeric_id: SourceNumericId,
+        source_key: &str,
+    ) -> DomainResult<Option<Manga>> {
+        let row =
+            sqlx::query("SELECT id FROM mangas WHERE source_numeric_id = ? AND source_key = ?")
+                .bind(numeric_id.get())
+                .bind(source_key)
+                .fetch_optional(&self.reader)
+                .await
+                .map_err(map_sqlx_err)?;
+        match row {
+            Some(r) => Ok(Some(self.get_manga(MangaId(r.get("id"))).await?)),
+            None => Ok(None),
+        }
+    }
+
     async fn get_manga_with_pool(&self, pool: &SqlitePool, id: MangaId) -> DomainResult<Manga> {
         let mut conn = pool.acquire().await.map_err(map_sqlx_err)?;
         load_manga(&mut conn, id).await
@@ -496,6 +528,17 @@ impl SqliteStorage {
             sql.push_str(
                 " AND EXISTS (SELECT 1 FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0)",
             );
+        }
+        if filter.downloaded_only {
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM chapters c WHERE c.manga_id = m.id AND c.is_downloaded = 1)",
+            );
+        }
+        if filter.status.is_some() {
+            sql.push_str(" AND m.status = ?");
+        }
+        if filter.tracked_only {
+            sql.push_str(" AND EXISTS (SELECT 1 FROM manga_tracks mt WHERE mt.manga_id = m.id)");
         }
 
         let dir = if filter.sort_desc { "DESC" } else { "ASC" };
@@ -537,6 +580,9 @@ impl SqliteStorage {
             && cat_id != 0
         {
             q = q.bind(cat_id);
+        }
+        if let Some(st) = filter.status {
+            q = q.bind(st as i64);
         }
 
         let rows = q.fetch_all(&self.reader).await.map_err(map_sqlx_err)?;
@@ -819,6 +865,56 @@ impl SqliteStorage {
         Ok(updated)
     }
 
+    /// Marks `up_to_chapter_id` and every earlier chapter (`source_order <= target.source_order`)
+    /// on `manga_id` as read or unread, returning the affected `ChapterId`s.
+    pub async fn mark_previous_chapters(
+        &self,
+        manga_id: MangaId,
+        up_to_chapter_id: ChapterId,
+        is_read: bool,
+    ) -> DomainResult<Vec<ChapterId>> {
+        let target = self
+            .get_chapter_with_pool(&self.writer, up_to_chapter_id)
+            .await?;
+        if target.manga_id != manga_id {
+            return Err(DomainError::Validation(format!(
+                "chapter {up_to_chapter_id} does not belong to manga {manga_id}"
+            )));
+        }
+        let now = unix_now();
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+
+        let rows = sqlx::query(
+            "SELECT id FROM chapters WHERE manga_id = ? AND source_order <= ? ORDER BY source_order ASC",
+        )
+        .bind(manga_id.get())
+        .bind(target.source_order)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let cids: Vec<ChapterId> = rows
+            .into_iter()
+            .map(|r| ChapterId(r.get::<i64, _>("id")))
+            .collect();
+
+        sqlx::query(
+            "UPDATE chapters
+             SET is_read = ?, last_read_at = ?
+             WHERE manga_id = ? AND source_order <= ?",
+        )
+        .bind(i64::from(is_read))
+        .bind(now)
+        .bind(manga_id.get())
+        .bind(target.source_order)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(cids)
+    }
+
     pub async fn set_chapter_page_count(
         &self,
         chapter_id: ChapterId,
@@ -1002,19 +1098,36 @@ impl SqliteStorage {
         Ok(rows.iter().map(decode_download_job_row).collect())
     }
 
-    /// Atomically claims the highest-priority `queued` download job for a worker.
-    pub async fn claim_next_download_job(&self) -> DomainResult<Option<DownloadJob>> {
+    /// Atomically claims the highest-priority `queued` download job whose source has fewer
+    /// than `max_per_source` currently active (`downloading` / `packaging`) jobs.
+    pub async fn claim_next_download_job(
+        &self,
+        max_per_source: usize,
+    ) -> DomainResult<Option<DownloadJob>> {
         let now = unix_now();
+        let cap = i64::try_from(max_per_source.max(1)).unwrap_or(1);
         let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
 
         let next_row = sqlx::query(
             // Failed attempts wait 30 s, then 2 min, before the job is offered again.
-            "SELECT id FROM download_jobs
-             WHERE state = 'queued'
-               AND (retry_count = 0 OR updated_at + (30 << (2 * (retry_count - 1))) <= ?)
-             ORDER BY priority ASC, id ASC LIMIT 1",
+            "SELECT dj.id
+             FROM download_jobs dj
+             JOIN chapters c ON c.id = dj.chapter_id
+             JOIN mangas m ON m.id = c.manga_id
+             WHERE dj.state = 'queued'
+               AND (dj.retry_count = 0 OR dj.updated_at + (30 << (2 * (dj.retry_count - 1))) <= ?)
+               AND (
+                   SELECT COUNT(*)
+                   FROM download_jobs adj
+                   JOIN chapters ac ON ac.id = adj.chapter_id
+                   JOIN mangas am ON am.id = ac.manga_id
+                   WHERE adj.state IN ('downloading', 'packaging')
+                     AND am.source_slug = m.source_slug
+               ) < ?
+             ORDER BY dj.priority ASC, dj.id ASC LIMIT 1",
         )
         .bind(now)
+        .bind(cap)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -1240,6 +1353,21 @@ impl SqliteStorage {
         username: Option<&str>,
         access_token: &str,
     ) -> DomainResult<()> {
+        self.upsert_tracker_oauth_tokens(tracker_id, username, access_token, None, None, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_tracker_oauth_tokens(
+        &self,
+        tracker_id: &str,
+        username: Option<&str>,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        expires_at: Option<i64>,
+        client_id: Option<&str>,
+        client_secret: Option<&str>,
+    ) -> DomainResult<()> {
         if access_token.trim().is_empty() {
             return Err(DomainError::Validation(
                 "tracker access_token must not be empty".to_owned(),
@@ -1247,16 +1375,27 @@ impl SqliteStorage {
         }
         let now = unix_now();
         sqlx::query(
-            "INSERT INTO tracker_accounts (tracker_id, username, access_token, updated_at)
-             VALUES (?, ?, ?, ?)
+            "INSERT INTO tracker_accounts (
+                tracker_id, username, access_token, refresh_token, expires_at,
+                client_id, client_secret, updated_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(tracker_id) DO UPDATE SET
                 username = COALESCE(excluded.username, tracker_accounts.username),
                 access_token = excluded.access_token,
+                refresh_token = COALESCE(excluded.refresh_token, tracker_accounts.refresh_token),
+                expires_at = COALESCE(excluded.expires_at, tracker_accounts.expires_at),
+                client_id = COALESCE(excluded.client_id, tracker_accounts.client_id),
+                client_secret = COALESCE(excluded.client_secret, tracker_accounts.client_secret),
                 updated_at = excluded.updated_at",
         )
         .bind(tracker_id)
         .bind(username)
         .bind(access_token.trim())
+        .bind(refresh_token)
+        .bind(expires_at)
+        .bind(client_id)
+        .bind(client_secret)
         .bind(now)
         .execute(&self.writer)
         .await
@@ -1277,21 +1416,132 @@ impl SqliteStorage {
         &self,
         tracker_id: &str,
     ) -> DomainResult<Option<(Option<String>, String, i64)>> {
+        Ok(self
+            .get_tracker_token_record(tracker_id)
+            .await?
+            .map(|r| (r.username, r.access_token, r.updated_at)))
+    }
+
+    pub async fn get_tracker_token_record(
+        &self,
+        tracker_id: &str,
+    ) -> DomainResult<Option<TrackerTokenRecord>> {
         let row = sqlx::query(
-            "SELECT username, access_token, updated_at FROM tracker_accounts WHERE tracker_id = ?",
+            "SELECT tracker_id, username, access_token, refresh_token, expires_at,
+                    client_id, client_secret, updated_at
+             FROM tracker_accounts WHERE tracker_id = ?",
         )
         .bind(tracker_id)
         .fetch_optional(&self.reader)
         .await
         .map_err(map_sqlx_err)?;
 
-        Ok(row.map(|r| {
-            (
-                r.get("username"),
-                r.get("access_token"),
-                r.get("updated_at"),
-            )
+        Ok(row.map(|r| TrackerTokenRecord {
+            tracker_id: r.get("tracker_id"),
+            username: r.get("username"),
+            access_token: r.get("access_token"),
+            refresh_token: r.get("refresh_token"),
+            expires_at: r.get("expires_at"),
+            client_id: r.get("client_id"),
+            client_secret: r.get("client_secret"),
+            updated_at: r.get("updated_at"),
         }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Key-Value Metadata & Global Settings (Compat / WebUI Preferences)
+    // -------------------------------------------------------------------------
+
+    pub async fn list_entity_meta(
+        &self,
+        entity_kind: &str,
+        entity_id: i64,
+    ) -> DomainResult<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT key, value FROM entity_meta
+             WHERE entity_kind = ? AND entity_id = ?
+             ORDER BY key ASC",
+        )
+        .bind(entity_kind)
+        .bind(entity_id)
+        .fetch_all(&self.reader)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("key"), r.get("value")))
+            .collect())
+    }
+
+    pub async fn set_entity_meta(
+        &self,
+        entity_kind: &str,
+        entity_id: i64,
+        key: &str,
+        value: &str,
+    ) -> DomainResult<()> {
+        sqlx::query(
+            "INSERT INTO entity_meta (entity_kind, entity_id, key, value)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(entity_kind, entity_id, key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(entity_kind)
+        .bind(entity_id)
+        .bind(key)
+        .bind(value)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn delete_entity_meta(
+        &self,
+        entity_kind: &str,
+        entity_id: i64,
+        key: &str,
+    ) -> DomainResult<()> {
+        sqlx::query("DELETE FROM entity_meta WHERE entity_kind = ? AND entity_id = ? AND key = ?")
+            .bind(entity_kind)
+            .bind(entity_id)
+            .bind(key)
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn get_setting_json(&self, key: &str) -> DomainResult<Option<serde_json::Value>> {
+        let row = sqlx::query("SELECT value_json FROM settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&self.reader)
+            .await
+            .map_err(map_sqlx_err)?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let raw: String = r.get("value_json");
+        let parsed = serde_json::from_str(&raw)
+            .map_err(|e| DomainError::Storage(format!("corrupt settings JSON: {e}")))?;
+        Ok(Some(parsed))
+    }
+
+    pub async fn put_setting_json(&self, key: &str, val: &serde_json::Value) -> DomainResult<()> {
+        let encoded = serde_json::to_string(val)
+            .map_err(|e| DomainError::Validation(format!("invalid settings JSON: {e}")))?;
+        let now = unix_now();
+        sqlx::query(
+            "INSERT INTO settings (key, value_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(encoded)
+        .bind(now)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
     }
 
     pub async fn upsert_manga_track(
@@ -1498,10 +1748,16 @@ impl WriteTx {
         let strategy = patch.update_strategy.unwrap_or(existing.update_strategy);
         let r_flags = patch.reader_flags.unwrap_or(existing.reader_flags);
         let c_flags = patch.chapter_flags.unwrap_or(existing.chapter_flags);
+        let scan_filter = match patch.scanlator_filter.as_deref() {
+            Some(s) if s.trim().is_empty() => None,
+            Some(s) => Some(s.trim().to_owned()),
+            None => existing.scanlator_filter,
+        };
 
         sqlx::query(
             "UPDATE mangas
-             SET in_library = ?, in_library_at = ?, update_strategy = ?, reader_flags = ?, chapter_flags = ?, updated_at = ?
+             SET in_library = ?, in_library_at = ?, update_strategy = ?, reader_flags = ?,
+                 chapter_flags = ?, scanlator_filter = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(i64::from(in_lib))
@@ -1509,6 +1765,7 @@ impl WriteTx {
         .bind(strategy as i64)
         .bind(r_flags)
         .bind(c_flags)
+        .bind(scan_filter)
         .bind(now)
         .bind(id.get())
         .execute(&mut *self.0)
@@ -1843,6 +2100,7 @@ fn decode_manga_row(
         downloaded_count: row.get("downloaded_count"),
         chapter_count: row.get("chapter_count"),
         category_ids,
+        scanlator_filter: row.get("scanlator_filter"),
     })
 }
 
@@ -1951,6 +2209,30 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
+}
+
+async fn ensure_column(
+    pool: &SqlitePool,
+    table: &'static str,
+    column: &'static str,
+    col_type: &'static str,
+) -> DomainResult<()> {
+    let info_sql = format!("PRAGMA table_info({table})");
+    let rows = sqlx::query(AssertSqlSafe(info_sql))
+        .fetch_all(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    let exists = rows
+        .iter()
+        .any(|r| r.get::<String, _>("name").eq_ignore_ascii_case(column));
+    if !exists {
+        let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}");
+        sqlx::query(AssertSqlSafe(alter_sql))
+            .execute(pool)
+            .await
+            .map_err(map_sqlx_err)?;
+    }
+    Ok(())
 }
 
 fn map_sqlx_err(err: sqlx::Error) -> DomainError {
@@ -2092,7 +2374,7 @@ mod tests {
 
         // Enqueue, claim, simulate crash, and recover
         assert!(db.enqueue_downloads(&[ch_id]).await.is_ok());
-        let claimed = db.claim_next_download_job().await;
+        let claimed = db.claim_next_download_job(1).await;
         assert!(claimed.as_ref().is_ok_and(Option::is_some));
         assert_eq!(db.recover_interrupted_downloads().await.ok(), Some(1));
     }
@@ -2192,16 +2474,16 @@ mod tests {
             (120, DownloadState::Queued),
             (0, DownloadState::Failed),
         ] {
-            assert!(db.claim_next_download_job().await?.is_some());
+            assert!(db.claim_next_download_job(1).await?.is_some());
             assert_eq!(db.fail_download_job(job, "offline").await?, Some(expected));
-            assert!(db.claim_next_download_job().await?.is_none(), "must wait");
+            assert!(db.claim_next_download_job(1).await?.is_none(), "must wait");
             sqlx::query("UPDATE download_jobs SET updated_at = updated_at - ?")
                 .bind(wait_secs)
                 .execute(&db.writer)
                 .await?;
         }
         db.retry_download_job(job).await?;
-        assert!(db.claim_next_download_job().await?.is_some());
+        assert!(db.claim_next_download_job(1).await?.is_some());
         assert!(db.retry_download_job(job).await.is_err(), "already running");
 
         db.delete_download_job(job).await?;
@@ -2212,6 +2494,42 @@ mod tests {
                 .is_err()
         );
         assert!(!db.get_chapter(chapter).await?.is_downloaded);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn per_source_download_cap_prevents_hammering_one_source() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        let src_a = descriptor("en.alpha")?;
+        let src_b = descriptor("en.beta")?;
+        db.upsert_source(&src_a).await?;
+        db.upsert_source(&src_b).await?;
+
+        let ma = db.upsert_manga(&src_a, &details("ma"), true).await?;
+        let mb = db.upsert_manga(&src_b, &details("mb"), true).await?;
+        let mk_ch = |k: &str| RemoteChapter {
+            source_key: k.to_owned(),
+            url: None,
+            title: k.to_owned(),
+            chapter_number: Some(1.0),
+            volume_number: None,
+            scanlator: None,
+            uploaded_at: None,
+        };
+        let ca1 = db
+            .sync_chapters(ma.id, &[mk_ch("ca1"), mk_ch("ca2")])
+            .await?;
+        let cb1 = db.sync_chapters(mb.id, &[mk_ch("cb1")]).await?;
+        db.enqueue_downloads(&[ca1[0].id, ca1[1].id, cb1[0].id])
+            .await?;
+
+        // With max_per_source = 1, claiming twice must pick 1 from en.alpha and skip the 2nd en.alpha to pick en.beta!
+        let first = db.claim_next_download_job(1).await?;
+        let second = db.claim_next_download_job(1).await?;
+        assert_eq!(first.as_ref().map(|j| j.manga_id), Some(ma.id));
+        assert_eq!(second.as_ref().map(|j| j.manga_id), Some(mb.id));
+        assert!(db.claim_next_download_job(1).await?.is_none());
         Ok(())
     }
 }

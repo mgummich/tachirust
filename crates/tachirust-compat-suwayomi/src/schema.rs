@@ -4,12 +4,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_graphql::{Context, Object, Result as GqlResult, Subscription};
+use base64::Engine;
 use futures_util::{Stream, StreamExt};
 use tokio_stream::wrappers::BroadcastStream;
 
 use tachirust_domain::{
-    ChapterId, ChapterPatch, CreateCategory, DomainEvent, ListingKind, MangaFilter, MangaId,
-    MangaPatch,
+    ChapterId, ChapterPatch, CreateCategory, DomainEvent, DriverKind, FilterValue, ListingKind,
+    MangaFilter, MangaId, MangaPatch,
 };
 use tachirust_engine::AppEngine;
 
@@ -51,6 +52,9 @@ impl QueryRoot {
                 in_library: cond.in_library.or(Some(true)),
                 category_id: cond.category_id.map(i64::from),
                 query: cond.query,
+                unread_only: cond.unread.unwrap_or(false),
+                downloaded_only: cond.downloaded.unwrap_or(false),
+                tracked_only: cond.tracked.unwrap_or(false),
                 ..MangaFilter::default()
             })
             .await
@@ -169,6 +173,33 @@ impl QueryRoot {
             page_info: PageInfo::default(),
         })
     }
+
+    async fn settings(&self, ctx: &Context<'_>) -> GqlResult<SettingsType> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        load_compat_settings(engine).await
+    }
+
+    async fn metas(&self, ctx: &Context<'_>) -> GqlResult<GlobalMetaNodeList> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let nodes = load_meta_vec(engine, "global", 0).await?;
+        let total_count = nodes.len();
+        Ok(GlobalMetaNodeList {
+            nodes,
+            total_count,
+            page_info: PageInfo::default(),
+        })
+    }
+
+    async fn update_status(&self, ctx: &Context<'_>) -> GqlResult<UpdateLibraryStatusPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let st = engine.updater_status().await;
+        Ok(UpdateLibraryStatusPayload {
+            client_mutation_id: None,
+            is_running: st.running,
+            total: st.total,
+            completed: st.completed,
+        })
+    }
 }
 
 pub struct MutationRoot;
@@ -188,8 +219,36 @@ impl MutationRoot {
             FetchSourceMangaType::Search => None,
         };
 
+        let mut domain_filters = Vec::new();
+        if let Some(changes) = input.filters {
+            let desc = engine
+                .find_source_descriptor(&input.source.0)
+                .map_err(gql_err)?;
+            let schema = engine
+                .source_filters(desc.slug.as_str())
+                .unwrap_or_default();
+            for ch in changes {
+                let fid = ch.id.or_else(|| {
+                    ch.position
+                        .and_then(|pos| usize::try_from(pos).ok())
+                        .and_then(|idx| schema.get(idx).map(|s| s.id.clone()))
+                });
+                if let (Some(id), Some(state_raw)) = (fid, ch.state) {
+                    let val = serde_json::from_str::<serde_json::Value>(&state_raw)
+                        .unwrap_or(serde_json::Value::String(state_raw));
+                    domain_filters.push(FilterValue { id, value: val });
+                }
+            }
+        }
+
         let (mangas, has_next_page) = engine
-            .browse_and_persist_catalog(&input.source.0, listing, input.query.as_deref(), &[], page)
+            .browse_and_persist_catalog(
+                &input.source.0,
+                listing,
+                input.query.as_deref(),
+                &domain_filters,
+                page,
+            )
             .await
             .map_err(gql_err)?;
 
@@ -575,6 +634,380 @@ impl MutationRoot {
             chapter: ChapterType::from(ch),
         })
     }
+
+    async fn set_settings(
+        &self,
+        ctx: &Context<'_>,
+        input: SetSettingsInput,
+    ) -> GqlResult<SetSettingsPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let current = load_compat_settings(engine).await?;
+        let mut merged = serde_json::to_value(&current).unwrap_or_else(|_| serde_json::json!({}));
+        let patch_val =
+            serde_json::to_value(&input.settings).unwrap_or_else(|_| serde_json::json!({}));
+        if let (Some(dst), Some(patch)) = (merged.as_object_mut(), patch_val.as_object()) {
+            for (k, v) in patch {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        engine
+            .put_setting_json("compat.server_settings", &merged)
+            .await
+            .map_err(gql_err)?;
+        let updated = load_compat_settings(engine).await?;
+        Ok(SetSettingsPayload {
+            client_mutation_id: input.client_mutation_id,
+            settings: updated,
+        })
+    }
+
+    async fn reset_settings(
+        &self,
+        ctx: &Context<'_>,
+        input: Option<DownloaderControlInput>,
+    ) -> GqlResult<SetSettingsPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let def = SettingsType::default();
+        let val = serde_json::to_value(&def).unwrap_or_else(|_| serde_json::json!({}));
+        engine
+            .put_setting_json("compat.server_settings", &val)
+            .await
+            .map_err(gql_err)?;
+        Ok(SetSettingsPayload {
+            client_mutation_id: input.and_then(|i| i.client_mutation_id),
+            settings: def,
+        })
+    }
+
+    async fn set_global_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: SetGlobalMetaInput,
+    ) -> GqlResult<GlobalMetaPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        engine
+            .set_entity_meta("global", 0, &input.meta.key, &input.meta.value)
+            .await
+            .map_err(gql_err)?;
+        Ok(GlobalMetaPayload {
+            client_mutation_id: input.client_mutation_id,
+            meta: Some(MetaType {
+                key: input.meta.key,
+                value: input.meta.value,
+            }),
+        })
+    }
+
+    async fn delete_global_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: DeleteGlobalMetaInput,
+    ) -> GqlResult<GlobalMetaPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        engine
+            .delete_entity_meta("global", 0, &input.key)
+            .await
+            .map_err(gql_err)?;
+        Ok(GlobalMetaPayload {
+            client_mutation_id: input.client_mutation_id,
+            meta: None,
+        })
+    }
+
+    async fn set_manga_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: SetEntityMetaInput,
+    ) -> GqlResult<UpdateMangaPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let mid = MangaId(i64::from(input.id));
+        let manga = engine.get_manga(mid).await.map_err(gql_err)?;
+        engine
+            .set_entity_meta("manga", mid.get(), &input.key, &input.value)
+            .await
+            .map_err(gql_err)?;
+        Ok(UpdateMangaPayload {
+            client_mutation_id: input.client_mutation_id,
+            manga: MangaType::from(manga),
+        })
+    }
+
+    async fn delete_manga_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: DeleteEntityMetaInput,
+    ) -> GqlResult<UpdateMangaPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let mid = MangaId(i64::from(input.id));
+        let manga = engine.get_manga(mid).await.map_err(gql_err)?;
+        engine
+            .delete_entity_meta("manga", mid.get(), &input.key)
+            .await
+            .map_err(gql_err)?;
+        Ok(UpdateMangaPayload {
+            client_mutation_id: input.client_mutation_id,
+            manga: MangaType::from(manga),
+        })
+    }
+
+    async fn set_chapter_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: SetEntityMetaInput,
+    ) -> GqlResult<UpdateChapterPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let cid = ChapterId(i64::from(input.id));
+        let ch = engine.get_chapter(cid).await.map_err(gql_err)?;
+        engine
+            .set_entity_meta("chapter", cid.get(), &input.key, &input.value)
+            .await
+            .map_err(gql_err)?;
+        Ok(UpdateChapterPayload {
+            client_mutation_id: input.client_mutation_id,
+            chapter: ChapterType::from(ch),
+        })
+    }
+
+    async fn delete_chapter_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: DeleteEntityMetaInput,
+    ) -> GqlResult<UpdateChapterPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let cid = ChapterId(i64::from(input.id));
+        let ch = engine.get_chapter(cid).await.map_err(gql_err)?;
+        engine
+            .delete_entity_meta("chapter", cid.get(), &input.key)
+            .await
+            .map_err(gql_err)?;
+        Ok(UpdateChapterPayload {
+            client_mutation_id: input.client_mutation_id,
+            chapter: ChapterType::from(ch),
+        })
+    }
+
+    async fn set_category_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: SetEntityMetaInput,
+    ) -> GqlResult<CreateCategoryPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let cat = engine
+            .list_categories()
+            .await
+            .map_err(gql_err)?
+            .into_iter()
+            .find(|c| c.id.get() == i64::from(input.id))
+            .ok_or_else(|| async_graphql::Error::new("category not found"))?;
+        engine
+            .set_entity_meta("category", cat.id.get(), &input.key, &input.value)
+            .await
+            .map_err(gql_err)?;
+        Ok(CreateCategoryPayload {
+            client_mutation_id: input.client_mutation_id,
+            category: CategoryType::from(cat),
+        })
+    }
+
+    async fn delete_category_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: DeleteEntityMetaInput,
+    ) -> GqlResult<CreateCategoryPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let cat = engine
+            .list_categories()
+            .await
+            .map_err(gql_err)?
+            .into_iter()
+            .find(|c| c.id.get() == i64::from(input.id))
+            .ok_or_else(|| async_graphql::Error::new("category not found"))?;
+        engine
+            .delete_entity_meta("category", cat.id.get(), &input.key)
+            .await
+            .map_err(gql_err)?;
+        Ok(CreateCategoryPayload {
+            client_mutation_id: input.client_mutation_id,
+            category: CategoryType::from(cat),
+        })
+    }
+
+    async fn set_source_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: SetSourceMetaInput,
+    ) -> GqlResult<SourceMetaPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let desc = engine
+            .find_source_descriptor(&input.source_id.0)
+            .map_err(gql_err)?;
+        engine
+            .set_entity_meta("source", desc.numeric_id.get(), &input.key, &input.value)
+            .await
+            .map_err(gql_err)?;
+        Ok(SourceMetaPayload {
+            client_mutation_id: input.client_mutation_id,
+            source: SourceType::from(desc),
+        })
+    }
+
+    async fn delete_source_meta(
+        &self,
+        ctx: &Context<'_>,
+        input: DeleteSourceMetaInput,
+    ) -> GqlResult<SourceMetaPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let desc = engine
+            .find_source_descriptor(&input.source_id.0)
+            .map_err(gql_err)?;
+        engine
+            .delete_entity_meta("source", desc.numeric_id.get(), &input.key)
+            .await
+            .map_err(gql_err)?;
+        Ok(SourceMetaPayload {
+            client_mutation_id: input.client_mutation_id,
+            source: SourceType::from(desc),
+        })
+    }
+
+    async fn update_source_preference(
+        &self,
+        ctx: &Context<'_>,
+        input: UpdateSourcePreferenceInput,
+    ) -> GqlResult<UpdateSourcePreferencePayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let desc = engine
+            .find_source_descriptor(&input.source.0)
+            .map_err(gql_err)?;
+        let mut settings = engine
+            .get_source_settings(desc.slug.as_str())
+            .await
+            .unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = settings.as_object_mut() {
+            obj.insert(input.key, input.value);
+        }
+        let _ = engine
+            .put_source_settings(desc.slug.as_str(), settings)
+            .await
+            .map_err(gql_err)?;
+        Ok(UpdateSourcePreferencePayload {
+            client_mutation_id: input.client_mutation_id,
+            source: SourceType::from(desc),
+        })
+    }
+
+    async fn install_external_extension(
+        &self,
+        ctx: &Context<'_>,
+        input: InstallExternalExtensionInput,
+    ) -> GqlResult<UpdateExtensionPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let kind = DriverKind::from_db(input.driver_kind.as_deref().unwrap_or("wasm_aix"));
+        let desc = if let Some(ref b64) = input.extension_file_base64 {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| async_graphql::Error::new(format!("invalid base64: {e}")))?;
+            match kind {
+                DriverKind::WasmWit => engine
+                    .install_wasm_bytes(&bytes, None, None, None)
+                    .await
+                    .map_err(gql_err)?,
+                DriverKind::Declarative => {
+                    let s = std::str::from_utf8(&bytes)
+                        .map_err(|e| async_graphql::Error::new(e.to_string()))?;
+                    engine
+                        .install_declarative_toml(s, None)
+                        .await
+                        .map_err(gql_err)?
+                }
+                _ => engine
+                    .install_aix_bytes(&bytes, None, None)
+                    .await
+                    .map_err(gql_err)?,
+            }
+        } else if let Some(ref url) = input.download_url {
+            engine
+                .install_plugin_from_url(url, kind, None, None)
+                .await
+                .map_err(gql_err)?
+        } else {
+            return Err(async_graphql::Error::new(
+                "provide extensionFileBase64 or downloadUrl",
+            ));
+        };
+        Ok(UpdateExtensionPayload {
+            client_mutation_id: input.client_mutation_id,
+            extension: Some(ExtensionType::from_installed(&desc)),
+        })
+    }
+
+    async fn update_extension(
+        &self,
+        ctx: &Context<'_>,
+        input: UpdateExtensionInput,
+    ) -> GqlResult<UpdateExtensionPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        if input.uninstall == Some(true) {
+            engine.uninstall_plugin(&input.id).await.map_err(gql_err)?;
+            return Ok(UpdateExtensionPayload {
+                client_mutation_id: input.client_mutation_id,
+                extension: None,
+            });
+        }
+        if input.install == Some(true) || input.update == Some(true) {
+            let catalog = engine.fetch_plugin_catalog().await.map_err(gql_err)?;
+            let found = catalog
+                .into_iter()
+                .find(|e| e.slug.as_str() == input.id)
+                .ok_or_else(|| {
+                    async_graphql::Error::new(format!(
+                        "plugin '{}' not found in configured repositories",
+                        input.id
+                    ))
+                })?;
+            let desc = engine
+                .install_plugin_from_url(
+                    &found.download_url,
+                    found.driver_kind,
+                    found.sha256.as_deref(),
+                    Some(&found.repo_url),
+                )
+                .await
+                .map_err(gql_err)?;
+            return Ok(UpdateExtensionPayload {
+                client_mutation_id: input.client_mutation_id,
+                extension: Some(ExtensionType::from_installed(&desc)),
+            });
+        }
+        let desc = engine.find_source_descriptor(&input.id).map_err(gql_err)?;
+        Ok(UpdateExtensionPayload {
+            client_mutation_id: input.client_mutation_id,
+            extension: Some(ExtensionType::from_installed(&desc)),
+        })
+    }
+
+    async fn restore_backup(
+        &self,
+        ctx: &Context<'_>,
+        input: RestoreBackupInput,
+    ) -> GqlResult<RestoreBackupPayload> {
+        let engine = ctx.data::<Arc<AppEngine>>()?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(input.backup_base64.trim())
+            .map_err(|e| async_graphql::Error::new(format!("invalid backupBase64: {e}")))?;
+        let rep = engine.import_backup_bytes(&bytes).await.map_err(gql_err)?;
+        Ok(RestoreBackupPayload {
+            client_mutation_id: input.client_mutation_id,
+            mangas_restored: rep.mangas_restored,
+            chapters_merged: rep.chapters_merged,
+            categories_restored: rep.categories_restored,
+            missing_sources: rep
+                .unmapped_sources
+                .into_iter()
+                .map(|s| format!("{} ({})", s.name, s.numeric_id))
+                .collect(),
+        })
+    }
 }
 
 pub struct SubscriptionRoot;
@@ -599,6 +1032,16 @@ impl SubscriptionRoot {
             return futures_util::stream::empty().boxed();
         };
         download_status_stream(engine).await.boxed()
+    }
+
+    async fn update_status_changed(
+        &self,
+        ctx: &Context<'_>,
+    ) -> futures_util::stream::BoxStream<'static, UpdateLibraryStatusPayload> {
+        let Some(engine) = ctx.data_opt::<Arc<AppEngine>>().cloned() else {
+            return futures_util::stream::empty().boxed();
+        };
+        update_status_stream(engine).await.boxed()
     }
 }
 
@@ -643,4 +1086,52 @@ async fn current_download_status(engine: &AppEngine) -> GqlResult<DownloadStatus
 
 fn gql_err(err: tachirust_domain::DomainError) -> async_graphql::Error {
     async_graphql::Error::new(err.to_string())
+}
+
+async fn load_compat_settings(engine: &AppEngine) -> GqlResult<SettingsType> {
+    let stored = engine
+        .get_setting_json("compat.server_settings")
+        .await
+        .map_err(gql_err)?;
+    match stored {
+        Some(v) => serde_json::from_value(v)
+            .map_err(|e| async_graphql::Error::new(format!("invalid compat settings: {e}"))),
+        None => Ok(SettingsType::default()),
+    }
+}
+
+async fn update_status_stream(
+    engine: Arc<AppEngine>,
+) -> impl Stream<Item = UpdateLibraryStatusPayload> {
+    let st = engine.updater_status().await;
+    let initial = Some(UpdateLibraryStatusPayload {
+        client_mutation_id: None,
+        is_running: st.running,
+        total: st.total,
+        completed: st.completed,
+    });
+    let rx = engine.subscribe_events();
+    let updates = BroadcastStream::new(rx).filter_map(move |ev_res| {
+        let eng = Arc::clone(&engine);
+        async move {
+            let ev = ev_res.ok()?;
+            if matches!(
+                ev,
+                DomainEvent::UpdaterStarted { .. }
+                    | DomainEvent::UpdaterProgress { .. }
+                    | DomainEvent::UpdaterCompleted { .. }
+            ) {
+                let s = eng.updater_status().await;
+                Some(UpdateLibraryStatusPayload {
+                    client_mutation_id: None,
+                    is_running: s.running,
+                    total: s.total,
+                    completed: s.completed,
+                })
+            } else {
+                None
+            }
+        }
+    });
+    futures_util::stream::iter(initial).chain(updates)
 }

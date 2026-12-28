@@ -17,10 +17,11 @@ use tracing::{error, info, warn};
 use tachirust_backup::BackupManager;
 use tachirust_domain::{
     BackupFileInfo, BackupImportReport, Category, CategoryId, CategoryPatch, Chapter, ChapterId,
-    ChapterPatch, CreateCategory, DomainError, DomainEvent, DomainResult, DownloadJob,
-    DownloadJobId, DownloadState, FilterValue, ImageRequest, ImageTransform, ListingKind, Manga,
-    MangaFilter, MangaId, MangaPage, MangaPatch, MangaTrack, MediaPayload, PageRef,
-    ReadingHistoryEntry, ServerHealth, SourceDescriptor, TrackerAccountInfo, TrackerSearchItem,
+    ChapterPatch, CreateCategory, DeepUrlMatch, DomainError, DomainEvent, DomainResult,
+    DownloadJob, DownloadJobId, DownloadState, FilterValue, ImageRequest, ImageTransform,
+    ListingKind, Manga, MangaFilter, MangaId, MangaPage, MangaPatch, MangaTrack, MediaPayload,
+    OAuthAuthorizeRequest, OAuthAuthorizeResponse, PageRef, ReadingHistoryEntry, ServerHealth,
+    SourceDescriptor, SourceFilterDescriptor, TrackerAccountInfo, TrackerSearchItem,
     UpsertMangaTrack,
 };
 use tachirust_net::media::{detect_image_mime, extension_for_mime};
@@ -61,6 +62,7 @@ pub struct EngineConfig {
     pub sqlite_read_connections: u32,
     pub page_cache_max_mib: u64,
     pub concurrent_downloads: usize,
+    pub max_concurrent_per_source: usize,
     pub delete_after_read: bool,
     pub wasm_limits: WasmSandboxLimits,
     pub updater: UpdaterConfig,
@@ -74,6 +76,7 @@ impl Default for EngineConfig {
             sqlite_read_connections: 8,
             page_cache_max_mib: 512,
             concurrent_downloads: 2,
+            max_concurrent_per_source: 1,
             delete_after_read: false,
             wasm_limits: WasmSandboxLimits::default(),
             updater: UpdaterConfig::default(),
@@ -103,6 +106,7 @@ pub struct AppEngine {
     events_tx: broadcast::Sender<DomainEvent>,
     downloads_paused: Arc<AtomicBool>,
     download_wake: Arc<Notify>,
+    max_concurrent_per_source: usize,
     delete_after_read: bool,
     shutdown_tx: watch::Sender<bool>,
     worker_handles: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
@@ -169,6 +173,7 @@ impl AppEngine {
             events_tx,
             downloads_paused,
             download_wake: Arc::clone(&download_wake),
+            max_concurrent_per_source: cfg.max_concurrent_per_source.clamp(1, 8),
             delete_after_read: cfg.delete_after_read,
             shutdown_tx,
             worker_handles: tokio::sync::Mutex::new(Vec::new()),
@@ -294,6 +299,59 @@ impl AppEngine {
 
     pub fn list_sources(&self) -> DomainResult<Vec<SourceDescriptor>> {
         self.sources.list()
+    }
+
+    pub fn source_filters(&self, slug: &str) -> DomainResult<Vec<SourceFilterDescriptor>> {
+        let src = self.sources.get(slug)?;
+        Ok(src.filter_schema())
+    }
+
+    pub fn source_settings_schema(&self, slug: &str) -> DomainResult<serde_json::Value> {
+        let src = self.sources.get(slug)?;
+        Ok(src.settings_schema())
+    }
+
+    pub fn source_icon(&self, slug: &str) -> DomainResult<Option<MediaPayload>> {
+        let src = self.sources.get(slug)?;
+        Ok(src.icon())
+    }
+
+    /// Resolves a pasted manga/chapter URL across all registered sources, optionally importing details.
+    pub async fn lookup_deep_url(
+        &self,
+        raw_url: &str,
+        import_if_matched: bool,
+    ) -> DomainResult<DeepUrlMatch> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::Validation("URL must not be empty".to_owned()));
+        }
+        for src in self.sources.all()? {
+            if let Some((manga_key, chapter_key)) = src.resolve_deep_url(trimmed) {
+                let desc = src.descriptor().clone();
+                let manga = match self
+                    .db
+                    .find_manga_by_source_key(desc.numeric_id, &manga_key)
+                    .await?
+                {
+                    Some(existing) => Some(existing),
+                    None if import_if_matched => Some(
+                        self.import_from_source(desc.slug.as_str(), &manga_key, false)
+                            .await?,
+                    ),
+                    None => None,
+                };
+                return Ok(DeepUrlMatch {
+                    source_slug: desc.slug,
+                    manga_key,
+                    chapter_key,
+                    manga,
+                });
+            }
+        }
+        Err(DomainError::NotFound(format!(
+            "no installed source matched URL '{trimmed}'"
+        )))
     }
 
     /// Resolves a source either by canonical slug (`native.mangadex`) or deterministic 63-bit numeric string (`"0"`).
@@ -632,6 +690,27 @@ impl AppEngine {
         Ok(updated)
     }
 
+    pub async fn mark_previous_chapters_read(
+        &self,
+        manga_id: MangaId,
+        up_to_chapter_id: ChapterId,
+        is_read: bool,
+    ) -> DomainResult<u64> {
+        let cids = self
+            .db
+            .mark_previous_chapters(manga_id, up_to_chapter_id, is_read)
+            .await?;
+        let count = cids.len() as u64;
+        if is_read {
+            for cid in cids {
+                if let Ok(ch) = self.db.get_chapter(cid).await {
+                    self.after_chapter_read(&ch).await;
+                }
+            }
+        }
+        Ok(count)
+    }
+
     pub async fn resolve_chapter_pages(&self, chapter_id: ChapterId) -> DomainResult<Vec<PageRef>> {
         let chapter = self.db.get_chapter(chapter_id).await?;
 
@@ -859,6 +938,67 @@ impl AppEngine {
         self.trackers.list_accounts(&self.db).await
     }
 
+    pub fn begin_tracker_oauth(
+        &self,
+        tracker_id: &str,
+        req: &OAuthAuthorizeRequest,
+    ) -> DomainResult<OAuthAuthorizeResponse> {
+        self.trackers.begin_oauth(tracker_id, req)
+    }
+
+    pub async fn complete_tracker_oauth(
+        &self,
+        tracker_id: &str,
+        code: &str,
+        state: &str,
+    ) -> DomainResult<TrackerAccountInfo> {
+        let info = self
+            .trackers
+            .complete_oauth(&self.db, tracker_id, code, state)
+            .await?;
+        self.tracker_wake.notify_one();
+        Ok(info)
+    }
+
+    pub async fn list_entity_meta(
+        &self,
+        entity_kind: &str,
+        entity_id: i64,
+    ) -> DomainResult<Vec<(String, String)>> {
+        self.db.list_entity_meta(entity_kind, entity_id).await
+    }
+
+    pub async fn set_entity_meta(
+        &self,
+        entity_kind: &str,
+        entity_id: i64,
+        key: &str,
+        value: &str,
+    ) -> DomainResult<()> {
+        self.db
+            .set_entity_meta(entity_kind, entity_id, key, value)
+            .await
+    }
+
+    pub async fn delete_entity_meta(
+        &self,
+        entity_kind: &str,
+        entity_id: i64,
+        key: &str,
+    ) -> DomainResult<()> {
+        self.db
+            .delete_entity_meta(entity_kind, entity_id, key)
+            .await
+    }
+
+    pub async fn get_setting_json(&self, key: &str) -> DomainResult<Option<serde_json::Value>> {
+        self.db.get_setting_json(key).await
+    }
+
+    pub async fn put_setting_json(&self, key: &str, val: &serde_json::Value) -> DomainResult<()> {
+        self.db.put_setting_json(key, val).await
+    }
+
     pub async fn connect_tracker_account(
         &self,
         tracker_id: &str,
@@ -1022,13 +1162,19 @@ impl AppEngine {
             }
 
             if !self.downloads_paused.load(Ordering::Relaxed) {
-                match self.db.claim_next_download_job().await {
+                match self
+                    .db
+                    .claim_next_download_job(self.max_concurrent_per_source)
+                    .await
+                {
                     Ok(Some(job)) => {
                         tokio::select! {
                             res = self.execute_download_job(&job) => {
                                 if let Err(err) = res {
                                     self.record_failed_download(worker_idx, &job, &err).await;
                                 }
+                                // Freeing a per-source slot allows sibling workers to claim the next job.
+                                self.download_wake.notify_waiters();
                             }
                             // The job stays `downloading`; the next start queues it again.
                             () = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => break,

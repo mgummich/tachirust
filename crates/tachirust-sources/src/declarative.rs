@@ -9,17 +9,37 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use tachirust_domain::{
-    ContentRating, DomainError, DomainResult, DriverKind, FilterValue, ImageRequest, ListingKind,
-    MangaDetails, MangaPage, MangaSource, MangaSummary, MediaPayload, PageRef, PublicationStatus,
-    RemoteChapter, SourceDescriptor, SourceSlug,
+    ContentRating, DomainError, DomainResult, DriverKind, FilterFieldKind, FilterOption,
+    FilterValue, ImageRequest, ListingKind, MangaDetails, MangaPage, MangaSource, MangaSummary,
+    MediaPayload, PageRef, PublicationStatus, RemoteChapter, SourceDescriptor,
+    SourceFilterDescriptor, SourceSlug,
 };
 use tachirust_net::{HardenedHttpClient, MAX_PAYLOAD_BYTES};
 
 use crate::html_dom::{HtmlElementSnap, select_from_document};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeclarativeFilterSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_select_kind")]
+    pub kind: FilterFieldKind,
+    pub query_param: Option<String>,
+    #[serde(default)]
+    pub options: Vec<FilterOption>,
+    #[serde(default)]
+    pub default_value: serde_json::Value,
+}
+
+const fn default_select_kind() -> FilterFieldKind {
+    FilterFieldKind::Select
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeclarativeSourceSpec {
     pub source: DeclarativeMeta,
+    #[serde(default)]
+    pub filters: Vec<DeclarativeFilterSpec>,
     pub popular: ListingRule,
     pub latest: Option<ListingRule>,
     pub search: ListingRule,
@@ -154,6 +174,62 @@ impl DeclarativeSourceSpec {
                 content_rating: 0,
                 headers: BTreeMap::new(),
             },
+            filters: vec![
+                DeclarativeFilterSpec {
+                    id: "orderby".to_owned(),
+                    name: "Order By".to_owned(),
+                    kind: FilterFieldKind::Select,
+                    query_param: Some("m_orderby".to_owned()),
+                    options: vec![
+                        FilterOption {
+                            value: String::new(),
+                            label: "Relevance".to_owned(),
+                        },
+                        FilterOption {
+                            value: "views".to_owned(),
+                            label: "Most Views".to_owned(),
+                        },
+                        FilterOption {
+                            value: "latest".to_owned(),
+                            label: "Latest".to_owned(),
+                        },
+                        FilterOption {
+                            value: "alphabet".to_owned(),
+                            label: "A-Z".to_owned(),
+                        },
+                        FilterOption {
+                            value: "rating".to_owned(),
+                            label: "Rating".to_owned(),
+                        },
+                    ],
+                    default_value: serde_json::json!(""),
+                },
+                DeclarativeFilterSpec {
+                    id: "status".to_owned(),
+                    name: "Status".to_owned(),
+                    kind: FilterFieldKind::Select,
+                    query_param: Some("status[]".to_owned()),
+                    options: vec![
+                        FilterOption {
+                            value: String::new(),
+                            label: "Any".to_owned(),
+                        },
+                        FilterOption {
+                            value: "on-going".to_owned(),
+                            label: "Ongoing".to_owned(),
+                        },
+                        FilterOption {
+                            value: "end".to_owned(),
+                            label: "Completed".to_owned(),
+                        },
+                        FilterOption {
+                            value: "on-hold".to_owned(),
+                            label: "On Hold".to_owned(),
+                        },
+                    ],
+                    default_value: serde_json::json!(""),
+                },
+            ],
             popular: ListingRule {
                 url_template: "{base_url}/manga/page/{page}/?m_orderby=views".to_owned(),
                 item_selector: "div.page-item-detail, div.c-tabs-item__content".to_owned(),
@@ -278,6 +354,65 @@ impl DeclarativeSource {
             .replace("{page}", &page.max(1).to_string())
             .replace("{query}", &encoded_q)
             .replace("{key}", clean_key)
+    }
+
+    fn expand_search_url(&self, page: u32, query: &str, filters: &[FilterValue]) -> String {
+        let mut url = self.expand_url(&self.spec.search.url_template, page, query, "");
+        let mut extra_params: Vec<(String, String)> = Vec::new();
+
+        for f_spec in &self.spec.filters {
+            let val = filters
+                .iter()
+                .find(|fv| fv.id == f_spec.id)
+                .map(|fv| &fv.value)
+                .unwrap_or(&f_spec.default_value);
+
+            let placeholder = format!("{{filter:{}}}", f_spec.id);
+            let scalar_str = match val {
+                serde_json::Value::String(s) => s.trim().to_owned(),
+                serde_json::Value::Bool(b) => {
+                    if *b {
+                        "1".to_owned()
+                    } else {
+                        String::new()
+                    }
+                }
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+
+            if url.contains(&placeholder) {
+                let enc: String =
+                    url::form_urlencoded::byte_serialize(scalar_str.as_bytes()).collect();
+                url = url.replace(&placeholder, &enc);
+                continue;
+            }
+
+            if let Some(ref qp) = f_spec.query_param {
+                if let Some(arr) = val.as_array() {
+                    for item in arr.iter().filter_map(serde_json::Value::as_str) {
+                        let t = item.trim();
+                        if !t.is_empty() {
+                            extra_params.push((qp.clone(), t.to_owned()));
+                        }
+                    }
+                } else if !scalar_str.is_empty() {
+                    extra_params.push((qp.clone(), scalar_str));
+                }
+            }
+        }
+
+        if !extra_params.is_empty() {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in extra_params {
+                ser.append_pair(&k, &v);
+            }
+            let encoded = ser.finish();
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push(sep);
+            url.push_str(&encoded);
+        }
+        url
     }
 
     fn normalize_key(&self, raw_href: &str) -> String {
@@ -509,6 +644,42 @@ impl MangaSource for DeclarativeSource {
         &self.descriptor
     }
 
+    fn filter_schema(&self) -> Vec<SourceFilterDescriptor> {
+        self.spec
+            .filters
+            .iter()
+            .map(|f| SourceFilterDescriptor {
+                id: f.id.clone(),
+                name: f.name.clone(),
+                kind: f.kind,
+                options: f.options.clone(),
+                default_value: f.default_value.clone(),
+            })
+            .collect()
+    }
+
+    fn resolve_deep_url(&self, raw_url: &str) -> Option<(String, Option<String>)> {
+        let trimmed = raw_url.trim();
+        let rest = trimmed
+            .strip_prefix(self.base_url())?
+            .split(['?', '#'])
+            .next()?
+            .trim_start_matches('/');
+        if rest.is_empty() {
+            return None;
+        }
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        match segs.as_slice() {
+            [prefix, slug, ch, ..] if matches!(*prefix, "manga" | "comic" | "series" | "title") => {
+                let trailing = if rest.ends_with('/') { "/" } else { "" };
+                let manga_key = format!("{prefix}/{slug}/");
+                let chapter_key = format!("{prefix}/{slug}/{ch}{trailing}");
+                Some((manga_key, Some(chapter_key)))
+            }
+            _ => Some((rest.to_owned(), None)),
+        }
+    }
+
     async fn fetch_listing(&self, kind: ListingKind, page: u32) -> DomainResult<MangaPage> {
         let rule = match kind {
             ListingKind::Popular => &self.spec.popular,
@@ -522,10 +693,10 @@ impl MangaSource for DeclarativeSource {
     async fn search(
         &self,
         query: &str,
-        _filters: &[FilterValue],
+        filters: &[FilterValue],
         page: u32,
     ) -> DomainResult<MangaPage> {
-        let url = self.expand_url(&self.spec.search.url_template, page, query, "");
+        let url = self.expand_search_url(page, query, filters);
         let html = self.get_html(&url).await?;
         self.parse_listing_html(&html, &url, &self.spec.search)
     }
@@ -705,5 +876,24 @@ mod tests {
                 Some("https://manga.example.org/")
             );
         }
+
+        // 4. Filter query expansion & deep URL lookup
+        assert_eq!(driver.filter_schema().len(), 2);
+        let search_url = driver.expand_search_url(
+            2,
+            "rust",
+            &[FilterValue {
+                id: "orderby".to_owned(),
+                value: serde_json::json!("views"),
+            }],
+        );
+        assert!(search_url.contains("m_orderby=views"));
+        assert_eq!(
+            driver.resolve_deep_url("https://manga.example.org/manga/rust-saga/chapter-2/"),
+            Some((
+                "manga/rust-saga/".to_owned(),
+                Some("manga/rust-saga/chapter-2/".to_owned())
+            ))
+        );
     }
 }

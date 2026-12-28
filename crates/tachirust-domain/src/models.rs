@@ -86,6 +86,42 @@ pub struct FilterValue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FilterFieldKind {
+    Text,
+    Select,
+    MultiSelect,
+    TriState,
+    Sort,
+    Check,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilterOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceFilterDescriptor {
+    pub id: String,
+    pub name: String,
+    pub kind: FilterFieldKind,
+    #[serde(default)]
+    pub options: Vec<FilterOption>,
+    #[serde(default)]
+    pub default_value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeepUrlMatch {
+    pub source_slug: SourceSlug,
+    pub manga_key: String,
+    pub chapter_key: Option<String>,
+    pub manga: Option<Manga>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PublicationStatus {
     Unknown = 0,
     Ongoing = 1,
@@ -179,6 +215,7 @@ pub struct Manga {
     pub downloaded_count: i64,
     pub chapter_count: i64,
     pub category_ids: Vec<CategoryId>,
+    pub scanlator_filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,7 +234,13 @@ pub struct MangaFilter {
     pub in_library: Option<bool>,
     pub query: Option<String>,
     pub category_id: Option<i64>,
+    #[serde(default)]
     pub unread_only: bool,
+    #[serde(default)]
+    pub downloaded_only: bool,
+    pub status: Option<PublicationStatus>,
+    #[serde(default)]
+    pub tracked_only: bool,
     pub sort_by: Option<MangaSortField>,
     #[serde(default)]
     pub sort_desc: bool,
@@ -209,6 +252,7 @@ pub struct MangaPatch {
     pub update_strategy: Option<UpdateStrategy>,
     pub reader_flags: Option<i64>,
     pub chapter_flags: Option<i64>,
+    pub scanlator_filter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,7 +445,35 @@ pub struct TrackerAccountInfo {
     pub sync_id: i32,
     pub connected: bool,
     pub username: Option<String>,
+    pub oauth_supported: bool,
+    pub has_refresh_token: bool,
     pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerTokenRecord {
+    pub tracker_id: String,
+    pub username: Option<String>,
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at: Option<i64>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthAuthorizeRequest {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub redirect_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthAuthorizeResponse {
+    pub tracker_id: String,
+    pub authorize_url: String,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

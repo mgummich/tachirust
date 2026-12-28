@@ -16,11 +16,13 @@ use wasmtime::{Caller, ExternType, FuncType, Linker, Module, Store, Val, ValType
 use zip::ZipArchive;
 
 use tachirust_domain::{
-    ContentRating, DomainError, DomainResult, DriverKind, FilterValue, ImageRequest, ListingKind,
-    MangaDetails, MangaPage, MangaSource, MangaSummary, MediaPayload, PageRef, PublicationStatus,
-    RemoteChapter, SourceDescriptor, SourceSlug,
+    ContentRating, DomainError, DomainResult, DriverKind, FilterFieldKind, FilterOption,
+    FilterValue, ImageRequest, ListingKind, MangaDetails, MangaPage, MangaSource, MangaSummary,
+    MediaPayload, PageRef, PublicationStatus, RemoteChapter, SourceDescriptor,
+    SourceFilterDescriptor, SourceSlug,
 };
-use tachirust_net::{HardenedHttpClient, MAX_PAYLOAD_BYTES};
+use tachirust_net::media::detect_image_mime;
+use tachirust_net::{HardenedHttpClient, MAX_PAYLOAD_BYTES, compute_etag};
 
 use crate::html_dom::select_from_document;
 use crate::wasm::arena::{HostObject, PendingNetRequest};
@@ -56,12 +58,31 @@ const fn default_one() -> u32 {
     1
 }
 
+#[derive(Debug, Clone)]
+struct AixFilterMeta {
+    descriptor: SourceFilterDescriptor,
+    aidoku_type_code: i32,
+}
+
+struct UnpackedAix {
+    manifest: AixSourceJson,
+    wasm_bytes: Vec<u8>,
+    filters: Vec<AixFilterMeta>,
+    settings_schema: serde_json::Value,
+    default_settings: serde_json::Map<String, serde_json::Value>,
+    icon: Option<MediaPayload>,
+}
+
 pub struct AidokuAixSource {
     runtime: Arc<WasmSandboxRuntime>,
     module: Module,
     linker: Arc<Linker<PluginCallCtx>>,
     http: HardenedHttpClient,
     descriptor: SourceDescriptor,
+    filters: Vec<AixFilterMeta>,
+    settings_schema: serde_json::Value,
+    default_settings: serde_json::Map<String, serde_json::Value>,
+    icon: Option<MediaPayload>,
     settings: RwLock<serde_json::Value>,
 }
 
@@ -72,8 +93,9 @@ impl AidokuAixSource {
         aix_zip_bytes: &[u8],
         initial_settings: serde_json::Value,
     ) -> DomainResult<Self> {
-        let (manifest, wasm_bytes) = unpack_aix_archive(aix_zip_bytes)?;
-        let module = runtime.compile_module(&wasm_bytes)?;
+        let unpacked = unpack_aix_archive(aix_zip_bytes)?;
+        let manifest = unpacked.manifest;
+        let module = runtime.compile_module(&unpacked.wasm_bytes)?;
         let mut linker = build_aidoku_linker(runtime.engine())?;
         define_safe_fallback_imports(&mut linker, &module)?;
 
@@ -116,22 +138,29 @@ impl AidokuAixSource {
             supports_latest: true,
         };
 
+        let merged_settings = merge_settings(&unpacked.default_settings, &initial_settings);
+
         Ok(Self {
             runtime,
             module,
             linker: Arc::new(linker),
             http,
             descriptor,
-            settings: RwLock::new(initial_settings),
+            filters: unpacked.filters,
+            settings_schema: unpacked.settings_schema,
+            default_settings: unpacked.default_settings,
+            icon: unpacked.icon,
+            settings: RwLock::new(merged_settings),
         })
     }
 
     pub fn update_settings(&self, new_settings: serde_json::Value) -> DomainResult<()> {
+        let merged = merge_settings(&self.default_settings, &new_settings);
         let mut guard = self
             .settings
             .write()
             .map_err(|_| DomainError::Internal("AIX settings lock poisoned".to_owned()))?;
-        *guard = new_settings;
+        *guard = merged;
         Ok(())
     }
 
@@ -166,6 +195,24 @@ impl AidokuAixSource {
 impl MangaSource for AidokuAixSource {
     fn descriptor(&self) -> &SourceDescriptor {
         &self.descriptor
+    }
+
+    fn filter_schema(&self) -> Vec<SourceFilterDescriptor> {
+        self.filters.iter().map(|f| f.descriptor.clone()).collect()
+    }
+
+    fn settings_schema(&self) -> serde_json::Value {
+        self.settings_schema.clone()
+    }
+
+    fn icon(&self) -> Option<MediaPayload> {
+        self.icon.clone()
+    }
+
+    fn resolve_deep_url(&self, raw_url: &str) -> Option<(String, Option<String>)> {
+        let base = self.descriptor.base_url.as_deref()?.trim_end_matches('/');
+        let rest = raw_url.trim().strip_prefix(base)?.trim_start_matches('/');
+        (!rest.is_empty()).then(|| (rest.to_owned(), None))
     }
 
     async fn fetch_listing(&self, kind: ListingKind, page: u32) -> DomainResult<MangaPage> {
@@ -208,7 +255,7 @@ impl MangaSource for AidokuAixSource {
     async fn search(
         &self,
         query: &str,
-        _filters: &[FilterValue],
+        filters: &[FilterValue],
         page: u32,
     ) -> DomainResult<MangaPage> {
         let slug = self.descriptor.slug.as_str();
@@ -222,16 +269,34 @@ impl MangaSource for AidokuAixSource {
                 message: format!("missing AIX 'get_manga_list' export: {e}"),
             })?;
 
-        // Aidoku type 0 = Title filter object `{ "type": 0, "name": "Title", "value": query }`
-        let title_filter = store.data_mut().arena.insert(HostObject::Json(json!({
-            "type": 0,
-            "name": "Title",
-            "value": query
-        })));
+        let mut filter_rids = Vec::with_capacity(filters.len() + 1);
+        if !query.trim().is_empty() || filters.is_empty() {
+            // Aidoku type 0 = Title filter object `{ "type": 0, "name": "Title", "value": query }`
+            let title_filter = store.data_mut().arena.insert(HostObject::Json(json!({
+                "type": 0,
+                "name": "Title",
+                "value": query
+            })));
+            filter_rids.push(title_filter);
+        }
+
+        for fv in filters {
+            let meta = self.filters.iter().find(|m| m.descriptor.id == fv.id);
+            let type_code = meta.map_or(2, |m| m.aidoku_type_code);
+            let name = meta.map_or_else(|| fv.id.clone(), |m| m.descriptor.name.clone());
+            let obj = store.data_mut().arena.insert(HostObject::Json(json!({
+                "type": type_code,
+                "id": fv.id,
+                "name": name,
+                "value": fv.value,
+            })));
+            filter_rids.push(obj);
+        }
+
         let filters_arr = store
             .data_mut()
             .arena
-            .insert(HostObject::Array(vec![title_filter]));
+            .insert(HostObject::Array(filter_rids));
 
         let rid = list_fn
             .call_async(&mut store, (filters_arr, page_i32))
@@ -366,8 +431,38 @@ impl MangaSource for AidokuAixSource {
     }
 
     async fn fetch_image(&self, req: &ImageRequest) -> DomainResult<MediaPayload> {
+        let mut final_url = req.locator.clone();
+        let mut final_headers = req.headers.clone();
+
+        // Invoke optional Aidoku `modify_image_request(req_rid)` export when present.
+        if self.module.get_export("modify_image_request").is_some()
+            && let Ok((mut store, instance)) = self.instantiate_ready().await
+            && let Ok(mod_fn) =
+                instance.get_typed_func::<i32, ()>(&mut store, "modify_image_request")
+        {
+            let req_rid =
+                store
+                    .data_mut()
+                    .arena
+                    .insert(HostObject::NetRequest(PendingNetRequest {
+                        method: "GET".to_owned(),
+                        url: Some(final_url.clone()),
+                        headers: final_headers.clone(),
+                        body: None,
+                        response_bytes: None,
+                    }));
+            if mod_fn.call_async(&mut store, req_rid).await.is_ok()
+                && let Some(HostObject::NetRequest(updated)) = store.data().arena.get(req_rid)
+            {
+                if let Some(ref u) = updated.url {
+                    final_url.clone_from(u);
+                }
+                final_headers.clone_from(&updated.headers);
+            }
+        }
+
         self.http
-            .get_verified_image(&req.locator, &req.headers)
+            .get_verified_image(&final_url, &final_headers)
             .await
     }
 }
@@ -389,13 +484,16 @@ fn extract_manga_page(
     }
 }
 
-fn unpack_aix_archive(aix_bytes: &[u8]) -> DomainResult<(AixSourceJson, Vec<u8>)> {
+fn unpack_aix_archive(aix_bytes: &[u8]) -> DomainResult<UnpackedAix> {
     let reader = Cursor::new(aix_bytes);
     let mut zip = ZipArchive::new(reader)
         .map_err(|e| DomainError::Validation(format!("invalid .aix ZIP archive: {e}")))?;
 
     let mut source_json_bytes = None;
     let mut wasm_bytes = None;
+    let mut filters_json_bytes = None;
+    let mut settings_json_bytes = None;
+    let mut icon_bytes = None;
 
     for i in 0..zip.len() {
         let entry = zip
@@ -416,8 +514,12 @@ fn unpack_aix_archive(aix_bytes: &[u8]) -> DomainResult<(AixSourceJson, Vec<u8>)
         let base_name = name.rsplit('/').next().unwrap_or(&name);
         let is_manifest = base_name.eq_ignore_ascii_case("source.json");
         let is_wasm = base_name.eq_ignore_ascii_case("main.wasm") || base_name.ends_with(".wasm");
+        let is_filters = base_name.eq_ignore_ascii_case("filters.json");
+        let is_settings = base_name.eq_ignore_ascii_case("settings.json");
+        let is_icon = base_name.eq_ignore_ascii_case("icon.png")
+            || base_name.eq_ignore_ascii_case("icon@2x.png");
 
-        if is_manifest || is_wasm {
+        if is_manifest || is_wasm || is_filters || is_settings || is_icon {
             let mut buf = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
             entry
                 .take(MAX_AIX_ENTRY_BYTES + 1)
@@ -430,8 +532,14 @@ fn unpack_aix_archive(aix_bytes: &[u8]) -> DomainResult<(AixSourceJson, Vec<u8>)
             }
             if is_manifest {
                 source_json_bytes = Some(buf);
-            } else if wasm_bytes.is_none() {
+            } else if is_wasm && wasm_bytes.is_none() {
                 wasm_bytes = Some(buf);
+            } else if is_filters {
+                filters_json_bytes = Some(buf);
+            } else if is_settings {
+                settings_json_bytes = Some(buf);
+            } else if is_icon && icon_bytes.is_none() {
+                icon_bytes = Some(buf);
             }
         }
     }
@@ -443,7 +551,180 @@ fn unpack_aix_archive(aix_bytes: &[u8]) -> DomainResult<(AixSourceJson, Vec<u8>)
     let manifest: AixSourceJson = serde_json::from_slice(&manifest_raw)
         .map_err(|e| DomainError::Validation(format!("invalid .aix source.json: {e}")))?;
 
-    Ok((manifest, wasm))
+    let filters = filters_json_bytes
+        .as_deref()
+        .map(parse_aix_filters_json)
+        .unwrap_or_default();
+    let (settings_schema, default_settings) = settings_json_bytes
+        .as_deref()
+        .map(parse_aix_settings_json)
+        .unwrap_or_else(|| (serde_json::Value::Array(Vec::new()), serde_json::Map::new()));
+    let icon = icon_bytes.and_then(|raw| {
+        let mime = detect_image_mime(&raw).ok()?;
+        let etag = compute_etag(&raw);
+        Some(MediaPayload {
+            bytes: bytes::Bytes::from(raw),
+            content_type: mime.to_owned(),
+            etag,
+        })
+    });
+
+    Ok(UnpackedAix {
+        manifest,
+        wasm_bytes: wasm,
+        filters,
+        settings_schema,
+        default_settings,
+        icon,
+    })
+}
+
+fn parse_aix_filters_json(bytes: &[u8]) -> Vec<AixFilterMeta> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_slice::<serde_json::Value>(bytes)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_aix_filter_items(&items, &mut out);
+    out
+}
+
+fn collect_aix_filter_items(items: &[serde_json::Value], out: &mut Vec<AixFilterMeta>) {
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_type = obj
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if raw_type.eq_ignore_ascii_case("group") {
+            if let Some(children) = obj.get("filters").and_then(serde_json::Value::as_array) {
+                collect_aix_filter_items(children, out);
+            }
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let id = obj
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(name)
+            .trim();
+        if id.is_empty() {
+            continue;
+        }
+
+        let (kind, code) = match raw_type.to_ascii_lowercase().as_str() {
+            "text" | "title" | "author" => (FilterFieldKind::Text, 0),
+            "sort" => (FilterFieldKind::Sort, 2),
+            "check" => (FilterFieldKind::Check, 3),
+            "select" => (FilterFieldKind::Select, 4),
+            "genre" | "multi-select" => {
+                let can_exclude = obj
+                    .get("canExclude")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if can_exclude {
+                    (FilterFieldKind::TriState, 7)
+                } else {
+                    (FilterFieldKind::MultiSelect, 7)
+                }
+            }
+            _ => continue,
+        };
+
+        let mut options = Vec::new();
+        if let Some(opts) = obj.get("options").and_then(serde_json::Value::as_array) {
+            let ids = obj.get("ids").and_then(serde_json::Value::as_array);
+            for (idx, opt) in opts.iter().enumerate() {
+                if let Some(label) = opt.as_str() {
+                    let val = ids
+                        .and_then(|arr| arr.get(idx))
+                        .and_then(serde_json::Value::as_str)
+                        .map_or_else(|| idx.to_string(), ToOwned::to_owned);
+                    options.push(FilterOption {
+                        value: val,
+                        label: label.to_owned(),
+                    });
+                }
+            }
+        }
+
+        let default_value = obj
+            .get("default")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        out.push(AixFilterMeta {
+            descriptor: SourceFilterDescriptor {
+                id: id.to_owned(),
+                name: if name.is_empty() {
+                    id.to_owned()
+                } else {
+                    name.to_owned()
+                },
+                kind,
+                options,
+                default_value,
+            },
+            aidoku_type_code: code,
+        });
+    }
+}
+
+fn parse_aix_settings_json(
+    bytes: &[u8],
+) -> (
+    serde_json::Value,
+    serde_json::Map<String, serde_json::Value>,
+) {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return (serde_json::Value::Array(Vec::new()), serde_json::Map::new());
+    };
+    let mut defaults = serde_json::Map::new();
+    if let Some(arr) = val.as_array() {
+        collect_aix_setting_defaults(arr, &mut defaults);
+    }
+    (val, defaults)
+}
+
+fn collect_aix_setting_defaults(
+    items: &[serde_json::Value],
+    defaults: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(children) = obj.get("items").and_then(serde_json::Value::as_array) {
+            collect_aix_setting_defaults(children, defaults);
+        }
+        if let (Some(key), Some(def)) = (
+            obj.get("key").and_then(serde_json::Value::as_str),
+            obj.get("default"),
+        ) && !key.trim().is_empty()
+        {
+            defaults.insert(key.to_owned(), def.clone());
+        }
+    }
+}
+
+fn merge_settings(
+    defaults: &serde_json::Map<String, serde_json::Value>,
+    overrides: &serde_json::Value,
+) -> serde_json::Value {
+    let mut merged = defaults.clone();
+    if let Some(obj) = overrides.as_object() {
+        for (k, v) in obj {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    serde_json::Value::Object(merged)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -814,13 +1095,43 @@ fn build_aidoku_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
         )
         .map_err(|e| DomainError::Internal(e.to_string()))?;
 
-    // net::init(method), net::set_url, net::set_header, net::send (async!), net::string, net::json, net::html
+    // defaults::set(key_ptr, key_len, val_rid)
+    linker
+        .func_wrap(
+            "defaults",
+            "set",
+            |mut caller: Caller<'_, PluginCallCtx>, key_ptr: i32, key_len: i32, val_rid: i32| {
+                let Some(key) = read_guest_str(&mut caller, key_ptr, key_len) else {
+                    return;
+                };
+                let json_val = match caller.data().arena.get(val_rid) {
+                    Some(HostObject::Str(s)) => serde_json::Value::String(s.clone()),
+                    Some(HostObject::Json(v)) => v.clone(),
+                    _ => return,
+                };
+                if let Some(obj) = caller.data_mut().settings.as_object_mut()
+                    && obj.len() < 256
+                {
+                    obj.insert(key, json_val);
+                }
+            },
+        )
+        .map_err(|e| DomainError::Internal(e.to_string()))?;
+
+    // net::init(method), net::set_url, net::set_header, net::set_body, net::send (async!), net::string, net::json, net::html
     linker
         .func_wrap(
             "net",
             "init",
             |mut caller: Caller<'_, PluginCallCtx>, method: i32| -> i32 {
-                let m = if method == 1 { "POST" } else { "GET" };
+                let m = match method {
+                    1 => "POST",
+                    2 => "PUT",
+                    3 => "HEAD",
+                    4 => "DELETE",
+                    5 => "PATCH",
+                    _ => "GET",
+                };
                 caller
                     .data_mut()
                     .arena
@@ -876,18 +1187,43 @@ fn build_aidoku_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
         .map_err(|e| DomainError::Internal(e.to_string()))?;
 
     linker
+        .func_wrap(
+            "net",
+            "set_body",
+            |mut caller: Caller<'_, PluginCallCtx>, req_rid: i32, ptr: i32, len: i32| {
+                let Some(bytes) = read_guest_bytes(&mut caller, ptr, len) else {
+                    return;
+                };
+                if let Some(HostObject::NetRequest(req)) = caller.data_mut().arena.get_mut(req_rid)
+                {
+                    req.body = Some(bytes);
+                }
+            },
+        )
+        .map_err(|e| DomainError::Internal(e.to_string()))?;
+
+    linker
         .func_wrap_async(
             "net",
             "send",
             |mut caller: Caller<'_, PluginCallCtx>, (req_rid,): (i32,)| {
                 Box::new(async move {
-                    let (url_opt, headers) = match caller.data().arena.get(req_rid) {
-                        Some(HostObject::NetRequest(r)) => (r.url.clone(), r.headers.clone()),
-                        _ => return,
-                    };
+                    let (method_str, url_opt, headers, body) =
+                        match caller.data().arena.get(req_rid) {
+                            Some(HostObject::NetRequest(r)) => (
+                                r.method.clone(),
+                                r.url.clone(),
+                                r.headers.clone(),
+                                r.body.clone(),
+                            ),
+                            _ => return,
+                        };
                     let Some(url) = url_opt else { return };
                     let http = caller.data().http.clone();
-                    match http.get_bytes_bounded(&url, &headers, MAX_PAYLOAD_BYTES).await {
+                    match http
+                        .send_raw_bounded(&method_str, &url, &headers, body, MAX_PAYLOAD_BYTES)
+                        .await
+                    {
                         Ok(bytes) => {
                             if let Some(HostObject::NetRequest(r)) =
                                 caller.data_mut().arena.get_mut(req_rid)
@@ -1236,6 +1572,25 @@ mod tests {
             );
             assert!(zw.start_file("Payload/main.wasm", opts).is_ok());
             assert!(zw.write_all(&wasm_bytes).is_ok());
+            assert!(zw.start_file("Payload/filters.json", opts).is_ok());
+            assert!(
+                zw.write_all(
+                    br#"[{"type":"select","id":"sort","name":"Sort","options":["Popular","Latest"],"default":0}]"#
+                )
+                .is_ok()
+            );
+            assert!(zw.start_file("Payload/settings.json", opts).is_ok());
+            assert!(
+                zw.write_all(
+                    br#"[{"type":"group","items":[{"key":"data_saver","default":true}]}]"#
+                )
+                .is_ok()
+            );
+            assert!(zw.start_file("Payload/icon.png", opts).is_ok());
+            assert!(
+                zw.write_all(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2])
+                    .is_ok()
+            );
             assert!(zw.finish().is_ok());
         }
 
@@ -1245,6 +1600,12 @@ mod tests {
 
         assert_eq!(src.descriptor().slug.as_str(), "aix.en.testcomic");
         assert_eq!(src.descriptor().version, 3);
+        assert_eq!(src.filter_schema().len(), 1);
+        assert!(src.icon().is_some());
+        assert_eq!(
+            src.resolve_deep_url("https://example.com/series/slug-42"),
+            Some(("series/slug-42".to_owned(), None))
+        );
 
         let res = src.fetch_listing(ListingKind::Popular, 1).await;
         assert!(res.is_ok(), "listing err: {:?}", res.err());

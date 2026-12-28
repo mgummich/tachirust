@@ -26,11 +26,12 @@ min_host_interval_ms = 250
 allow_private_ips = false
 # Optional FlareSolverr endpoint for Cloudflare 403/503 challenges:
 # flaresolverr_url = "http://127.0.0.1:8191/v1"
-# Optional outbound HTTP/HTTPS proxy:
-# proxy_url = "http://127.0.0.1:8888"
+# Optional outbound HTTP, HTTPS, or SOCKS5 proxy (e.g. "http://127.0.0.1:8888" or "socks5://127.0.0.1:1080"):
+# proxy_url = "socks5://127.0.0.1:1080"
 
 [downloads]
 concurrent_chapters = 2
+max_concurrent_per_source = 1
 delete_after_read = false
 
 [wasm]
@@ -45,6 +46,9 @@ skip_completed = true
 skip_unread = false
 skip_unstarted = false
 auto_download_new_chapters = false
+# Optional scanlator allowlist / blocklist for auto-downloading new chapters:
+# auto_download_scanlators = ["Official"]
+# exclude_scanlators = ["SpeedMTL"]
 
 [backups]
 # 0 = manual only; e.g. 86400 = automatic daily .tachibk backup

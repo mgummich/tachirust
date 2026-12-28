@@ -399,6 +399,7 @@ impl BackupManager {
                             .map(|u| UpdateStrategy::from_i64(i64::from(u))),
                         reader_flags: bm.viewer_flags.map(i64::from),
                         chapter_flags: bm.chapter_flags.map(i64::from),
+                        scanlator_filter: None,
                     },
                 )
                 .await?;

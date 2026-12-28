@@ -15,7 +15,7 @@ use wasmtime::{Caller, Extern, Instance, Linker, Module, Store};
 use tachirust_domain::{
     ContentRating, DomainError, DomainResult, DriverKind, FilterValue, ImageRequest, ListingKind,
     MangaDetails, MangaPage, MangaSource, MediaPayload, PageRef, RemoteChapter, SourceDescriptor,
-    SourceSlug,
+    SourceFilterDescriptor, SourceSlug,
 };
 use tachirust_net::{HardenedHttpClient, MAX_PAYLOAD_BYTES};
 
@@ -39,6 +39,10 @@ pub struct WasmPluginManifest {
     pub content_rating: u8,
     #[serde(default = "default_true")]
     pub supports_latest: bool,
+    #[serde(default)]
+    pub filters: Vec<SourceFilterDescriptor>,
+    #[serde(default)]
+    pub settings_schema: serde_json::Value,
 }
 
 fn default_lang() -> String {
@@ -57,6 +61,8 @@ pub struct WasmNativeSource {
     linker: Arc<Linker<PluginCallCtx>>,
     http: HardenedHttpClient,
     descriptor: SourceDescriptor,
+    filters: Vec<SourceFilterDescriptor>,
+    settings_schema: serde_json::Value,
     settings: RwLock<serde_json::Value>,
 }
 
@@ -95,6 +101,8 @@ impl WasmNativeSource {
             linker,
             http,
             descriptor,
+            filters: manifest.filters,
+            settings_schema: manifest.settings_schema,
             settings: RwLock::new(initial_settings),
         })
     }
@@ -160,6 +168,20 @@ impl WasmNativeSource {
 impl MangaSource for WasmNativeSource {
     fn descriptor(&self) -> &SourceDescriptor {
         &self.descriptor
+    }
+
+    fn filter_schema(&self) -> Vec<SourceFilterDescriptor> {
+        self.filters.clone()
+    }
+
+    fn settings_schema(&self) -> serde_json::Value {
+        self.settings_schema.clone()
+    }
+
+    fn resolve_deep_url(&self, raw_url: &str) -> Option<(String, Option<String>)> {
+        let base = self.descriptor.base_url.as_deref()?.trim_end_matches('/');
+        let rest = raw_url.trim().strip_prefix(base)?.trim_start_matches('/');
+        (!rest.is_empty()).then(|| (rest.to_owned(), None))
     }
 
     async fn fetch_listing(&self, kind: ListingKind, page: u32) -> DomainResult<MangaPage> {
@@ -378,6 +400,65 @@ fn build_native_linker(engine: &wasmtime::Engine) -> DomainResult<Linker<PluginC
         )
         .map_err(|e| DomainError::Internal(format!("linker http_get error: {e}")))?;
 
+    // tachirust::http_post(url_ptr, url_len, hdr_ptr, hdr_len, body_ptr, body_len) -> rid
+    linker
+        .func_wrap_async(
+            "tachirust",
+            "http_post",
+            |mut caller: Caller<'_, PluginCallCtx>,
+             (url_ptr, url_len, hdr_ptr, hdr_len, body_ptr, body_len): (
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+            )| {
+                Box::new(async move {
+                    let Some(url) = read_guest_str(&mut caller, url_ptr, url_len) else {
+                        return -1_i32;
+                    };
+                    let headers: BTreeMap<String, String> = if hdr_len > 0 {
+                        read_guest_bytes(&mut caller, hdr_ptr, hdr_len)
+                            .and_then(|b| serde_json::from_slice(&b).ok())
+                            .unwrap_or_default()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let body = if body_len > 0 {
+                        read_guest_bytes(&mut caller, body_ptr, body_len)
+                    } else {
+                        Some(Vec::new())
+                    };
+                    let Some(body_bytes) = body else {
+                        return -1;
+                    };
+
+                    let http = caller.data().http.clone();
+                    match http
+                        .send_raw_bounded(
+                            "POST",
+                            &url,
+                            &headers,
+                            Some(body_bytes),
+                            MAX_PAYLOAD_BYTES,
+                        )
+                        .await
+                    {
+                        Ok(bytes) => caller
+                            .data_mut()
+                            .arena
+                            .insert(HostObject::Bytes(bytes.to_vec())),
+                        Err(err) => {
+                            warn!(plugin = %caller.data().plugin_slug, error = %err, "plugin http_post failed");
+                            -1
+                        }
+                    }
+                })
+            },
+        )
+        .map_err(|e| DomainError::Internal(format!("linker http_post error: {e}")))?;
+
     // tachirust::html_select(html_rid, sel_ptr, sel_len) -> json_bytes_rid
     linker
         .func_wrap(
@@ -592,6 +673,8 @@ mod tests {
                 base_url: None,
                 content_rating: 0,
                 supports_latest: false,
+                filters: Vec::new(),
+                settings_schema: serde_json::Value::Null,
             };
             if let Ok(bad_src) = WasmNativeSource::load(
                 Arc::clone(&rt),
@@ -627,6 +710,8 @@ mod tests {
                 base_url: None,
                 content_rating: 0,
                 supports_latest: false,
+                filters: Vec::new(),
+                settings_schema: serde_json::Value::Null,
             };
             if let Ok(bomb_src) =
                 WasmNativeSource::load(rt, http, &bomb_bytes, Some(manifest), json!({})).await

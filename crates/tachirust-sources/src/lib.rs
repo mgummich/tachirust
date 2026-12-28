@@ -75,6 +75,14 @@ impl SourceRegistry {
         Ok(guard.values().map(|s| s.descriptor().clone()).collect())
     }
 
+    pub fn all(&self) -> DomainResult<Vec<Arc<dyn MangaSource>>> {
+        let guard = self
+            .sources
+            .read()
+            .map_err(|_| DomainError::Internal("source registry lock poisoned".to_owned()))?;
+        Ok(guard.values().cloned().collect())
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.sources.read().map_or(0, |g| g.len())

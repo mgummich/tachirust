@@ -15,11 +15,12 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use tachirust_domain::{
     BackupFileInfo, BackupImportReport, Category, CategoryId, CategoryPatch, Chapter, ChapterId,
-    ChapterPatch, CreateCategory, DomainError, DownloadJob, DownloadJobId, DriverKind,
-    ImageTransform, ListingKind, Manga, MangaFilter, MangaId, MangaPage, MangaPatch,
-    MangaSortField, MangaTrack, MediaPayload, OutputImageFormat, PageRef, PluginRepo,
-    ReadingHistoryEntry, RemotePluginEntry, ServerHealth, SourceDescriptor, TrackerAccountInfo,
-    TrackerSearchItem, UpdaterStatus, UpsertMangaTrack,
+    ChapterPatch, CreateCategory, DeepUrlMatch, DomainError, DownloadJob, DownloadJobId,
+    DriverKind, FilterValue, ImageTransform, ListingKind, Manga, MangaFilter, MangaId, MangaPage,
+    MangaPatch, MangaSortField, MangaTrack, MediaPayload, OAuthAuthorizeRequest,
+    OAuthAuthorizeResponse, OutputImageFormat, PageRef, PluginRepo, PublicationStatus,
+    ReadingHistoryEntry, RemotePluginEntry, ServerHealth, SourceDescriptor, SourceFilterDescriptor,
+    TrackerAccountInfo, TrackerSearchItem, UpdaterStatus, UpsertMangaTrack,
 };
 
 use crate::auth::{SESSION_COOKIE_NAME, extract_session_cookie};
@@ -30,18 +31,31 @@ const MIB: usize = 1024 * 1024;
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/health", get(get_health))
+        .route("/health/live", get(get_liveness))
+        .route("/openapi.json", get(crate::openapi::get_openapi_json))
         .route("/metrics", get(get_prometheus_metrics))
         .route("/history", get(get_reading_history))
         .route("/events", get(sse_events))
+        .route("/auth/status", get(auth_status))
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
         .route("/sources", get(list_sources))
+        .route("/sources/lookup-url", post(lookup_source_url))
+        .route("/sources/{slug}/filters", get(get_source_filters))
+        .route("/sources/{slug}/icon", get(get_source_icon))
         .route(
             "/sources/{slug}/settings",
             get(get_source_settings).put(put_source_settings),
         )
+        .route(
+            "/sources/{slug}/settings/schema",
+            get(get_source_settings_schema),
+        )
         .route("/sources/{slug}/listings/{kind}", get(get_source_listing))
-        .route("/sources/{slug}/search", get(search_source))
+        .route(
+            "/sources/{slug}/search",
+            get(search_source).post(search_source_post),
+        )
         .route("/sources/{slug}/import", post(import_source_manga))
         .route(
             "/plugins/repos",
@@ -69,6 +83,10 @@ pub fn router() -> Router<ApiState> {
         )
         .route("/mangas/{id}/categories", put(set_manga_categories))
         .route("/mangas/{id}/chapters", get(list_chapters))
+        .route(
+            "/mangas/{id}/chapters/{chapter_id}/read-previous",
+            post(mark_previous_chapters_read),
+        )
         .route(
             "/mangas/{id}/tracks",
             get(list_manga_tracks).put(bind_manga_track),
@@ -115,11 +133,28 @@ pub fn router() -> Router<ApiState> {
             "/trackers/{tracker_id}/account",
             put(connect_tracker).delete(disconnect_tracker),
         )
+        .route(
+            "/trackers/{tracker_id}/oauth/authorize",
+            post(begin_tracker_oauth),
+        )
+        .route(
+            "/trackers/{tracker_id}/oauth/callback",
+            get(complete_tracker_oauth_get).post(complete_tracker_oauth_post),
+        )
         .route("/trackers/{tracker_id}/search", get(search_tracker))
 }
 
 async fn get_health(State(state): State<ApiState>) -> Result<Json<ServerHealth>, ApiError> {
     Ok(Json(state.engine.health().await?))
+}
+
+#[derive(Debug, Serialize)]
+struct LivenessResponse {
+    status: &'static str,
+}
+
+async fn get_liveness() -> Json<LivenessResponse> {
+    Json(LivenessResponse { status: "ok" })
 }
 
 async fn sse_events(
@@ -150,6 +185,56 @@ async fn list_sources(
     State(state): State<ApiState>,
 ) -> Result<Json<Vec<SourceDescriptor>>, ApiError> {
     Ok(Json(state.engine.list_sources()?))
+}
+
+async fn get_source_filters(
+    State(state): State<ApiState>,
+    Path(slug): Path<String>,
+) -> Result<Json<Vec<SourceFilterDescriptor>>, ApiError> {
+    Ok(Json(state.engine.source_filters(&slug)?))
+}
+
+async fn get_source_settings_schema(
+    State(state): State<ApiState>,
+    Path(slug): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    Ok(Json(state.engine.source_settings_schema(&slug)?))
+}
+
+async fn get_source_icon(
+    State(state): State<ApiState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(payload) = state.engine.source_icon(&slug)? {
+        return Ok(media_response(payload, &headers));
+    }
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\
+               <rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#d95f2b\"/>\
+               <text x=\"32\" y=\"42\" text-anchor=\"middle\" font-family=\"sans-serif\" font-size=\"28\" font-weight=\"bold\" fill=\"#fff\">TR</text>\
+               </svg>";
+    let mut resp = (StatusCode::OK, svg).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct LookupUrlBody {
+    url: String,
+    #[serde(default = "default_true")]
+    import: bool,
+}
+
+async fn lookup_source_url(
+    State(state): State<ApiState>,
+    Json(body): Json<LookupUrlBody>,
+) -> Result<Json<DeepUrlMatch>, ApiError> {
+    Ok(Json(
+        state.engine.lookup_deep_url(&body.url, body.import).await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +272,7 @@ struct SearchQuery {
     q: String,
     #[serde(default = "default_page")]
     page: u32,
+    filters: Option<String>,
 }
 
 async fn search_source(
@@ -194,10 +280,41 @@ async fn search_source(
     Path(slug): Path<String>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<MangaPage>, ApiError> {
+    let parsed_filters: Vec<FilterValue> = match query.filters.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).map_err(|e| {
+            ApiError(DomainError::Validation(format!(
+                "invalid filters JSON query param: {e}"
+            )))
+        })?,
+        _ => Vec::new(),
+    };
     Ok(Json(
         state
             .engine
-            .source_search(&slug, &query.q, &[], query.page)
+            .source_search(&slug, &query.q, &parsed_filters, query.page)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchPostBody {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_page")]
+    page: u32,
+    #[serde(default)]
+    filters: Vec<FilterValue>,
+}
+
+async fn search_source_post(
+    State(state): State<ApiState>,
+    Path(slug): Path<String>,
+    Json(body): Json<SearchPostBody>,
+) -> Result<Json<MangaPage>, ApiError> {
+    Ok(Json(
+        state
+            .engine
+            .source_search(&slug, &body.q, &body.filters, body.page)
             .await?,
     ))
 }
@@ -232,6 +349,11 @@ struct ListMangasQuery {
     category_id: Option<i64>,
     #[serde(default)]
     unread_only: bool,
+    #[serde(default)]
+    downloaded_only: bool,
+    status: Option<PublicationStatus>,
+    #[serde(default)]
+    tracked_only: bool,
     sort_by: Option<MangaSortField>,
     #[serde(default)]
     sort_desc: bool,
@@ -246,6 +368,9 @@ async fn list_mangas(
         query: q.q,
         category_id: q.category_id,
         unread_only: q.unread_only,
+        downloaded_only: q.downloaded_only,
+        status: q.status,
+        tracked_only: q.tracked_only,
         sort_by: q.sort_by,
         sort_desc: q.sort_desc,
     };
@@ -335,6 +460,25 @@ struct BatchChaptersBody {
 #[derive(Debug, Serialize)]
 struct BatchChaptersResponse {
     updated: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct MarkPreviousBody {
+    #[serde(default = "default_true")]
+    is_read: bool,
+}
+
+async fn mark_previous_chapters_read(
+    State(state): State<ApiState>,
+    Path((manga_id, chapter_id)): Path<(i64, i64)>,
+    body: Option<Json<MarkPreviousBody>>,
+) -> Result<Json<BatchChaptersResponse>, ApiError> {
+    let is_read = body.is_none_or(|Json(b)| b.is_read);
+    let updated = state
+        .engine
+        .mark_previous_chapters_read(MangaId(manga_id), ChapterId(chapter_id), is_read)
+        .await?;
+    Ok(Json(BatchChaptersResponse { updated }))
 }
 
 async fn batch_chapters(
@@ -812,6 +956,37 @@ struct LoginResponse {
     expires_at: Option<u64>,
 }
 
+#[derive(Debug, Serialize)]
+struct AuthStatusResponse {
+    auth_enabled: bool,
+    authenticated: bool,
+}
+
+async fn auth_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Json<AuthStatusResponse> {
+    let Some(ref creds) = state.auth else {
+        return Json(AuthStatusResponse {
+            auth_enabled: false,
+            authenticated: true,
+        });
+    };
+    let header_ok = match headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(hdr) => creds.verify_header(hdr).await,
+        None => false,
+    };
+    let cookie_ok =
+        !header_ok && extract_session_cookie(&headers).is_some_and(|tok| creds.verify_token(tok));
+    Json(AuthStatusResponse {
+        auth_enabled: true,
+        authenticated: header_ok || cookie_ok,
+    })
+}
+
 async fn auth_login(
     State(state): State<ApiState>,
     Json(body): Json<LoginBody>,
@@ -992,6 +1167,56 @@ async fn disconnect_tracker(
 ) -> Result<StatusCode, ApiError> {
     state.engine.disconnect_tracker_account(&tracker_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn begin_tracker_oauth(
+    State(state): State<ApiState>,
+    Path(tracker_id): Path<String>,
+    Json(req): Json<OAuthAuthorizeRequest>,
+) -> Result<Json<OAuthAuthorizeResponse>, ApiError> {
+    Ok(Json(state.engine.begin_tracker_oauth(&tracker_id, &req)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct OAuthCallbackParams {
+    code: String,
+    state: String,
+}
+
+async fn complete_tracker_oauth_get(
+    State(state): State<ApiState>,
+    Path(tracker_id): Path<String>,
+    Query(params): Query<OAuthCallbackParams>,
+) -> Result<Response, ApiError> {
+    let info = state
+        .engine
+        .complete_tracker_oauth(&tracker_id, &params.code, &params.state)
+        .await?;
+    let html = format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/><title>TachiRust OAuth2</title></head>\
+         <body style=\"font-family:sans-serif;background:#111318;color:#eef0f4;padding:2rem\">\
+         <h2>Connected to {}!</h2><p>You can close this tab and return to TachiRust.</p></body></html>",
+        info.name
+    );
+    let mut resp = (StatusCode::OK, html).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    Ok(resp)
+}
+
+async fn complete_tracker_oauth_post(
+    State(state): State<ApiState>,
+    Path(tracker_id): Path<String>,
+    Json(params): Json<OAuthCallbackParams>,
+) -> Result<Json<TrackerAccountInfo>, ApiError> {
+    Ok(Json(
+        state
+            .engine
+            .complete_tracker_oauth(&tracker_id, &params.code, &params.state)
+            .await?,
+    ))
 }
 
 #[derive(Debug, Deserialize)]

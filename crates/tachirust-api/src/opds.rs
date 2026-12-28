@@ -11,7 +11,7 @@ use quick_xml::escape::escape;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 
-use tachirust_domain::{ChapterId, Manga, MangaFilter, MangaId, MangaSortField};
+use tachirust_domain::{ChapterId, ListingKind, Manga, MangaFilter, MangaId, MangaSortField};
 
 use crate::rest::media_response;
 use crate::{ApiError, ApiState};
@@ -29,6 +29,8 @@ pub fn router() -> Router<ApiState> {
         .route("/continue", get(continue_reading_feed))
         .route("/categories", get(categories_feed))
         .route("/categories/{id}", get(category_mangas_feed))
+        .route("/sources", get(sources_feed))
+        .route("/sources/{slug}", get(source_catalog_feed))
         .route("/mangas/{id}", get(manga_acquisition_feed))
         .route("/chapters/{id}/cbz", get(download_chapter_cbz))
         .route("/chapters/{id}/stream", get(stream_pse_page))
@@ -74,6 +76,13 @@ async fn root_feed() -> Response {
         "Categories",
         "/api/opds/v1.2/categories",
         "Browse library organized by category",
+    );
+    push_nav_entry(
+        &mut xml,
+        "urn:tachirust:opds:sources",
+        "Sources",
+        "/api/opds/v1.2/sources",
+        "Browse and stream remote or local content sources",
     );
     xml.push_str("</feed>\n");
     xml_response(xml, ATOM_MIME)
@@ -205,6 +214,61 @@ async fn categories_feed(State(state): State<ApiState>) -> Result<Response, ApiE
     Ok(xml_response(xml, ATOM_MIME))
 }
 
+async fn sources_feed(State(state): State<ApiState>) -> Result<Response, ApiError> {
+    let sources = state.engine.list_sources()?;
+    let mut xml = feed_header(
+        "urn:tachirust:opds:sources",
+        "Content Sources",
+        "/api/opds/v1.2/sources",
+    );
+    for src in sources {
+        push_nav_entry(
+            &mut xml,
+            &format!("urn:tachirust:opds:source:{}", src.slug),
+            &format!("{} [{}]", src.name, src.lang),
+            &format!("/api/opds/v1.2/sources/{}", src.slug),
+            &format!("Driver: {}", src.driver_kind.as_str()),
+        );
+    }
+    xml.push_str("</feed>\n");
+    Ok(xml_response(xml, ATOM_MIME))
+}
+
+#[derive(Debug, Deserialize)]
+struct OpdsSourceQuery {
+    q: Option<String>,
+    #[serde(default = "default_one")]
+    page: u32,
+}
+
+const fn default_one() -> u32 {
+    1
+}
+
+async fn source_catalog_feed(
+    State(state): State<ApiState>,
+    Path(slug): Path<String>,
+    Query(query): Query<OpdsSourceQuery>,
+) -> Result<Response, ApiError> {
+    let search_q = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let listing = if search_q.is_some() {
+        None
+    } else {
+        Some(ListingKind::Popular)
+    };
+    let (mangas, _) = state
+        .engine
+        .browse_and_persist_catalog(&slug, listing, search_q, &[], query.page.max(1))
+        .await?;
+
+    Ok(render_manga_list_feed(
+        &format!("urn:tachirust:opds:source:{slug}"),
+        &format!("Source: {slug}"),
+        &format!("/api/opds/v1.2/sources/{slug}"),
+        &mangas,
+    ))
+}
+
 async fn category_mangas_feed(
     State(state): State<ApiState>,
     Path(cat_id): Path<i64>,
@@ -275,10 +339,14 @@ async fn manga_acquisition_feed(
         }
 
         // OPDS-PSE v1.1 on-demand page streaming link (supports optional `{maxWidth}` resizing).
+        let last_read_date_attr = ch
+            .last_read_at
+            .map(unix_to_rfc3339_utc)
+            .map_or_else(String::new, |iso| format!(" pse:lastReadDate=\"{iso}\""));
         xml.push_str(&format!(
             "    <link rel=\"http://vaemendis.net/opds-pse/stream\" \
              href=\"/api/opds/v1.2/chapters/{}/stream?page={{pageNumber}}&amp;width={{maxWidth}}\" \
-             type=\"image/jpeg\"{count_attr} pse:lastRead=\"{}\"/>\n",
+             type=\"image/jpeg\"{count_attr} pse:lastRead=\"{}\"{last_read_date_attr}/>\n",
             ch.id, ch.last_page_read
         ));
         xml.push_str("  </entry>\n");
@@ -429,4 +497,28 @@ fn xml_response(xml: String, content_type: &'static str) -> Response {
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp
+}
+
+/// Formats a Unix epoch timestamp in seconds as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+fn unix_to_rfc3339_utc(secs: i64) -> String {
+    let clamped = secs.max(0);
+    let days = clamped.div_euclid(86_400);
+    let sod = clamped.rem_euclid(86_400);
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+
+    // Howard Hinnant civil_from_days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }

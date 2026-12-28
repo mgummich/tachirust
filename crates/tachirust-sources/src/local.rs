@@ -15,6 +15,9 @@ use tachirust_storage::ComicInfo;
 use tachirust_storage::archive::{
     count_cbz_pages, is_valid_archive_image_name, natural_cmp, read_cbz_comic_info, read_cbz_page,
 };
+use tachirust_storage::ebook::{
+    count_epub_pages, count_pdf_pages, read_epub_metadata, read_epub_page, read_pdf_page,
+};
 
 const PAGE_SIZE: usize = 24;
 
@@ -103,14 +106,16 @@ impl LocalSource {
                         cover_url: cover,
                     },
                 ));
-            } else if meta.is_file() && is_cbz_filename(&file_name) {
+            } else if meta.is_file()
+                && let Some(scheme) = archive_scheme(&file_name)
+            {
                 let title = strip_archive_ext(&file_name).to_owned();
                 items.push((
                     mtime,
                     MangaSummary {
                         source_key: file_name.clone(),
                         title,
-                        cover_url: Some(format!("local-cbz://{file_name}#0")),
+                        cover_url: Some(format!("{scheme}://{file_name}#0")),
                     },
                 ));
             }
@@ -161,9 +166,28 @@ impl MangaSource for LocalSource {
             DomainError::NotFound(format!("local manga '{manga_key}' does not exist"))
         })?;
 
-        if meta.is_file() && is_cbz_filename(manga_key) {
-            let info = read_cbz_comic_info(target).await?.unwrap_or_default();
+        if meta.is_file()
+            && let Some(scheme) = archive_scheme(manga_key)
+        {
             let fallback_title = strip_archive_ext(manga_key).to_owned();
+            if is_epub_filename(manga_key) {
+                let epub_meta = read_epub_metadata(target).await.unwrap_or_default();
+                return Ok(MangaDetails {
+                    source_key: manga_key.to_owned(),
+                    title: epub_meta.title.unwrap_or(fallback_title),
+                    author: epub_meta.author,
+                    artist: None,
+                    description: epub_meta.description,
+                    genres: epub_meta.genres,
+                    status: PublicationStatus::Unknown,
+                    cover_url: Some(format!("{scheme}://{manga_key}#0")),
+                });
+            }
+            let info = if is_cbz_filename(manga_key) {
+                read_cbz_comic_info(target).await?.unwrap_or_default()
+            } else {
+                ComicInfo::default()
+            };
             return Ok(MangaDetails {
                 source_key: manga_key.to_owned(),
                 title: info
@@ -176,7 +200,7 @@ impl MangaSource for LocalSource {
                 description: info.summary.clone(),
                 genres: info.genres_vec(),
                 status: PublicationStatus::Unknown,
-                cover_url: Some(format!("local-cbz://{manga_key}#0")),
+                cover_url: Some(format!("{scheme}://{manga_key}#0")),
             });
         }
 
@@ -207,9 +231,12 @@ impl MangaSource for LocalSource {
         let cover_url = if let Some(rel_file) = find_dir_cover(&target).await {
             Some(format!("local-file://{manga_key}/{rel_file}"))
         } else {
-            find_first_cbz_rel_name(&target)
+            find_first_archive_rel_name(&target)
                 .await
-                .map(|cbz_name| format!("local-cbz://{manga_key}/{cbz_name}#0"))
+                .and_then(|arc_name| {
+                    let scheme = archive_scheme(&arc_name)?;
+                    Some(format!("{scheme}://{manga_key}/{arc_name}#0"))
+                })
         };
 
         Ok(MangaDetails {
@@ -230,9 +257,13 @@ impl MangaSource for LocalSource {
             DomainError::NotFound(format!("local manga '{manga_key}' does not exist"))
         })?;
 
-        if meta.is_file() && is_cbz_filename(manga_key) {
+        if meta.is_file() && archive_scheme(manga_key).is_some() {
             let mtime = file_mtime(&meta);
-            let info = read_cbz_comic_info(target).await?.unwrap_or_default();
+            let info = if is_cbz_filename(manga_key) {
+                read_cbz_comic_info(target).await?.unwrap_or_default()
+            } else {
+                ComicInfo::default()
+            };
             let ch_num = info.number.as_deref().and_then(|n| n.parse::<f64>().ok());
             return Ok(vec![RemoteChapter {
                 source_key: manga_key.to_owned(),
@@ -268,7 +299,7 @@ impl MangaSource for LocalSource {
             };
             let mtime = file_mtime(&emeta);
 
-            if emeta.is_file() && is_cbz_filename(&name) {
+            if emeta.is_file() && archive_scheme(&name).is_some() {
                 let title = strip_archive_ext(&name).to_owned();
                 let ch_num = extract_trailing_number(&title);
                 chapters.push(RemoteChapter {
@@ -325,12 +356,20 @@ impl MangaSource for LocalSource {
             DomainError::NotFound(format!("local chapter '{chapter_key}' not found"))
         })?;
 
-        if meta.is_file() && is_cbz_filename(chapter_key) {
-            let count = count_cbz_pages(target).await?;
+        if meta.is_file()
+            && let Some(scheme) = archive_scheme(chapter_key)
+        {
+            let count = if is_epub_filename(chapter_key) {
+                count_epub_pages(target).await?
+            } else if is_pdf_filename(chapter_key) {
+                count_pdf_pages(target).await?
+            } else {
+                count_cbz_pages(target).await?
+            };
             return Ok((0..count)
                 .map(|idx| PageRef {
                     index: idx,
-                    locator: format!("local-cbz://{chapter_key}#{idx}"),
+                    locator: format!("{scheme}://{chapter_key}#{idx}"),
                     headers: BTreeMap::new(),
                 })
                 .collect());
@@ -386,14 +425,21 @@ impl MangaSource for LocalSource {
         }
 
         if let Some(rest) = req.locator.strip_prefix("local-cbz://") {
-            let (rel_cbz, idx_str) = rest
-                .rsplit_once('#')
-                .ok_or_else(|| DomainError::Validation("malformed local-cbz locator".to_owned()))?;
-            let page_idx: u32 = idx_str.parse().map_err(|_| {
-                DomainError::Validation("invalid page index in local-cbz locator".to_owned())
-            })?;
+            let (rel_cbz, page_idx) = parse_indexed_locator(rest, "local-cbz")?;
             let cbz_path = self.resolve_safe_path(rel_cbz)?;
             return read_cbz_page(cbz_path, page_idx).await;
+        }
+
+        if let Some(rest) = req.locator.strip_prefix("local-epub://") {
+            let (rel_epub, page_idx) = parse_indexed_locator(rest, "local-epub")?;
+            let epub_path = self.resolve_safe_path(rel_epub)?;
+            return read_epub_page(epub_path, page_idx).await;
+        }
+
+        if let Some(rest) = req.locator.strip_prefix("local-pdf://") {
+            let (rel_pdf, page_idx) = parse_indexed_locator(rest, "local-pdf")?;
+            let pdf_path = self.resolve_safe_path(rel_pdf)?;
+            return read_pdf_page(pdf_path, page_idx).await;
         }
 
         Err(DomainError::Validation(format!(
@@ -420,9 +466,39 @@ fn paginate(all: Vec<MangaSummary>, page: u32) -> MangaPage {
     }
 }
 
+fn parse_indexed_locator<'a>(rest: &'a str, scheme: &str) -> DomainResult<(&'a str, u32)> {
+    let (rel, idx_str) = rest
+        .rsplit_once('#')
+        .ok_or_else(|| DomainError::Validation(format!("malformed {scheme} locator")))?;
+    let page_idx: u32 = idx_str
+        .parse()
+        .map_err(|_| DomainError::Validation(format!("invalid page index in {scheme} locator")))?;
+    Ok((rel, page_idx))
+}
+
 fn is_cbz_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".cbz") || lower.ends_with(".zip")
+}
+
+fn is_epub_filename(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".epub")
+}
+
+fn is_pdf_filename(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".pdf")
+}
+
+fn archive_scheme(name: &str) -> Option<&'static str> {
+    if is_cbz_filename(name) {
+        Some("local-cbz")
+    } else if is_epub_filename(name) {
+        Some("local-epub")
+    } else if is_pdf_filename(name) {
+        Some("local-pdf")
+    } else {
+        None
+    }
 }
 
 fn strip_archive_ext(name: &str) -> &str {
@@ -457,6 +533,19 @@ async fn find_first_cbz_rel_name(dir: &Path) -> Option<String> {
     while let Ok(Some(e)) = rd.next_entry().await {
         let name = e.file_name().to_string_lossy().to_string();
         if is_cbz_filename(&name) {
+            names.push(name);
+        }
+    }
+    names.sort_by(|a, b| natural_cmp(a, b));
+    names.into_iter().next()
+}
+
+async fn find_first_archive_rel_name(dir: &Path) -> Option<String> {
+    let mut rd = tokio::fs::read_dir(dir).await.ok()?;
+    let mut names = Vec::new();
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name().to_string_lossy().to_string();
+        if archive_scheme(&name).is_some() {
             names.push(name);
         }
     }

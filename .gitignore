@@ -1,5 +1,7 @@
 # Rust / Cargo
 /target/
+sdk/**/target/
+sdk/**/Cargo.lock
 **/*.rs.bk
 
 # Runtime data directories
