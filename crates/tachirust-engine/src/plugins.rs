@@ -485,7 +485,7 @@ impl AppEngine {
     }
 }
 
-pub fn parse_repo_index_payload(
+pub(crate) fn parse_repo_index_payload(
     json_bytes: &[u8],
     repo_url: &str,
     installed: &HashMap<SourceSlug, u32>,

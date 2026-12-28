@@ -5,10 +5,10 @@
 //! - `WasmNativeSource` & `AidokuAixSource` (Wasmtime sandboxed `.wasm` and `.aix` plugins)
 
 pub mod declarative;
-pub mod html_dom;
-pub mod local;
-pub mod mangadex;
-pub mod wasm;
+mod html_dom;
+mod local;
+mod mangadex;
+mod wasm;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};

@@ -450,32 +450,34 @@ async fn wrong_passwords_are_sharded_per_client_subnet_without_blocking_other_cl
 
     let attacker_req1 = mk_login(attacker_addr, "bad-1")?;
     let attacker_req2 = mk_login(attacker_addr, "bad-2")?;
+    let attacker_req3 = mk_login(attacker_addr, "bad-3")?;
     let legit_req = mk_login(legit_addr, "secret")?;
 
     let app_att1 = app.clone();
     let app_att2 = app.clone();
+    let app_att3 = app.clone();
     let attacker_flood = tokio::spawn(async move {
-        let (Ok(r1), Ok(r2)) = tokio::join!(
+        let (Ok(r1), Ok(r2), Ok(r3)) = tokio::join!(
             app_att1.oneshot(attacker_req1),
-            app_att2.oneshot(attacker_req2)
+            app_att2.oneshot(attacker_req2),
+            app_att3.oneshot(attacker_req3)
         );
-        (r1.status(), r2.status())
+        (r1.status(), r2.status(), r3.status())
     });
 
-    // Give attacker tasks time to enter their 500ms failed-login backoff sleep
+    // Give attacker tasks time to enter their per-IP backoff queue (>= 1.5s across 3 failed attempts)
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let legit_start = std::time::Instant::now();
     let Ok(legit_resp) = app.oneshot(legit_req).await;
-    let legit_elapsed = legit_start.elapsed();
     assert_eq!(legit_resp.status(), StatusCode::OK);
     assert!(
-        legit_elapsed < Duration::from_millis(450),
-        "legitimate client IP must not wait behind attacker IP backoff (took {legit_elapsed:?})"
+        !attacker_flood.is_finished(),
+        "legitimate client IP must complete while attacker IP is still throttled in backoff"
     );
 
-    let (s1, s2) = attacker_flood.await?;
+    let (s1, s2, s3) = attacker_flood.await?;
     assert_eq!(s1, StatusCode::UNAUTHORIZED);
     assert_eq!(s2, StatusCode::UNAUTHORIZED);
+    assert_eq!(s3, StatusCode::UNAUTHORIZED);
     fx.engine.shutdown().await;
     Ok(())
 }

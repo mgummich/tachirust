@@ -1,7 +1,7 @@
 //! Clean-room `.tachibk` / `.proto.gz` backup exporter, decompression-bounded monotonic importer,
 //! and disk backup rotation manager.
 
-pub mod proto;
+mod proto;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};

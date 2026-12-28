@@ -1,13 +1,13 @@
 //! Clean Core HTTP Transport (`tachirust-api`): REST v1, Server-Sent Events, OPDS 1.2 + OPDS-PSE,
 //! Basic Auth, and optional embedded lightweight WebUI (`embedded-ui`).
 
-pub mod auth;
-pub mod error;
-pub mod opds;
-pub mod openapi;
-pub mod rest;
+mod auth;
+mod error;
+mod opds;
+mod openapi;
+mod rest;
 #[cfg(feature = "embedded-ui")]
-pub mod webui;
+mod webui;
 
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ use tachirust_engine::AppEngine;
 
 pub use auth::BasicAuthCredentials;
 pub use error::ApiError;
+pub use rest::media_response;
 
 #[derive(Clone)]
 pub struct ApiState {

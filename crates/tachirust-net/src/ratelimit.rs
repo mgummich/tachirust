@@ -5,21 +5,21 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 /// Lightweight per-hostname request spacer preventing aggressive burst scraping.
-pub struct HostRateLimiter {
+pub(crate) struct HostRateLimiter {
     min_interval: Duration,
     next_allowed: Mutex<HashMap<String, Instant>>,
 }
 
 impl HostRateLimiter {
     #[must_use]
-    pub fn new(min_interval: Duration) -> Self {
+    pub(crate) fn new(min_interval: Duration) -> Self {
         Self {
             min_interval,
             next_allowed: Mutex::new(HashMap::new()),
         }
     }
 
-    pub async fn acquire(&self, host: &str) {
+    pub(crate) async fn acquire(&self, host: &str) {
         if self.min_interval.is_zero() {
             return;
         }

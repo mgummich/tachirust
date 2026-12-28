@@ -1,6 +1,8 @@
 services:
   tachirust:
-    build: .
+    build:
+      context: ..
+      dockerfile: Dockerfile
     image: ghcr.io/moreno/tachirust:latest
     container_name: tachirust
     restart: unless-stopped

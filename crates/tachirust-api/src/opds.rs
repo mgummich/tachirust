@@ -24,7 +24,7 @@ const ACQ_MIME: &str = "application/atom+xml;profile=opds-catalog;kind=acquisiti
 const DEFAULT_OPDS_PAGE_SIZE: u32 = 50;
 const MAX_OPDS_PAGE_SIZE: u32 = 200;
 
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<ApiState> {
     Router::new()
         .route("/", get(root_feed))
         .route("/opensearch.xml", get(opensearch_descriptor))

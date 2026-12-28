@@ -17,16 +17,20 @@
 ```text
 tachirust/
 ├── Cargo.toml                        # Workspace lints (#![forbid(unsafe_code)], deny unwrap/expect)
-├── docs/
-│   ├── API.md
-│   ├── ARCHITECTURE.md
-│   ├── CLEAN_ROOM_SPEC.md
-│   ├── CONFIGURATION.md
-│   ├── DEPLOYMENT.md
-│   └── PLUGIN_DEVELOPMENT.md
-├── sdk/
-│   └── tachirust-plugin-sdk/         # Safe Rust guest SDK for wasm32-unknown-unknown source plugins
+├── Makefile                          # Standardized developer verbs (setup/dev/fmt/lint/test/check/build/docs-check)
+├── AGENTS.md                         # AI agent & contributor context map
+├── .github/                          # CI/release workflows, CONTRIBUTING, SECURITY, CODE_OF_CONDUCT, deny.toml
+├── docs/                             # Diátaxis documentation tree + ADRs + llms.txt
+│   ├── index.md
+│   ├── llms.txt
+│   ├── tutorials/
+│   ├── guides/
+│   ├── reference/
+│   ├── explanation/
+│   └── adr/
+├── examples/                         # Sample config.toml, docker-compose.yml, and systemd unit
 └── crates/
+    ├── tachirust-plugin-sdk/         # Safe Rust guest SDK for wasm32-unknown-unknown source plugins (standalone workspace)
     ├── tachirust-domain/             # Entities, newtypes, error taxonomy, core traits (zero IO deps)
     ├── tachirust-net/                # reqwest+rustls client, SSRF filter, per-host rate limiter, FlareSolverr
     ├── tachirust-storage/            # SQLite WAL 1W/NR pools, SQL migrations, FS Cover/Cache/CBZ manager

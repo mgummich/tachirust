@@ -13,7 +13,7 @@ updates:
           - "patch"
 
   - package-ecosystem: "cargo"
-    directory: "/sdk/tachirust-plugin-sdk"
+    directory: "/crates/tachirust-plugin-sdk"
     schedule:
       interval: "weekly"
       day: "monday"

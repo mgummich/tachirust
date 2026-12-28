@@ -1,8 +1,8 @@
 //! Capability-free Wasmtime sandbox engine with 32 MiB memory cap, CPU fuel metering, and epoch deadlines.
 
-pub mod aix_plugin;
-pub mod arena;
-pub mod native_plugin;
+pub(crate) mod aix_plugin;
+pub(crate) mod arena;
+pub(crate) mod native_plugin;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,12 +15,9 @@ use tachirust_net::HardenedHttpClient;
 
 use crate::wasm::arena::HandleArena;
 
-/// Default maximum linear memory per WASM invocation (32 MiB).
-pub const DEFAULT_MAX_WASM_MEMORY_BYTES: usize = 32 * 1024 * 1024;
-/// Default CPU instruction fuel budget per WASM invocation.
-pub const DEFAULT_FUEL_BUDGET: u64 = 50_000_000;
-/// Default wall-clock epoch deadline ticks (1 tick = 1 second -> 20s timeout).
-pub const DEFAULT_EPOCH_DEADLINE_SECS: u64 = 20;
+const DEFAULT_MAX_WASM_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_FUEL_BUDGET: u64 = 50_000_000;
+const DEFAULT_EPOCH_DEADLINE_SECS: u64 = 20;
 
 #[derive(Debug, Clone)]
 pub struct WasmSandboxLimits {
@@ -39,12 +36,12 @@ impl Default for WasmSandboxLimits {
     }
 }
 
-pub struct PluginCallCtx {
-    pub plugin_slug: String,
-    pub http: HardenedHttpClient,
-    pub settings: serde_json::Value,
-    pub arena: HandleArena,
-    pub limits: StoreLimits,
+pub(crate) struct PluginCallCtx {
+    pub(crate) plugin_slug: String,
+    pub(crate) http: HardenedHttpClient,
+    pub(crate) settings: serde_json::Value,
+    pub(crate) arena: HandleArena,
+    pub(crate) limits: StoreLimits,
 }
 
 /// Shared Wasmtime JIT engine with background 1Hz epoch ticker for wall-clock deadline enforcement.
@@ -85,17 +82,17 @@ impl WasmSandboxRuntime {
     }
 
     #[must_use]
-    pub fn engine(&self) -> &Engine {
+    pub(crate) fn engine(&self) -> &Engine {
         &self.engine
     }
 
-    pub fn compile_module(&self, wasm_bytes: &[u8]) -> DomainResult<Module> {
+    pub(crate) fn compile_module(&self, wasm_bytes: &[u8]) -> DomainResult<Module> {
         Module::new(&self.engine, wasm_bytes).map_err(|e| {
             DomainError::Validation(format!("invalid or unsupported WASM module: {e}"))
         })
     }
 
-    pub fn new_store(
+    pub(crate) fn new_store(
         &self,
         plugin_slug: String,
         http: HardenedHttpClient,

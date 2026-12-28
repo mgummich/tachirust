@@ -6,12 +6,12 @@ Thank you for contributing to **TachiRust**! Because TachiRust is a strict **cle
 
 ## 1. Mandatory Clean-Room Policy
 
-Before submitting issues, specifications, or pull requests, read [docs/CLEAN_ROOM_SPEC.md](docs/CLEAN_ROOM_SPEC.md).
+Before submitting issues, specifications, or pull requests, read [../docs/reference/clean-room-spec.md](../docs/reference/clean-room-spec.md).
 
 ### Rules for Code Contributors
 1. **No Upstream Source Code**: Do **not** copy, translate, adapt, or reference implementation source code (`.kt`, `.java`, SQL migrations, or internal logic) from `Suwayomi-Server`, `Tachidesk`, or other JVM manga servers.
 2. **Permitted References Only**:
-   - TachiRust's own specification ([docs/CLEAN_ROOM_SPEC.md](docs/CLEAN_ROOM_SPEC.md)) and architecture ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+   - TachiRust's own specification ([../docs/reference/clean-room-spec.md](../docs/reference/clean-room-spec.md)) and architecture ([../docs/explanation/architecture.md](../docs/explanation/architecture.md)).
    - Open public specifications: OPDS 1.2, OPDS-PSE v1.1/v1.2, ComicInfo.xml, RFC 9457, Aidoku `.aix` documented WASM ABI, public API documentation (e.g., MangaDex API v5 docs), and publicly documented wire schemas (`.tachibk` protobuf schema / black-box GraphQL SDL).
 3. **Specification Separation**: If you have previously studied internal source code of a competing server for a specific subsystem, contribute **only black-box functional requirements or tests** for that subsystem rather than implementation code.
 
@@ -28,20 +28,16 @@ Every crate in the workspace enforces strict compile-time guarantees:
 
 ---
 
-## 3. Development Workflow
+## 3. Quick Setup & Development Workflow (<= 3 Commands)
 
 ### Prerequisites
-- Rust `1.100+` (2024 edition)
+- Rust `1.100+` (2024 edition) and `make`
 
-### Local Checks Before Opening a PR
+### Setup & Full Local CI Gate
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --no-default-features -- -D warnings
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --no-default-features
-cargo test --workspace --all-features
-cargo clippy --manifest-path sdk/tachirust-plugin-sdk/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path sdk/tachirust-plugin-sdk/Cargo.toml
+make setup
+make check
+make docs-check
 ```
 
 ### Commit Style

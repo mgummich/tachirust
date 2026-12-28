@@ -11,19 +11,19 @@ use tachirust_domain::{MangaDetails, MangaSummary, PageRef, RemoteChapter};
 
 use crate::html_dom::HtmlElementSnap;
 
-pub const MAX_ARENA_HANDLES: usize = 4_096;
+pub(crate) const MAX_ARENA_HANDLES: usize = 4_096;
 
 #[derive(Debug, Clone)]
-pub struct PendingNetRequest {
-    pub method: String,
-    pub url: Option<String>,
-    pub headers: BTreeMap<String, String>,
-    pub body: Option<Vec<u8>>,
-    pub response_bytes: Option<Vec<u8>>,
+pub(crate) struct PendingNetRequest {
+    pub(crate) method: String,
+    pub(crate) url: Option<String>,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: Option<Vec<u8>>,
+    pub(crate) response_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
-pub enum HostObject {
+pub(crate) enum HostObject {
     Bytes(Vec<u8>),
     Str(String),
     Json(serde_json::Value),
@@ -45,18 +45,18 @@ pub enum HostObject {
 }
 
 #[derive(Default)]
-pub struct HandleArena {
+pub(crate) struct HandleArena {
     slab: Slab<HostObject>,
 }
 
 impl HandleArena {
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { slab: Slab::new() }
     }
 
     /// Inserts an object and returns a positive 1-based `rid`, or `-1` if the per-call cap is reached.
-    pub fn insert(&mut self, obj: HostObject) -> i32 {
+    pub(crate) fn insert(&mut self, obj: HostObject) -> i32 {
         if self.slab.len() >= MAX_ARENA_HANDLES {
             return -1;
         }
@@ -65,7 +65,7 @@ impl HandleArena {
     }
 
     #[must_use]
-    pub fn get(&self, rid: i32) -> Option<&HostObject> {
+    pub(crate) fn get(&self, rid: i32) -> Option<&HostObject> {
         if rid <= 0 {
             return None;
         }
@@ -73,7 +73,7 @@ impl HandleArena {
         self.slab.get(idx)
     }
 
-    pub fn get_mut(&mut self, rid: i32) -> Option<&mut HostObject> {
+    pub(crate) fn get_mut(&mut self, rid: i32) -> Option<&mut HostObject> {
         if rid <= 0 {
             return None;
         }
@@ -81,7 +81,7 @@ impl HandleArena {
         self.slab.get_mut(idx)
     }
 
-    pub fn remove(&mut self, rid: i32) -> Option<HostObject> {
+    pub(crate) fn remove(&mut self, rid: i32) -> Option<HostObject> {
         if rid <= 0 {
             return None;
         }

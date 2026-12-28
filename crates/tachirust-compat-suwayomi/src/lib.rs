@@ -25,8 +25,7 @@ use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 
-use tachirust_api::ApiError;
-use tachirust_api::rest::media_response;
+use tachirust_api::{ApiError, media_response};
 use tachirust_domain::{ChapterId, DomainError, MangaId};
 use tachirust_engine::AppEngine;
 

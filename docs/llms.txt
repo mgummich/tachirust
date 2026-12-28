@@ -1,0 +1,34 @@
+# TachiRust
+
+> A 100% safe-Rust (`#![forbid(unsafe_code)]`), JVM-free, clean-room self-hosted manga library, crash-atomic CBZ downloader, and OPDS-PSE streaming server.
+
+## Tutorials
+- [Getting Started](tutorials/getting-started.md): Build, configure, import local or remote manga, and stream pages via WebUI or OPDS-PSE in under 5 minutes.
+
+## How-To Guides
+- [Production Deployment](guides/deployment.md): Docker Compose, FlareSolverr anti-bot sidecar, hardened systemd service, Caddy/Nginx SSE & WebSocket proxy setup, Argon2id PHC hashes, and Prometheus metrics.
+- [Plugin & Source Authoring](guides/plugin-development.md): Write Declarative TOML/Madara scrapers, safe Rust `.wasm` plugins (`crates/tachirust-plugin-sdk`), Aidoku `.aix` packages, and plugin repository indexes.
+- [Troubleshooting](guides/troubleshooting.md): Diagnose `403` `allowed_hosts`/CSRF errors behind reverse proxies, Cloudflare challenges, WASM fuel/memory limits, and OPDS authentication.
+
+## Reference
+- [HTTP, SSE, OPDS & GraphQL API](reference/api.md): REST v1 (`/api/v1/*`, OpenAPI 3.1 at `/api/v1/openapi.json`, RFC 9457 errors, keyset cursor pagination), OPDS 1.2 + OPDS-PSE (`/api/opds/v1.2/*`), and optional Suwayomi GraphQL (`/api/graphql`).
+- [Configuration & CLI](reference/configuration.md): `config.toml` sections, `TACHIRUST_*` environment overrides, `--config` / `--healthcheck` flags, and `<data_dir>` filesystem layout.
+- [Clean-Room Specification](reference/clean-room-spec.md): Strict clean-room provenance rules, `< 25 MB` idle / `< 80 MB` peak RSS budgets, and `FR-01..FR-11` requirements.
+
+## Explanation & ADRs
+- [System Architecture](explanation/architecture.md): Acyclic 10-crate workspace DAG, split 1W/NR SQLite WAL pool, capability-free Wasmtime `Slab` arena sandbox, and crash-atomic file/CBZ protocol.
+- [ADR 0001 — Current Architecture](adr/0001-current-architecture.md): Rationale and trade-offs for Rust 2024, split SQLite WAL, Wasmtime `.wasm`/`.aix`, and Option C dual-layer API.
+- [ADR 0000 — Template](adr/0000-template.md): Standard Architecture Decision Record template.
+
+## Workspace Crates
+- `crates/tachirust-domain`: Pure entities, strongly-typed IDs, error taxonomy, and `MangaSource` trait (zero I/O).
+- `crates/tachirust-net`: `reqwest` + `rustls` client, DNS/IP SSRF guard, per-host rate limiter, persistent `0600` cookie jar, FlareSolverr bridge, magic-byte media validator.
+- `crates/tachirust-storage`: Split SQLite WAL pools, FTS5 search, keyset pagination, `ComicInfo.xml`, crash-atomic `.cbz` & `.epub`/`.pdf` readers, bounded LRU page cache.
+- `crates/tachirust-sources`: `SourceRegistry`, `LocalSource`, `MangaDexSource`, `DeclarativeSource` (TOML/Madara), and Wasmtime `.wasm` / Aidoku `.aix` drivers.
+- `crates/tachirust-backup`: Streaming Mihon `.tachibk` / `.proto.gz` exporter, 64 MiB-bounded monotonic importer, and snapshot rotation.
+- `crates/tachirust-trackers`: AniList, MyAnimeList, and MangaUpdates OAuth2 + PKCE connectors with resilient SQLite outbox sync.
+- `crates/tachirust-engine`: `AppEngine` orchestrating library, page/WebP transcoding pipeline, persistent download workers, scheduled updater, and `EventBus`.
+- `crates/tachirust-api`: Axum REST v1, SSE, OPDS 1.2 + OPDS-PSE, per-client sharded Argon2id auth, and embedded lightweight WebUI.
+- `crates/tachirust-compat-suwayomi`: Optional `/api/graphql` + WebSocket subscription + legacy media route compatibility adapter.
+- `crates/tachirust-server`: CLI/TOML/ENV config loader, tracing bootstrap, graceful shutdown, and `--healthcheck` probe.
+- `crates/tachirust-plugin-sdk`: Standalone zero-WASI guest SDK for compiling `wasm32-unknown-unknown` source plugins.

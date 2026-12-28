@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["crates/tachirust-plugin-sdk"]
 members = [
   "crates/tachirust-domain",
   "crates/tachirust-net",

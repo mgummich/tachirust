@@ -1,7 +1,7 @@
 # Rust / Cargo
 /target/
-sdk/**/target/
-sdk/**/Cargo.lock
+crates/tachirust-plugin-sdk/target/
+crates/tachirust-plugin-sdk/Cargo.lock
 **/*.rs.bk
 
 # Runtime data directories

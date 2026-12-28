@@ -11,13 +11,13 @@ use crate::cookies::PersistentCookieJar;
 use crate::ssrf::validate_url_target;
 
 #[derive(Debug, Clone)]
-pub struct ClearanceTokens {
-    pub cookie_header: String,
-    pub user_agent: Option<String>,
+pub(crate) struct ClearanceTokens {
+    pub(crate) cookie_header: String,
+    pub(crate) user_agent: Option<String>,
 }
 
 /// Optional FlareSolverr bridge storing solved Cloudflare clearance cookies per hostname.
-pub struct FlareSolverrBridge {
+pub(crate) struct FlareSolverrBridge {
     endpoint_url: String,
     client: reqwest::Client,
     jar: Arc<PersistentCookieJar>,
@@ -25,7 +25,7 @@ pub struct FlareSolverrBridge {
 }
 
 impl FlareSolverrBridge {
-    pub fn new(
+    pub(crate) fn new(
         endpoint_url: impl Into<String>,
         jar: Arc<PersistentCookieJar>,
         allow_private_ips: bool,
@@ -57,11 +57,15 @@ impl FlareSolverrBridge {
     }
 
     #[must_use]
-    pub fn get_clearance(&self, host: &str) -> Option<ClearanceTokens> {
+    pub(crate) fn get_clearance(&self, host: &str) -> Option<ClearanceTokens> {
         self.jar.get_clearance(host)
     }
 
-    pub async fn solve_get(&self, target_url: &str, host: Option<&str>) -> DomainResult<Vec<u8>> {
+    pub(crate) async fn solve_get(
+        &self,
+        target_url: &str,
+        host: Option<&str>,
+    ) -> DomainResult<Vec<u8>> {
         let req_body = FlareRequest {
             cmd: "request.get",
             url: target_url,
@@ -135,7 +139,7 @@ impl FlareSolverrBridge {
 }
 
 #[must_use]
-pub fn looks_like_anti_bot_challenge(
+pub(crate) fn looks_like_anti_bot_challenge(
     status_code: u16,
     server_hdr: Option<&str>,
     cf_mitigated: bool,

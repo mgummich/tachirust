@@ -26,20 +26,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy strict lints (minimal features)
-        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
-      - name: Clippy strict lints (all features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Run unit & integration tests (minimal features)
-        run: cargo test --workspace --no-default-features
-      - name: Run unit & integration tests (all features)
-        run: cargo test --workspace --all-features
-      - name: Lint & test guest plugin SDK
-        run: |
-          cargo clippy --manifest-path sdk/tachirust-plugin-sdk/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path sdk/tachirust-plugin-sdk/Cargo.toml
+      - name: Full format, clippy, and test gate (workspace + plugin SDK)
+        run: make check
+      - name: Verify doctests, runnable examples, and Markdown links
+        run: make docs-check
 
   security-and-licenses:
     name: Cargo Deny (Advisories & Licenses)
@@ -47,3 +37,5 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command-arguments: --config .github/deny.toml

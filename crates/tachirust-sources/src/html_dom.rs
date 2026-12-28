@@ -12,19 +12,19 @@ use url::Url;
 use tachirust_domain::{DomainError, DomainResult};
 
 #[derive(Debug, Clone, Serialize)]
-pub struct HtmlElementSnap {
-    pub text: String,
-    pub html: String,
-    pub outer_html: String,
-    pub attrs: BTreeMap<String, String>,
+pub(crate) struct HtmlElementSnap {
+    pub(crate) text: String,
+    pub(crate) html: String,
+    pub(crate) outer_html: String,
+    pub(crate) attrs: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub base_uri: Option<String>,
+    pub(crate) base_uri: Option<String>,
 }
 
 impl HtmlElementSnap {
     /// Extracts an attribute value, supporting `abs:<attr>` relative URL resolution against `base_uri`.
     #[must_use]
-    pub fn attr(&self, name: &str) -> Option<String> {
+    pub(crate) fn attr(&self, name: &str) -> Option<String> {
         if let Some(real_attr) = name.strip_prefix("abs:") {
             let raw = self.attrs.get(real_attr)?.trim();
             if raw.is_empty() {
@@ -39,12 +39,12 @@ impl HtmlElementSnap {
     }
 
     /// Runs a nested CSS selector query inside this element's HTML subtree.
-    pub fn select(&self, css: &str) -> DomainResult<Vec<Self>> {
+    pub(crate) fn select(&self, css: &str) -> DomainResult<Vec<Self>> {
         select_from_html_fragment(&self.outer_html, css, self.base_uri.as_deref())
     }
 }
 
-pub fn select_from_document(
+pub(crate) fn select_from_document(
     raw_html: &str,
     css: &str,
     base_uri: Option<&str>,
@@ -58,7 +58,7 @@ pub fn select_from_document(
         .collect())
 }
 
-pub fn select_from_html_fragment(
+pub(crate) fn select_from_html_fragment(
     fragment_html: &str,
     css: &str,
     base_uri: Option<&str>,
@@ -90,7 +90,7 @@ fn snapshot_element(el: ElementRef<'_>, base_uri: Option<&str>) -> HtmlElementSn
 }
 
 #[must_use]
-pub fn resolve_against_base(href: &str, base_uri: Option<&str>) -> String {
+pub(crate) fn resolve_against_base(href: &str, base_uri: Option<&str>) -> String {
     let trimmed = href.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return trimmed.to_owned();

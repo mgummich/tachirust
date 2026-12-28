@@ -56,7 +56,7 @@ impl IntoResponse for ApiError {
 }
 
 #[must_use]
-pub fn unauthorized_problem(detail: impl Into<String>) -> Response {
+pub(crate) fn unauthorized_problem(detail: impl Into<String>) -> Response {
     let body = ProblemDetails {
         problem_type: "about:blank",
         title: "Unauthorized",

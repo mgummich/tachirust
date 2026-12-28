@@ -173,21 +173,35 @@ impl Default for BackupsSection {
     }
 }
 
-pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
-    let mut args = std::env::args().skip(1);
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedCliArgs {
+    PrintHelp,
+    PrintVersion,
+    Run {
+        config_path: Option<PathBuf>,
+        healthcheck: bool,
+    },
+}
+
+fn parse_cli_args<I, S>(raw_args: I) -> DomainResult<ParsedCliArgs>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = raw_args.into_iter();
     let mut explicit_config_path: Option<PathBuf> = None;
-    let mut healthcheck_mode = false;
+    let mut healthcheck = false;
 
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => return Ok(CliAction::PrintHelp),
-            "-V" | "--version" => return Ok(CliAction::PrintVersion),
-            "--healthcheck" => healthcheck_mode = true,
+        match arg.as_ref() {
+            "-h" | "--help" => return Ok(ParsedCliArgs::PrintHelp),
+            "-V" | "--version" => return Ok(ParsedCliArgs::PrintVersion),
+            "--healthcheck" => healthcheck = true,
             "-c" | "--config" => {
                 let p = args.next().ok_or_else(|| {
                     DomainError::Validation("missing file path after --config".to_owned())
                 })?;
-                explicit_config_path = Some(PathBuf::from(p));
+                explicit_config_path = Some(PathBuf::from(p.as_ref()));
             }
             other => {
                 return Err(DomainError::Validation(format!(
@@ -196,6 +210,23 @@ pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
             }
         }
     }
+
+    Ok(ParsedCliArgs::Run {
+        config_path: explicit_config_path,
+        healthcheck,
+    })
+}
+
+pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
+    let (mut explicit_config_path, healthcheck_mode) =
+        match parse_cli_args(std::env::args().skip(1))? {
+            ParsedCliArgs::PrintHelp => return Ok(CliAction::PrintHelp),
+            ParsedCliArgs::PrintVersion => return Ok(CliAction::PrintVersion),
+            ParsedCliArgs::Run {
+                config_path,
+                healthcheck,
+            } => (config_path, healthcheck),
+        };
 
     if explicit_config_path.is_none()
         && let Ok(env_cfg) = std::env::var("TACHIRUST_CONFIG")
@@ -216,7 +247,7 @@ pub(crate) fn parse_cli_and_load_config() -> DomainResult<CliAction> {
         }
     };
 
-    apply_env_overrides(&mut cfg)?;
+    apply_env_overrides(&mut cfg, |key| std::env::var(key).ok())?;
     if healthcheck_mode {
         Ok(CliAction::Healthcheck(Box::new(cfg)))
     } else {
@@ -232,67 +263,118 @@ fn load_toml_file(path: &Path) -> DomainResult<AppConfig> {
         .map_err(|e| DomainError::Validation(format!("invalid TOML in '{}': {e}", path.display())))
 }
 
-fn apply_env_overrides(cfg: &mut AppConfig) -> DomainResult<()> {
-    if let Ok(v) = std::env::var("TACHIRUST_BIND_ADDR")
-        && !v.is_empty()
-    {
+fn apply_env_overrides<F>(cfg: &mut AppConfig, lookup: F) -> DomainResult<()>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(v) = lookup("TACHIRUST_BIND_ADDR").filter(|v| !v.is_empty()) {
         cfg.server.bind_addr = v;
     }
-    if let Ok(v) = std::env::var("TACHIRUST_DATA_DIR")
-        && !v.is_empty()
-    {
+    if let Some(v) = lookup("TACHIRUST_DATA_DIR").filter(|v| !v.is_empty()) {
         cfg.server.data_dir = v;
     }
-    if let Ok(v) = std::env::var("TACHIRUST_LOG_LEVEL")
-        && !v.is_empty()
-    {
+    if let Some(v) = lookup("TACHIRUST_LOG_LEVEL").filter(|v| !v.is_empty()) {
         cfg.server.log_level = v;
     }
-    if let Ok(v) = std::env::var("TACHIRUST_AUTH_USERNAME") {
+    if let Some(v) = lookup("TACHIRUST_AUTH_USERNAME") {
         cfg.auth.username = (!v.is_empty()).then_some(v);
     }
-    if let Ok(v) = std::env::var("TACHIRUST_AUTH_PASSWORD") {
+    if let Some(v) = lookup("TACHIRUST_AUTH_PASSWORD") {
         cfg.auth.password = (!v.is_empty()).then_some(v);
     }
-    if let Ok(v) = std::env::var("TACHIRUST_CONCURRENT_DOWNLOADS")
-        && !v.is_empty()
-    {
+    if let Some(v) = lookup("TACHIRUST_CONCURRENT_DOWNLOADS").filter(|v| !v.is_empty()) {
         cfg.downloads.concurrent_chapters = v.parse().map_err(|_| {
             DomainError::Validation(format!("invalid TACHIRUST_CONCURRENT_DOWNLOADS='{v}'"))
         })?;
     }
-    if let Ok(v) = std::env::var("TACHIRUST_MAX_DOWNLOADS_PER_SOURCE")
-        && !v.is_empty()
-    {
+    if let Some(v) = lookup("TACHIRUST_MAX_DOWNLOADS_PER_SOURCE").filter(|v| !v.is_empty()) {
         cfg.downloads.max_concurrent_per_source = v.parse().map_err(|_| {
             DomainError::Validation(format!("invalid TACHIRUST_MAX_DOWNLOADS_PER_SOURCE='{v}'"))
         })?;
     }
-    if let Ok(v) = std::env::var("TACHIRUST_ALLOW_PRIVATE_IPS")
-        && !v.is_empty()
-    {
+    if let Some(v) = lookup("TACHIRUST_ALLOW_PRIVATE_IPS").filter(|v| !v.is_empty()) {
         cfg.network.allow_private_ips = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
     }
-    if let Ok(v) = std::env::var("TACHIRUST_ENABLE_EMBEDDED_UI")
-        && !v.is_empty()
-    {
+    if let Some(v) = lookup("TACHIRUST_ENABLE_EMBEDDED_UI").filter(|v| !v.is_empty()) {
         cfg.server.enable_embedded_ui = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
     }
-    if let Ok(v) = std::env::var("TACHIRUST_ENABLE_SUWAYOMI_COMPAT")
-        && !v.is_empty()
-    {
+    if let Some(v) = lookup("TACHIRUST_ENABLE_SUWAYOMI_COMPAT").filter(|v| !v.is_empty()) {
         cfg.server.enable_suwayomi_compat = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
     }
-    if let Ok(v) = std::env::var("TACHIRUST_ALLOWED_HOSTS")
-        && !v.trim().is_empty()
-    {
+    if let Some(v) = lookup("TACHIRUST_ALLOWED_HOSTS").filter(|v| !v.trim().is_empty()) {
         cfg.server.allowed_hosts = v.split(',').map(|h| h.trim().to_owned()).collect();
     }
-    if let Ok(v) = std::env::var("TACHIRUST_FLARESOLVERR_URL") {
+    if let Some(v) = lookup("TACHIRUST_FLARESOLVERR_URL") {
         cfg.network.flaresolverr_url = (!v.trim().is_empty()).then_some(v);
     }
-    if let Ok(v) = std::env::var("TACHIRUST_PROXY_URL") {
+    if let Some(v) = lookup("TACHIRUST_PROXY_URL") {
         cfg.network.proxy_url = (!v.trim().is_empty()).then_some(v);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn cli_parses_flags_and_rejects_invalid_arguments() {
+        assert_eq!(
+            parse_cli_args(["--help"]).ok(),
+            Some(ParsedCliArgs::PrintHelp)
+        );
+        assert_eq!(
+            parse_cli_args(["-V"]).ok(),
+            Some(ParsedCliArgs::PrintVersion)
+        );
+        assert_eq!(
+            parse_cli_args(["--healthcheck", "--config", "/etc/tachirust.toml"]).ok(),
+            Some(ParsedCliArgs::Run {
+                config_path: Some(PathBuf::from("/etc/tachirust.toml")),
+                healthcheck: true,
+            })
+        );
+        assert!(parse_cli_args(["--config"]).is_err());
+        assert!(parse_cli_args(["--unknown-flag"]).is_err());
+    }
+
+    #[test]
+    fn toml_and_env_overrides_merge_in_expected_precedence() {
+        let toml_src = r#"
+            [server]
+            bind_addr = "127.0.0.1:9000"
+            [downloads]
+            concurrent_chapters = 4
+        "#;
+        let parsed = toml::from_str::<AppConfig>(toml_src);
+        assert!(parsed.is_ok());
+        let Ok(mut cfg) = parsed else { return };
+
+        let env_map = HashMap::from([
+            ("TACHIRUST_BIND_ADDR", "0.0.0.0:4567".to_owned()),
+            (
+                "TACHIRUST_ALLOWED_HOSTS",
+                "manga.example.com, read.example.org".to_owned(),
+            ),
+            ("TACHIRUST_MAX_DOWNLOADS_PER_SOURCE", "2".to_owned()),
+            ("TACHIRUST_PROXY_URL", "socks5://127.0.0.1:1080".to_owned()),
+        ]);
+        assert!(apply_env_overrides(&mut cfg, |k| env_map.get(k).cloned()).is_ok());
+        assert_eq!(cfg.server.bind_addr, "0.0.0.0:4567");
+        assert_eq!(cfg.downloads.concurrent_chapters, 4);
+        assert_eq!(cfg.downloads.max_concurrent_per_source, 2);
+        assert_eq!(
+            cfg.server.allowed_hosts,
+            vec!["manga.example.com", "read.example.org"]
+        );
+        assert_eq!(
+            cfg.network.proxy_url.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+
+        let bad_env =
+            HashMap::from([("TACHIRUST_CONCURRENT_DOWNLOADS", "not-a-number".to_owned())]);
+        assert!(apply_env_overrides(&mut cfg, |k| bad_env.get(k).cloned()).is_err());
+    }
 }

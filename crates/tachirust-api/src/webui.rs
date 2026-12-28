@@ -15,7 +15,7 @@ const FAVICON_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0
   <text x=\"32\" y=\"42\" font-family=\"sans-serif\" font-size=\"28\" font-weight=\"800\" \
   text-anchor=\"middle\" fill=\"#ffffff\">TR</text></svg>";
 
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<ApiState> {
     Router::new()
         .route("/", get(serve_index))
         .route("/assets/style.css", get(serve_css))

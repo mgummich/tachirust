@@ -28,7 +28,7 @@ use tachirust_domain::{DomainError, DomainResult, unix_timestamp_secs_u64 as uni
 
 use crate::ApiState;
 
-pub const SESSION_COOKIE_NAME: &str = "tachirust_session";
+pub(crate) const SESSION_COOKIE_NAME: &str = "tachirust_session";
 const DEFAULT_SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 const BASIC_CACHE_TTL: Duration = Duration::from_secs(900);
 const FAILED_LOGIN_DELAY: Duration = Duration::from_millis(500);
@@ -382,7 +382,7 @@ impl BasicAuthCredentials {
 /// - A foreign `Origin` means a page of another site is calling us (CSRF).
 /// - Without a password, an unknown public `Host` means an attacker's domain was pointed at this
 ///   server's address (DNS rebinding). With a password, that domain has no credentials to send.
-pub async fn reject_foreign_sites(
+pub(crate) async fn reject_foreign_sites(
     State(state): State<ApiState>,
     req: Request<axum::body::Body>,
     next: Next,
@@ -442,7 +442,7 @@ fn is_private_host_name(name: &str) -> bool {
             .any(|suffix| name.ends_with(suffix))
 }
 
-pub async fn require_basic_auth(
+pub(crate) async fn require_basic_auth(
     State(state): State<ApiState>,
     req: Request<axum::body::Body>,
     next: Next,
@@ -505,7 +505,7 @@ pub async fn require_basic_auth(
 }
 
 #[must_use]
-pub fn extract_session_cookie(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_session_cookie(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in raw.split(';') {
         if let Some((k, v)) = part.trim().split_once('=')

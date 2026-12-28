@@ -1,11 +1,11 @@
 //! Hardened outbound networking (`rustls`, SSRF DNS/IP guard, per-host token bucket,
 //! FlareSolverr anti-bot challenge hook, and media header validation).
 
-pub mod cookies;
-pub mod flaresolverr;
+mod cookies;
+mod flaresolverr;
 pub mod media;
-pub mod ratelimit;
-pub mod ssrf;
+mod ratelimit;
+mod ssrf;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -59,7 +59,6 @@ impl Default for NetworkConfig {
 #[derive(Clone)]
 pub struct HardenedHttpClient {
     client: reqwest::Client,
-    cookie_jar: Arc<PersistentCookieJar>,
     limiter: Arc<HostRateLimiter>,
     allow_private_ips: bool,
     flaresolverr: Option<Arc<FlareSolverrBridge>>,
@@ -122,16 +121,10 @@ impl HardenedHttpClient {
 
         Ok(Self {
             client,
-            cookie_jar,
             limiter: Arc::new(HostRateLimiter::new(cfg.min_host_interval)),
             allow_private_ips: allow_private,
             flaresolverr,
         })
-    }
-
-    #[must_use]
-    pub fn cookie_jar(&self) -> &Arc<PersistentCookieJar> {
-        &self.cookie_jar
     }
 
     async fn prepare_url(&self, raw_url: &str) -> DomainResult<url::Url> {

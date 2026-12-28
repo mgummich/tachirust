@@ -1,8 +1,8 @@
 //! Core application engine coordinating storage, sources, page streaming, downloads, and events.
 
-pub mod plugins;
-pub mod transcode;
-pub mod updater;
+mod plugins;
+mod transcode;
+mod updater;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;

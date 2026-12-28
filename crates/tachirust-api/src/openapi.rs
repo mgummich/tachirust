@@ -3,12 +3,12 @@
 use axum::Json;
 use serde_json::{Map, Value, json};
 
-pub async fn get_openapi_json() -> Json<Value> {
+pub(crate) async fn get_openapi_json() -> Json<Value> {
     Json(build_openapi_spec())
 }
 
 #[must_use]
-pub fn build_openapi_spec() -> Value {
+fn build_openapi_spec() -> Value {
     let mut paths = Map::new();
     for group in [system_and_source_paths(), library_and_ops_paths()] {
         if let Value::Object(map) = group {

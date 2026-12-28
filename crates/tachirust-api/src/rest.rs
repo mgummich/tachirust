@@ -28,7 +28,7 @@ use crate::{ApiError, ApiState};
 
 const MIB: usize = 1024 * 1024;
 
-pub fn router() -> Router<ApiState> {
+pub(crate) fn router() -> Router<ApiState> {
     Router::new()
         .route("/health", get(get_health))
         .route("/health/live", get(get_liveness))

@@ -19,7 +19,7 @@ impl fmt::Display for SsrfDnsError {
 impl StdError for SsrfDnsError {}
 
 /// Validates URL scheme (`http`/`https`) and immediately rejects literal private/loopback hosts.
-pub fn validate_url_target(url: &Url, allow_private_ips: bool) -> DomainResult<()> {
+pub(crate) fn validate_url_target(url: &Url, allow_private_ips: bool) -> DomainResult<()> {
     match url.scheme() {
         "http" | "https" => {}
         other => {
@@ -68,7 +68,7 @@ pub fn validate_url_target(url: &Url, allow_private_ips: bool) -> DomainResult<(
 
 /// Returns `true` if `ip` belongs to loopback, private, link-local, CGNAT, multicast, or unspecified space.
 #[must_use]
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => {
@@ -115,13 +115,13 @@ const fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 /// Custom `reqwest` DNS resolver that checks every resolved `SocketAddr` to defeat DNS-rebinding SSRF.
-pub struct HardenedDnsResolver {
+pub(crate) struct HardenedDnsResolver {
     allow_private_ips: bool,
 }
 
 impl HardenedDnsResolver {
     #[must_use]
-    pub const fn new(allow_private_ips: bool) -> Self {
+    pub(crate) const fn new(allow_private_ips: bool) -> Self {
         Self { allow_private_ips }
     }
 }

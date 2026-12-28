@@ -7,14 +7,14 @@ TachiRust compiles into a single self-contained binary (**~15 MB** stripped) req
 ## 1. Docker Compose
 
 ```sh
-docker compose up -d
+docker compose -f examples/docker-compose.yml up -d
 ```
 
 To enable automatic Cloudflare 403/503 challenge solving with the optional FlareSolverr sidecar:
 
 ```sh
 TACHIRUST_FLARESOLVERR_URL="http://flaresolverr:8191/v1" \
-docker compose --profile flaresolverr up -d
+docker compose -f examples/docker-compose.yml --profile flaresolverr up -d
 ```
 
 ---
@@ -22,9 +22,9 @@ docker compose --profile flaresolverr up -d
 ## 2. Hardened Linux `systemd` Service
 
 1. Copy the release binary to `/usr/local/bin/tachirust` (`chmod 0755`).
-2. Install the unit file from [`deploy/tachirust.service`](../deploy/tachirust.service):
+2. Install the unit file from [`examples/systemd/tachirust.service`](../../examples/systemd/tachirust.service):
    ```sh
-   sudo cp deploy/tachirust.service /etc/systemd/system/tachirust.service
+   sudo cp examples/systemd/tachirust.service /etc/systemd/system/tachirust.service
    sudo systemctl daemon-reload
    sudo systemctl enable --now tachirust
    ```

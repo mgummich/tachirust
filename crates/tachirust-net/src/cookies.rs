@@ -21,14 +21,14 @@ use crate::flaresolverr::ClearanceTokens;
 const MAX_STORED_COOKIES: usize = 2_048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoredCookie {
-    pub name: String,
-    pub value: String,
-    pub domain: String,
-    pub host_only: bool,
-    pub path: String,
-    pub secure: bool,
-    pub expires_at: Option<u64>,
+struct StoredCookie {
+    name: String,
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+    expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,14 +45,14 @@ struct PersistedClearance {
     user_agent: Option<String>,
 }
 
-pub struct PersistentCookieJar {
+pub(crate) struct PersistentCookieJar {
     backing_path: Option<PathBuf>,
     state: RwLock<JarSnapshot>,
 }
 
 impl PersistentCookieJar {
     #[must_use]
-    pub fn new(backing_path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(backing_path: Option<PathBuf>) -> Self {
         let mut snapshot = backing_path
             .as_deref()
             .and_then(load_snapshot_from_disk)
@@ -68,7 +68,7 @@ impl PersistentCookieJar {
     }
 
     #[must_use]
-    pub fn get_clearance(&self, host: &str) -> Option<ClearanceTokens> {
+    pub(crate) fn get_clearance(&self, host: &str) -> Option<ClearanceTokens> {
         let key = host.trim().to_ascii_lowercase();
         self.state.read().ok().and_then(|g| {
             g.clearances.get(&key).map(|c| ClearanceTokens {
@@ -78,7 +78,12 @@ impl PersistentCookieJar {
         })
     }
 
-    pub fn set_clearance(&self, host: &str, tokens: ClearanceTokens, pairs: &[(String, String)]) {
+    pub(crate) fn set_clearance(
+        &self,
+        host: &str,
+        tokens: ClearanceTokens,
+        pairs: &[(String, String)],
+    ) {
         let key = host.trim().trim_start_matches('.').to_ascii_lowercase();
         if key.is_empty() || !is_registrable_cookie_domain(&key, "") {
             return;
