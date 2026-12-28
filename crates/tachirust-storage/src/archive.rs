@@ -71,8 +71,9 @@ impl ArchiveManager {
     ) -> String {
         let src = sanitize_filename(source_slug);
         let manga = sanitize_filename(manga_title);
-        let ch = sanitize_filename(&format!("{chapter_title}__{chapter_id}"));
-        format!("{src}/{manga}/{ch}.cbz")
+        // The id goes after truncation: it keeps equal or long titles from sharing one file.
+        let ch = sanitize_filename(chapter_title);
+        format!("{src}/{manga}/{ch}__{chapter_id}.cbz")
     }
 
     /// Resolves a stored relative archive path strictly inside `downloads_dir` (preventing traversal).
@@ -212,13 +213,13 @@ pub async fn read_cbz_comic_info(cbz_path: PathBuf) -> DomainResult<Option<Comic
         let mut xml_entry_name = None;
         for i in 0..archive.len() {
             if let Ok(entry) = archive.by_index(i)
-                && entry
-                    .name()
+                && let Ok(name) = entry.name()
+                && name
                     .rsplit('/')
                     .next()
                     .is_some_and(|base| base.eq_ignore_ascii_case("ComicInfo.xml"))
             {
-                xml_entry_name = Some(entry.name().to_owned());
+                xml_entry_name = Some(name.into_owned());
                 break;
             }
         }
@@ -302,9 +303,10 @@ fn sorted_image_entries(archive: &mut ZipArchive<File>) -> Vec<String> {
             if entry.is_dir() {
                 continue;
             }
-            let name = entry.name();
-            if is_valid_archive_image_name(name) {
-                names.push(name.to_owned());
+            if let Ok(name) = entry.name()
+                && is_valid_archive_image_name(&name)
+            {
+                names.push(name.into_owned());
             }
         }
     }
@@ -345,7 +347,12 @@ pub fn sanitize_filename(raw: &str) -> String {
     if trimmed.is_empty() {
         return "unnamed".to_owned();
     }
-    trimmed.chars().take(120).collect()
+    // Filesystems cap names at 255 bytes; 200 leaves room for the id and extension.
+    let mut end = trimmed.len().min(200);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_owned()
 }
 
 /// Human natural sort comparison (`"2.jpg" < "10.jpg"`).
@@ -417,6 +424,13 @@ mod tests {
         assert!(!escaped.starts_with('.'));
         assert!(!escaped.contains('/'));
         assert_eq!(sanitize_filename("..."), "unnamed");
+
+        for long in ["A".repeat(300), "\u{6f2b}".repeat(300)] {
+            let one = ArchiveManager::build_relative_cbz_path("s", &long, &long, 1);
+            let two = ArchiveManager::build_relative_cbz_path("s", &long, &long, 2);
+            assert_ne!(one, two, "long titles must keep the chapter id");
+            assert!(one.split('/').all(|part| part.len() <= 255));
+        }
         assert_eq!(sanitize_filename("One: Piece?"), "One_ Piece_");
     }
 

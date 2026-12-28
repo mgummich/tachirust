@@ -1,12 +1,13 @@
 //! Scheduled & manual library updater with smart skip policies and auto-download triggers.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tracing::warn;
 
 use tachirust_domain::{
-    Category, CategoryId, ChapterId, DomainEvent, DomainResult, Manga, MangaFilter,
+    Category, CategoryId, ChapterId, DomainError, DomainEvent, DomainResult, Manga, MangaFilter,
     PublicationStatus, UpdateStrategy, UpdaterStatus,
 };
 
@@ -63,7 +64,7 @@ impl AppEngine {
     /// Refreshes eligible library mangas (globally or for a single category), applying skip rules
     /// and auto-downloading newly discovered chapters when configured.
     pub async fn run_library_update(
-        &self,
+        self: &Arc<Self>,
         category_id: Option<CategoryId>,
     ) -> DomainResult<UpdaterStatus> {
         {
@@ -77,6 +78,36 @@ impl AppEngine {
             guard.new_chapters_found = 0;
         }
 
+        // Own task: a caller that goes away (closed browser tab) must not stop the run half-way
+        // and leave `running` set forever.
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = engine.update_eligible_mangas(category_id).await;
+            let mut guard = engine.updater_state.lock().await;
+            guard.running = false;
+            if let Ok((refreshed_mangas, new_chapters)) = result {
+                guard.last_finished_at = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64,
+                );
+                engine.emit(DomainEvent::UpdaterCompleted {
+                    refreshed_mangas,
+                    new_chapters,
+                });
+            }
+            result.map(|_| guard.to_status())
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("library update task failed: {e}")))?
+    }
+
+    /// Returns how many mangas were processed and how many new chapters they had.
+    async fn update_eligible_mangas(
+        &self,
+        category_id: Option<CategoryId>,
+    ) -> DomainResult<(usize, usize)> {
         let categories = self.db.list_categories().await?;
         let cat_map: HashMap<CategoryId, Category> =
             categories.into_iter().map(|c| (c.id, c)).collect();
@@ -106,7 +137,11 @@ impl AppEngine {
 
         let mut total_new_chapters = 0_usize;
 
+        let mut processed = 0_usize;
         for (idx, manga) in eligible.into_iter().enumerate() {
+            if self.is_shutting_down() {
+                break;
+            }
             let prev_ids: HashSet<ChapterId> = self
                 .db
                 .list_chapters(manga.id)
@@ -150,6 +185,7 @@ impl AppEngine {
             }
 
             let done = idx + 1;
+            processed = done;
             {
                 let mut guard = self.updater_state.lock().await;
                 guard.completed = done;
@@ -163,24 +199,7 @@ impl AppEngine {
             });
         }
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
-        let final_status = {
-            let mut guard = self.updater_state.lock().await;
-            guard.running = false;
-            guard.last_finished_at = Some(now);
-            guard.to_status()
-        };
-
-        self.emit(DomainEvent::UpdaterCompleted {
-            refreshed_mangas: total,
-            new_chapters: total_new_chapters,
-        });
-
-        Ok(final_status)
+        Ok((processed, total_new_chapters))
     }
 }
 

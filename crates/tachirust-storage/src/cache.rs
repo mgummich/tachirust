@@ -78,6 +78,10 @@ impl DiskPageCache {
             .await
             .map_err(|e| DomainError::Storage(format!("cache entry read failed: {e}")))?
         {
+            // Only evict files written by `put`; user-uploaded `custom_*` covers share this folder.
+            if !entry.file_name().to_string_lossy().contains(".img") {
+                continue;
+            }
             if let Ok(meta) = entry.metadata().await
                 && meta.is_file()
             {
@@ -107,5 +111,29 @@ impl DiskPageCache {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quota_evicts_cached_files_but_keeps_custom_covers() {
+        let dir = tempfile::tempdir().ok();
+        assert!(dir.is_some());
+        let Some(dir) = dir else { return };
+        let root = dir.path().to_path_buf();
+        let custom = root.join("custom_1.png");
+        let cached = root.join("abc.img");
+        for path in [&custom, &cached] {
+            assert!(tokio::fs::write(path, vec![0_u8; 1024]).await.is_ok());
+        }
+        let cache = DiskPageCache::new(root, 0).await;
+        assert!(cache.is_ok());
+        let Ok(cache) = cache else { return };
+        assert!(cache.enforce_quota().await.is_ok());
+        assert!(custom.exists());
+        assert!(!cached.exists());
     }
 }

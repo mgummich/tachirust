@@ -125,7 +125,8 @@ async fn run() -> DomainResult<()> {
                 interval_secs: cfg.backups.interval_secs,
                 max_retained: cfg.backups.max_retained,
             },
-            max_concurrent_transcodes: 2,
+            // One decoded page may take 128 MiB.
+            max_concurrent_transcodes: 1,
         },
         registry,
         http,
@@ -138,6 +139,7 @@ async fn run() -> DomainResult<()> {
         basic_auth,
         cfg.server.enable_embedded_ui,
         compat_routes,
+        &cfg.server.allowed_hosts,
     );
     let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
         DomainError::Network(format!("failed binding TCP listener on {bind_addr}: {e}"))
@@ -154,8 +156,12 @@ async fn run() -> DomainResult<()> {
         "TachiRust server listening"
     );
 
+    let stopping = Arc::clone(&engine);
     let serve_res = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            stopping.begin_shutdown();
+        })
         .await;
 
     info!("shutting down workers and flushing SQLite WAL...");

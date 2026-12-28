@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,8 @@ use tachirust_domain::{
 
 use crate::auth::{SESSION_COOKIE_NAME, extract_session_cookie};
 use crate::{ApiError, ApiState};
+
+const MIB: usize = 1024 * 1024;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
@@ -48,7 +50,11 @@ pub fn router() -> Router<ApiState> {
                 .delete(remove_plugin_repo),
         )
         .route("/plugins/catalog", get(get_plugin_catalog))
-        .route("/plugins/install", post(install_plugin))
+        .route(
+            "/plugins/install",
+            // 16 MiB package, sent as base64
+            post(install_plugin).layer(DefaultBodyLimit::max(24 * MIB)),
+        )
         .route("/plugins/declarative", post(install_declarative_plugin))
         .route("/plugins/{slug}", delete(uninstall_plugin))
         .route("/mangas", get(list_mangas))
@@ -58,7 +64,8 @@ pub fn router() -> Router<ApiState> {
             "/mangas/{id}/cover",
             get(get_manga_cover)
                 .put(upload_custom_manga_cover)
-                .delete(reset_custom_manga_cover),
+                .delete(reset_custom_manga_cover)
+                .layer(DefaultBodyLimit::max(16 * MIB)),
         )
         .route("/mangas/{id}/categories", put(set_manga_categories))
         .route("/mangas/{id}/chapters", get(list_chapters))
@@ -97,7 +104,10 @@ pub fn router() -> Router<ApiState> {
         .route("/updater/run", post(run_updater))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/backups/export", get(export_backup))
-        .route("/backups/import", post(import_backup))
+        .route(
+            "/backups/import",
+            post(import_backup).layer(DefaultBodyLimit::max(64 * MIB)),
+        )
         .route("/backups/{filename}", get(download_backup_snapshot))
         .route("/trackers", get(list_trackers))
         .route("/trackers/sync", post(sync_trackers))
@@ -116,7 +126,13 @@ async fn sse_events(
     State(state): State<ApiState>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let rx = state.engine.subscribe_events();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
+    let mut shutdown = state.engine.shutdown_receiver();
+    // Graceful shutdown waits for open responses, and this one would never end by itself.
+    let stopped = async move {
+        let _ = shutdown.wait_for(|stop| *stop).await;
+    };
+    let events = BroadcastStream::new(rx).take_until(Box::pin(stopped));
+    let stream = events.filter_map(|msg| async move {
         let ev = msg.ok()?;
         let name = ev.event_name();
         let json = serde_json::to_string(&ev).ok()?;
@@ -521,11 +537,6 @@ async fn upload_custom_manga_cover(
     Path(id): Path<i64>,
     body: Bytes,
 ) -> Result<Json<Manga>, ApiError> {
-    if body.len() > 16 * 1024 * 1024 {
-        return Err(ApiError(DomainError::Validation(
-            "custom cover exceeds 16 MiB limit".to_owned(),
-        )));
-    }
     Ok(Json(
         state
             .engine
@@ -816,6 +827,7 @@ async fn auth_login(
 
     let (token, expires_at) = creds
         .login_and_issue_token(&body.username, &body.password)
+        .await
         .map_err(|_| ApiError(DomainError::SsrfBlocked("invalid credentials".to_owned())))?;
 
     let cookie =

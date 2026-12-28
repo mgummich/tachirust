@@ -16,7 +16,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 authors = ["Moreno Gummich <github@tacolove.de>"]
 repository = "https://github.com/moreno/tachirust"
@@ -39,7 +39,7 @@ tachirust-sources = { path = "crates/tachirust-sources" }
 tachirust-backup = { path = "crates/tachirust-backup" }
 tachirust-trackers = { path = "crates/tachirust-trackers" }
 tachirust-engine = { path = "crates/tachirust-engine" }
-tachirust-api = { path = "crates/tachirust-api" }
+tachirust-api = { path = "crates/tachirust-api", default-features = false }
 tachirust-compat-suwayomi = { path = "crates/tachirust-compat-suwayomi" }
 
 argon2 = { version = "0.5", features = ["std"] }
@@ -61,7 +61,7 @@ image = { version = "0.25", default-features = false, features = [
   "bmp",
 ] }
 prost = "0.13"
-quick-xml = { version = "0.37", features = ["serialize"] }
+quick-xml = { version = "0.43", features = ["serialize"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "rustls-tls",
@@ -71,12 +71,12 @@ reqwest = { version = "0.12", default-features = false, features = [
   "cookies",
   "stream",
 ] }
-scraper = "0.22"
+scraper = "0.29"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 slab = "0.4"
-sqlx = { version = "0.8", default-features = false, features = [
+sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio",
   "sqlite",
   "macros",
@@ -101,14 +101,14 @@ tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"]
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"
-wasmtime = { version = "29.0", default-features = false, features = [
+wasmtime = { version = "36.0.25", default-features = false, features = [
   "async",
   "cranelift",
   "runtime",
   "std",
 ] }
 wat = "1.225"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = true

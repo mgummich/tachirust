@@ -7,6 +7,8 @@ data_dir = "./data"
 log_level = "info"
 enable_embedded_ui = true
 enable_suwayomi_compat = true
+# Public host names allowed when [auth] is off, e.g. behind a reverse proxy with its own login:
+# allowed_hosts = ["manga.example.com"]
 
 [auth]
 # Uncomment to require HTTP Basic Auth across REST, SSE, and OPDS endpoints:

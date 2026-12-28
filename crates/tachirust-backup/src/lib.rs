@@ -14,15 +14,16 @@ use flate2::write::GzEncoder;
 use prost::Message;
 
 use tachirust_domain::{
-    BackupFileInfo, BackupImportReport, CategoryId, ContentRating, CreateCategory, DomainError,
-    DomainResult, DriverKind, MangaDetails, MangaFilter, MangaPatch, PublicationStatus,
-    SourceDescriptor, SourceNumericId, UnmappedBackupSource, UpdateStrategy, UpsertMangaTrack,
+    BackupFileInfo, BackupImportReport, CategoryId, CategoryPatch, ContentRating, CreateCategory,
+    DomainError, DomainResult, DriverKind, MangaDetails, MangaFilter, MangaPatch,
+    PublicationStatus, SourceDescriptor, SourceNumericId, UnmappedBackupSource, UpdateStrategy,
+    UpsertMangaTrack,
 };
 use tachirust_storage::{SqliteStorage, sanitize_filename};
 
 use crate::proto::{
-    ProtoBackup, ProtoBackupCategory, ProtoBackupChapter, ProtoBackupManga, ProtoBackupSource,
-    ProtoBackupTracking,
+    ProtoBackup, ProtoBackupCategory, ProtoBackupChapter, ProtoBackupHistory, ProtoBackupManga,
+    ProtoBackupSource, ProtoBackupTracking,
 };
 
 /// Upper bound on uncompressed protobuf backup size (64 MiB) to defeat gzip decompression bombs.
@@ -70,6 +71,9 @@ impl BackupManager {
                 name: cat.name.clone(),
                 order: Some(order_val),
                 flags: Some(0),
+                is_default: Some(cat.is_default),
+                include_update: Some(cat.include_update),
+                auto_download: Some(cat.auto_download),
             });
         }
 
@@ -86,6 +90,16 @@ impl BackupManager {
             let chapters = db.list_chapters(m.id).await?;
             let tracks = db.list_manga_tracks(m.id).await?;
 
+            let history: Vec<ProtoBackupHistory> = chapters
+                .iter()
+                .filter_map(|c| {
+                    Some(ProtoBackupHistory {
+                        url: c.source_key.clone(),
+                        last_read: c.last_read_at?.saturating_mul(1000),
+                        read_duration: None,
+                    })
+                })
+                .collect();
             let proto_chapters: Vec<ProtoBackupChapter> = chapters
                 .into_iter()
                 .map(|c| ProtoBackupChapter {
@@ -147,7 +161,7 @@ impl BackupManager {
                 favorite: Some(m.in_library),
                 chapter_flags: Some(i32::try_from(m.chapter_flags).unwrap_or(0)),
                 viewer_flags: Some(i32::try_from(m.reader_flags).unwrap_or(0)),
-                history: Vec::new(),
+                history,
                 update_strategy: Some(m.update_strategy as i32),
             });
         }
@@ -266,6 +280,7 @@ impl BackupManager {
     }
 
     /// Stream-decompresses and imports a `.tachibk` / `.proto.gz` backup monotonically.
+    /// Runs in one transaction: an error leaves the library exactly as it was.
     pub async fn import_bytes(
         &self,
         db: &SqliteStorage,
@@ -291,6 +306,8 @@ impl BackupManager {
 
         let mut backup_order_to_cat_id: HashMap<i64, CategoryId> = HashMap::new();
         let mut categories_restored = 0_usize;
+        let mut default_categories = Vec::new();
+        let mut tx = db.begin_write().await?;
 
         for (idx, bcat) in decoded.backup_categories.iter().enumerate() {
             let key = bcat.name.trim().to_ascii_lowercase();
@@ -300,14 +317,17 @@ impl BackupManager {
             let cid = if let Some(&existing_id) = cat_by_name.get(&key) {
                 existing_id
             } else {
-                let created = db
+                let created = tx
                     .create_category(&CreateCategory {
                         name: bcat.name.trim().to_owned(),
                         is_default: false,
-                        include_update: true,
-                        auto_download: false,
+                        include_update: bcat.include_update.unwrap_or(true),
+                        auto_download: bcat.auto_download.unwrap_or(false),
                     })
                     .await?;
+                if bcat.is_default == Some(true) {
+                    default_categories.push(created.id);
+                }
                 cat_by_name.insert(key, created.id);
                 categories_restored += 1;
                 created.id
@@ -329,7 +349,7 @@ impl BackupManager {
                 .get(&bm.source)
                 .cloned()
                 .unwrap_or_else(|| format!("Source {}", bm.source));
-            let (slug, is_mapped) = db
+            let (slug, is_mapped) = tx
                 .resolve_or_create_backup_source(num_id, &src_name)
                 .await?;
             if !is_mapped {
@@ -363,26 +383,25 @@ impl BackupManager {
             };
 
             let in_lib = bm.favorite.unwrap_or(true);
-            let manga = db.upsert_manga(&temp_desc, &details, in_lib).await?;
+            let manga = tx.upsert_manga(&temp_desc, &details, in_lib).await?;
             mangas_restored += 1;
 
             if bm.update_strategy.is_some()
                 || bm.viewer_flags.is_some()
                 || bm.chapter_flags.is_some()
             {
-                let _ = db
-                    .patch_manga(
-                        manga.id,
-                        &MangaPatch {
-                            in_library: None,
-                            update_strategy: bm
-                                .update_strategy
-                                .map(|u| UpdateStrategy::from_i64(i64::from(u))),
-                            reader_flags: bm.viewer_flags.map(i64::from),
-                            chapter_flags: bm.chapter_flags.map(i64::from),
-                        },
-                    )
-                    .await;
+                tx.patch_manga(
+                    manga.id,
+                    &MangaPatch {
+                        in_library: None,
+                        update_strategy: bm
+                            .update_strategy
+                            .map(|u| UpdateStrategy::from_i64(i64::from(u))),
+                        reader_flags: bm.viewer_flags.map(i64::from),
+                        chapter_flags: bm.chapter_flags.map(i64::from),
+                    },
+                )
+                .await?;
             }
 
             if !bm.categories.is_empty() {
@@ -394,15 +413,20 @@ impl BackupManager {
                         target_cats.push(cid);
                     }
                 }
-                let _ = db.set_manga_categories(manga.id, &target_cats).await;
+                tx.set_manga_categories(manga.id, &target_cats).await?;
             }
 
+            let to_secs = |ts: i64| if ts > 10_000_000_000 { ts / 1000 } else { ts };
+            let last_read: HashMap<&str, i64> = bm
+                .history
+                .iter()
+                .filter(|h| h.last_read > 0)
+                .map(|h| (h.url.as_str(), to_secs(h.last_read)))
+                .collect();
             for (idx, bch) in bm.chapters.iter().enumerate() {
                 let last_page = u32::try_from(bch.last_page_read.unwrap_or(0).max(0)).unwrap_or(0);
-                let uploaded_secs = bch
-                    .date_upload
-                    .map(|ms| if ms > 10_000_000_000 { ms / 1000 } else { ms });
-                db.merge_backup_chapter(
+                let uploaded_secs = bch.date_upload.map(to_secs);
+                tx.merge_backup_chapter(
                     manga.id,
                     &bch.url,
                     &bch.name,
@@ -413,6 +437,7 @@ impl BackupManager {
                     bch.read.unwrap_or(false),
                     bch.bookmark.unwrap_or(false),
                     last_page,
+                    last_read.get(bch.url.as_str()).copied(),
                 )
                 .await?;
                 chapters_merged += 1;
@@ -430,7 +455,7 @@ impl BackupManager {
                 if remote_num <= 0 {
                     continue;
                 }
-                let _ = db
+                let _ = tx
                     .upsert_manga_track(
                         manga.id,
                         &UpsertMangaTrack {
@@ -449,6 +474,19 @@ impl BackupManager {
                 tracks_restored += 1;
             }
         }
+
+        // Set last: a default category would otherwise catch every restored manga.
+        for id in default_categories {
+            tx.patch_category(
+                id,
+                &CategoryPatch {
+                    is_default: Some(true),
+                    ..CategoryPatch::default()
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
 
         let unmapped_sources = unmapped_counts
             .into_iter()
@@ -674,6 +712,11 @@ mod tests {
             .await
             .unwrap_or_default();
         assert_eq!(restored_chs[0].last_page_read, 12);
+        let original_chs = db1.list_chapters(manga.id).await.unwrap_or_default();
+        assert!(original_chs[0].last_read_at.is_some());
+        assert_eq!(restored_chs[0].last_read_at, original_chs[0].last_read_at);
+        let restored_cats = db2.list_categories().await.unwrap_or_default();
+        assert!(restored_cats[0].is_default);
         let _ = db2
             .patch_chapter(
                 restored_chs[0].id,

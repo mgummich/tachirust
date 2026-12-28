@@ -26,6 +26,11 @@ enable_embedded_ui = true
 # Enable `/api/graphql` (HTTP + WebSocket subscriptions) and legacy singular `/api/v1/manga/*` routes.
 enable_suwayomi_compat = true
 
+# Host names accepted when [auth] is off. IP addresses, single-label names (`nas`) and
+# `.localhost`, `.local`, `.lan`, `.internal`, `.home.arpa` always work. Any other name gets
+# 403, because a hostile website could point its own domain at this server.
+allowed_hosts = []
+
 [auth]
 # Optional HTTP Basic authentication protecting both /api/v1/* and /api/opds/v1.2/*.
 # Leave omitted or empty to disable authentication on localhost.
@@ -86,6 +91,7 @@ epoch_deadline_secs = 20
 | `TACHIRUST_ALLOW_PRIVATE_IPS` | `network.allow_private_ips` | `false` |
 | `TACHIRUST_ENABLE_EMBEDDED_UI` | `server.enable_embedded_ui` | `true` |
 | `TACHIRUST_ENABLE_SUWAYOMI_COMPAT` | `server.enable_suwayomi_compat` | `true` |
+| `TACHIRUST_ALLOWED_HOSTS` | `server.allowed_hosts` (comma-separated) | `manga.example.com` |
 
 ---
 
@@ -100,6 +106,6 @@ On startup, TachiRust creates the following hierarchy inside `data_dir` automati
 - `downloads/` — Completed atomic `<source>/<manga>/<chapter>.cbz` archives (with embedded `ComicInfo.xml`).
 - `downloads/.staging/` — Ephemeral download workspace automatically purged on crash recovery.
 - `cache/pages/` — Content-addressed remote page cache.
-- `cache/covers/` — Cached manga cover images.
+- `cache/covers/` — Cached manga cover images, plus your uploaded covers (`custom_*`). Automatic cleanup never removes `custom_*` files; keep them if you empty the cache by hand.
 - `plugins/` — Installed `.aix`, `.wasm`, and declarative source definitions.
 - `backups/` — Exported `.tachibk` archives.

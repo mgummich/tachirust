@@ -16,6 +16,14 @@ use tachirust_domain::{
 use tachirust_net::HardenedHttpClient;
 use tachirust_storage::SqliteStorage;
 
+/// The user's existing list entry on the tracker site.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RemoteProgress {
+    pub chapter: f64,
+    /// Only planned so far, i.e. reading a chapter should move it to "reading".
+    pub planned: bool,
+}
+
 #[async_trait]
 pub trait TrackerProvider: Send + Sync {
     fn id(&self) -> &'static str;
@@ -25,6 +33,14 @@ pub trait TrackerProvider: Send + Sync {
     async fn search(&self, access_token: &str, query: &str)
     -> DomainResult<Vec<TrackerSearchItem>>;
 
+    /// Reads the user's current entry; `None` when the series is not on their list yet.
+    async fn fetch_progress(
+        &self,
+        access_token: &str,
+        remote_id: &str,
+    ) -> DomainResult<Option<RemoteProgress>>;
+
+    /// Writes the entry. A `status` or `score` of 0 means "not set" and must not be sent.
     async fn push_progress(&self, access_token: &str, track: &MangaTrack) -> DomainResult<()>;
 }
 
@@ -144,10 +160,10 @@ impl TrackerHub {
                 continue;
             };
 
-            match provider.push_progress(&token, &track).await {
-                Ok(()) => {
-                    let _ = db.clear_track_sync_pending(track.id).await;
-                    synced.push((track.manga_id, track.tracker_id, track.last_chapter_read));
+            match push_merged(provider.as_ref(), &token, &track).await {
+                Ok(chapter) => {
+                    db.complete_track_sync(&track, chapter).await?;
+                    synced.push((track.manga_id, track.tracker_id, chapter));
                 }
                 Err(err) => {
                     warn!(
@@ -162,6 +178,24 @@ impl TrackerHub {
 
         Ok(synced)
     }
+}
+
+/// Pushes local progress without ever lowering what the site already has.
+async fn push_merged(
+    provider: &dyn TrackerProvider,
+    token: &str,
+    track: &MangaTrack,
+) -> DomainResult<f64> {
+    let remote = provider.fetch_progress(token, &track.remote_id).await?;
+    let mut merged = track.clone();
+    if let Some(r) = remote {
+        merged.last_chapter_read = merged.last_chapter_read.max(r.chapter);
+    }
+    if merged.status == 0 && remote.is_none_or(|r| r.planned && merged.last_chapter_read > 0.0) {
+        merged.status = 1;
+    }
+    provider.push_progress(token, &merged).await?;
+    Ok(merged.last_chapter_read)
 }
 
 fn bearer_headers(token: &str) -> BTreeMap<String, String> {
@@ -243,6 +277,29 @@ impl TrackerProvider for AniListTracker {
             .collect())
     }
 
+    async fn fetch_progress(
+        &self,
+        access_token: &str,
+        remote_id: &str,
+    ) -> DomainResult<Option<RemoteProgress>> {
+        let media_id: i64 = remote_id.parse().map_err(|_| {
+            DomainError::Validation(format!("invalid AniList numeric mediaId '{remote_id}'"))
+        })?;
+        let gql = "query ($id: Int) { Media(id: $id) { mediaListEntry { progress status } } }";
+        let resp: AniListEntryResp = self
+            .http
+            .post_json(
+                "https://graphql.anilist.co",
+                &bearer_headers(access_token),
+                &json!({ "query": gql, "variables": { "id": media_id } }),
+            )
+            .await?;
+        Ok(resp.data.media.entry.map(|e| RemoteProgress {
+            chapter: f64::from(e.progress.unwrap_or(0)),
+            planned: e.status.as_deref() == Some("PLANNING"),
+        }))
+    }
+
     async fn push_progress(&self, access_token: &str, track: &MangaTrack) -> DomainResult<()> {
         let media_id: i64 = track.remote_id.parse().map_err(|_| {
             DomainError::Validation(format!(
@@ -259,7 +316,13 @@ impl TrackerProvider for AniListTracker {
             6 => "REPEATING",
             _ => "CURRENT",
         };
-        let score_raw = (track.score.clamp(0.0, 10.0) * 10.0).round() as i32;
+        let mut variables = json!({ "id": media_id, "progress": progress });
+        if track.status > 0 {
+            variables["status"] = json!(status_str);
+        }
+        if track.score > 0.0 {
+            variables["scoreRaw"] = json!((track.score.min(10.0) * 10.0).round() as i32);
+        }
 
         let gql = "mutation ($id: Int, $progress: Int, $status: MediaListStatus, $scoreRaw: Int) {
             SaveMediaListEntry(mediaId: $id, progress: $progress, status: $status, scoreRaw: $scoreRaw) {
@@ -274,12 +337,7 @@ impl TrackerProvider for AniListTracker {
                 &bearer_headers(access_token),
                 &json!({
                     "query": gql,
-                    "variables": {
-                        "id": media_id,
-                        "progress": progress,
-                        "status": status_str,
-                        "scoreRaw": score_raw,
-                    }
+                    "variables": variables,
                 }),
             )
             .await?;
@@ -287,6 +345,25 @@ impl TrackerProvider for AniListTracker {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct AniListEntryResp {
+    data: AniListEntryData,
+}
+#[derive(Debug, Deserialize)]
+struct AniListEntryData {
+    #[serde(rename = "Media")]
+    media: AniListEntryMedia,
+}
+#[derive(Debug, Deserialize)]
+struct AniListEntryMedia {
+    #[serde(rename = "mediaListEntry")]
+    entry: Option<AniListEntry>,
+}
+#[derive(Debug, Deserialize)]
+struct AniListEntry {
+    progress: Option<i32>,
+    status: Option<String>,
+}
 #[derive(Debug, Deserialize)]
 struct AniListSearchResp {
     data: AniListPageWrap,
@@ -370,6 +447,25 @@ impl TrackerProvider for MyAnimeListTracker {
             .collect())
     }
 
+    async fn fetch_progress(
+        &self,
+        access_token: &str,
+        remote_id: &str,
+    ) -> DomainResult<Option<RemoteProgress>> {
+        let mal_id: i64 = remote_id.parse().map_err(|_| {
+            DomainError::Validation(format!("invalid MAL numeric ID '{remote_id}'"))
+        })?;
+        let url = format!("https://api.myanimelist.net/v2/manga/{mal_id}?fields=my_list_status");
+        let resp: MalEntryResp = self
+            .http
+            .get_json(&url, &bearer_headers(access_token))
+            .await?;
+        Ok(resp.my_list_status.map(|s| RemoteProgress {
+            chapter: f64::from(s.num_chapters_read),
+            planned: s.status.as_deref() == Some("plan_to_read"),
+        }))
+    }
+
     async fn push_progress(&self, access_token: &str, track: &MangaTrack) -> DomainResult<()> {
         let mal_id: i64 = track.remote_id.parse().map_err(|_| {
             DomainError::Validation(format!("invalid MAL numeric ID '{}'", track.remote_id))
@@ -382,25 +478,35 @@ impl TrackerProvider for MyAnimeListTracker {
             5 => "plan_to_read",
             _ => "reading",
         };
-        let score = track.score.round().clamp(0.0, 10.0) as i32;
+        let mut fields = vec![("num_chapters_read", chapters_read.to_string())];
+        if track.status > 0 {
+            fields.push(("status", mal_status.to_owned()));
+        }
+        if track.score > 0.0 {
+            // At least 1: MAL treats 0 as "remove my score".
+            let score = track.score.round().clamp(1.0, 10.0) as i32;
+            fields.push(("score", score.to_string()));
+        }
 
         let url = format!("https://api.myanimelist.net/v2/manga/{mal_id}/my_list_status");
         let _: serde_json::Value = self
             .http
-            .patch_form(
-                &url,
-                &bearer_headers(access_token),
-                &[
-                    ("num_chapters_read", chapters_read.to_string()),
-                    ("status", mal_status.to_owned()),
-                    ("score", score.to_string()),
-                ],
-            )
+            .patch_form(&url, &bearer_headers(access_token), &fields)
             .await?;
         Ok(())
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct MalEntryResp {
+    my_list_status: Option<MalListStatus>,
+}
+#[derive(Debug, Deserialize)]
+struct MalListStatus {
+    #[serde(default)]
+    num_chapters_read: i32,
+    status: Option<String>,
+}
 #[derive(Debug, Deserialize)]
 struct MalSearchResp {
     #[serde(default)]
@@ -467,6 +573,30 @@ impl TrackerProvider for MangaUpdatesTracker {
             .collect())
     }
 
+    async fn fetch_progress(
+        &self,
+        access_token: &str,
+        remote_id: &str,
+    ) -> DomainResult<Option<RemoteProgress>> {
+        let series_id: i64 = remote_id.parse().map_err(|_| {
+            DomainError::Validation(format!("invalid MangaUpdates series_id '{remote_id}'"))
+        })?;
+        let url = format!("https://api.mangaupdates.com/v1/lists/series/{series_id}");
+        let resp: DomainResult<MuEntryResp> = self
+            .http
+            .get_json(&url, &bearer_headers(access_token))
+            .await;
+        match resp {
+            Ok(entry) => Ok(Some(RemoteProgress {
+                chapter: entry.status.chapter.unwrap_or(0.0),
+                planned: false,
+            })),
+            // The site answers 404 for a series that is on none of the user's lists.
+            Err(DomainError::Network(msg)) if msg.starts_with("HTTP 404 ") => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     async fn push_progress(&self, access_token: &str, track: &MangaTrack) -> DomainResult<()> {
         let series_id: i64 = track.remote_id.parse().map_err(|_| {
             DomainError::Validation(format!(
@@ -490,6 +620,14 @@ impl TrackerProvider for MangaUpdatesTracker {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct MuEntryResp {
+    status: MuEntryStatus,
+}
+#[derive(Debug, Deserialize)]
+struct MuEntryStatus {
+    chapter: Option<f64>,
+}
 #[derive(Debug, Deserialize)]
 struct MuSearchResp {
     #[serde(default)]
@@ -519,6 +657,7 @@ mod tests {
     struct MockFlakyTracker {
         fail_next: AtomicBool,
         pushed_chapter: AtomicU32,
+        remote_chapter: AtomicU32,
     }
 
     #[async_trait]
@@ -542,6 +681,16 @@ mod tests {
                 synopsis: None,
             }])
         }
+        async fn fetch_progress(
+            &self,
+            _tok: &str,
+            _remote_id: &str,
+        ) -> DomainResult<Option<RemoteProgress>> {
+            Ok(Some(RemoteProgress {
+                chapter: f64::from(self.remote_chapter.load(Ordering::SeqCst)),
+                planned: false,
+            }))
+        }
         async fn push_progress(&self, _tok: &str, track: &MangaTrack) -> DomainResult<()> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 return Err(DomainError::Network("transient 503".to_owned()));
@@ -562,6 +711,7 @@ mod tests {
         let mock = Arc::new(MockFlakyTracker {
             fail_next: AtomicBool::new(true),
             pushed_chapter: AtomicU32::new(0),
+            remote_chapter: AtomicU32::new(0),
         });
         let hub = TrackerHub::from_custom(vec![mock.clone()]);
 
@@ -646,5 +796,20 @@ mod tests {
             db.list_pending_tracks().await.map(|v| v.len()).ok(),
             Some(0)
         );
+
+        // The site is ahead (chapter 80): the next push must not lower it, and we adopt it.
+        mock.remote_chapter.store(80, Ordering::SeqCst);
+        assert_eq!(
+            db.advance_tracks_for_manga(manga.id, 8.0).await.ok(),
+            Some(1)
+        );
+        assert_eq!(
+            hub.flush_pending_outbox(&db).await.map(|v| v.len()).ok(),
+            Some(1)
+        );
+        assert_eq!(mock.pushed_chapter.load(Ordering::SeqCst), 80);
+        let tracks = db.list_manga_tracks(manga.id).await.unwrap_or_default();
+        assert_eq!(tracks[0].last_chapter_read, 80.0);
+        assert!(!tracks[0].sync_pending);
     }
 }

@@ -409,7 +409,11 @@ fn unpack_aix_archive(aix_bytes: &[u8]) -> DomainResult<(AixSourceJson, Vec<u8>)
                 ".aix entry exceeds 16 MiB safety cap".to_owned(),
             ));
         }
-        let base_name = entry.name().rsplit('/').next().unwrap_or(entry.name());
+        let name = entry
+            .name()
+            .map_err(|e| DomainError::Validation(format!("corrupt .aix entry name: {e}")))?
+            .into_owned();
+        let base_name = name.rsplit('/').next().unwrap_or(&name);
         let is_manifest = base_name.eq_ignore_ascii_case("source.json");
         let is_wasm = base_name.eq_ignore_ascii_case("main.wasm") || base_name.ends_with(".wasm");
 

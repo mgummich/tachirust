@@ -1,12 +1,15 @@
 //! OPDS 1.2 + OPDS-PSE v1.1 (`http://vaemendis.net/opds-pse/ns`) Atom XML catalog & page streaming.
 
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use bytes::BytesMut;
 use quick_xml::escape::escape;
 use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 
 use tachirust_domain::{ChapterId, Manga, MangaFilter, MangaId, MangaSortField};
 
@@ -289,11 +292,15 @@ async fn download_chapter_cbz(
     State(state): State<ApiState>,
     Path(id): Path<i64>,
 ) -> Result<Response, ApiError> {
-    let (file_name, bytes) = state
-        .engine
-        .read_downloaded_cbz_bytes(ChapterId(id))
-        .await?;
-    let mut resp = (StatusCode::OK, bytes).into_response();
+    let (file_name, file, size) = state.engine.open_downloaded_cbz(ChapterId(id)).await?;
+    let chunks = futures_util::stream::try_unfold(file, |mut file| async move {
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let read = file.read_buf(&mut buf).await?;
+        Ok::<_, std::io::Error>((read > 0).then(|| (buf.freeze(), file)))
+    });
+    let mut resp = Body::from_stream(chunks).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/vnd.comicbook+zip"),

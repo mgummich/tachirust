@@ -68,7 +68,7 @@ async fn suwayomi_graphql_queries_mutations_subscriptions_and_legacy_media_route
     };
 
     let compat = build_compat_router(Arc::clone(&engine));
-    let app = build_router_with_extra(Arc::clone(&engine), None, true, compat);
+    let app = build_router_with_extra(Arc::clone(&engine), None, true, compat, &[]);
 
     // 1. GraphiQL explorer on GET /api/graphql
     if let Ok(get_req) = Request::builder().uri("/api/graphql").body(Body::empty()) {

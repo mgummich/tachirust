@@ -3,18 +3,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Row, SqlitePool};
+use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 use tachirust_domain::{
-    Category, CategoryId, CategoryPatch, Chapter, ChapterId, ChapterPatch, ContentRating,
-    CreateCategory, DomainError, DomainResult, DownloadJob, DownloadJobId, DownloadState,
-    DriverKind, Manga, MangaDetails, MangaFilter, MangaId, MangaPatch, MangaSortField,
-    MangaSummary, MangaTrack, PluginRepo, PublicationStatus, ReadingHistoryEntry, RemoteChapter,
-    SourceDescriptor, SourceNumericId, SourceSlug, UpdateStrategy, UpsertMangaTrack,
+    Category, CategoryId, CategoryPatch, Chapter, ChapterId, ChapterPatch, CreateCategory,
+    DomainError, DomainResult, DownloadJob, DownloadJobId, DownloadState, Manga, MangaDetails,
+    MangaFilter, MangaId, MangaPatch, MangaSortField, MangaSummary, MangaTrack, PluginRepo,
+    PublicationStatus, ReadingHistoryEntry, RemoteChapter, SourceDescriptor, SourceNumericId,
+    SourceSlug, UpdateStrategy, UpsertMangaTrack,
 };
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase4_trackers.sql");
+const MAX_DOWNLOAD_ATTEMPTS: i64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct DataPaths {
@@ -133,6 +134,12 @@ impl SqliteStorage {
         Ok(Self { writer, reader })
     }
 
+    /// Starts a write transaction spanning several calls. It holds the only writer connection:
+    /// other writes wait until it is committed or dropped.
+    pub async fn begin_write(&self) -> DomainResult<WriteTx> {
+        Ok(WriteTx(self.writer.begin().await.map_err(map_sqlx_err)?))
+    }
+
     pub async fn close(&self) {
         self.reader.close().await;
         self.writer.close().await;
@@ -153,6 +160,36 @@ impl SqliteStorage {
         repo_url: Option<&str>,
     ) -> DomainResult<()> {
         let now = unix_now();
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+
+        // A backup restored before this plugin was installed left an `unmapped.*` row holding
+        // the same numeric_id: rename it (and its mangas) so the plugin takes the library over.
+        let placeholder: Option<String> = sqlx::query_scalar(
+            "SELECT slug FROM sources WHERE numeric_id = ? AND slug != ? AND slug LIKE 'unmapped.%'",
+        )
+        .bind(desc.numeric_id.get())
+        .bind(desc.slug.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+        if let Some(old_slug) = placeholder {
+            sqlx::query("PRAGMA defer_foreign_keys = ON")
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            for sql in [
+                "UPDATE sources SET slug = ? WHERE slug = ?",
+                "UPDATE mangas SET source_slug = ? WHERE source_slug = ?",
+            ] {
+                sqlx::query(sql)
+                    .bind(desc.slug.as_str())
+                    .bind(&old_slug)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_err)?;
+            }
+        }
+
         sqlx::query(
             "INSERT INTO sources (
                 slug, numeric_id, driver_kind, name, lang, version, base_url,
@@ -181,9 +218,10 @@ impl SqliteStorage {
         .bind(pkg_path)
         .bind(repo_url)
         .bind(now)
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 
@@ -357,75 +395,10 @@ impl SqliteStorage {
         details: &MangaDetails,
         add_to_library: bool,
     ) -> DomainResult<Manga> {
-        let now = unix_now();
-        let genres_json =
-            serde_json::to_string(&details.genres).unwrap_or_else(|_| "[]".to_owned());
-        let in_lib_flag = i64::from(add_to_library);
-        let in_lib_at = if add_to_library { Some(now) } else { None };
-
-        sqlx::query(
-            "INSERT INTO mangas (
-                source_slug, source_numeric_id, source_key, title, author, artist,
-                description, genres_json, status, cover_url, in_library, in_library_at,
-                details_initialized, updated_at
-             )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-             ON CONFLICT(source_numeric_id, source_key) DO UPDATE SET
-                source_slug = excluded.source_slug,
-                title = excluded.title,
-                author = COALESCE(excluded.author, mangas.author),
-                artist = COALESCE(excluded.artist, mangas.artist),
-                description = COALESCE(excluded.description, mangas.description),
-                genres_json = CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE mangas.genres_json END,
-                status = CASE WHEN excluded.status != 0 THEN excluded.status ELSE mangas.status END,
-                cover_url = COALESCE(excluded.cover_url, mangas.cover_url),
-                in_library = CASE WHEN excluded.in_library = 1 THEN 1 ELSE mangas.in_library END,
-                in_library_at = COALESCE(mangas.in_library_at, excluded.in_library_at),
-                details_initialized = 1,
-                updated_at = excluded.updated_at",
-        )
-        .bind(source.slug.as_str())
-        .bind(source.numeric_id.get())
-        .bind(&details.source_key)
-        .bind(&details.title)
-        .bind(&details.author)
-        .bind(&details.artist)
-        .bind(&details.description)
-        .bind(&genres_json)
-        .bind(details.status as i64)
-        .bind(&details.cover_url)
-        .bind(in_lib_flag)
-        .bind(in_lib_at)
-        .bind(now)
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let row =
-            sqlx::query("SELECT id FROM mangas WHERE source_numeric_id = ? AND source_key = ?")
-                .bind(source.numeric_id.get())
-                .bind(&details.source_key)
-                .fetch_one(&self.writer)
-                .await
-                .map_err(map_sqlx_err)?;
-
-        let id = MangaId(row.get::<i64, _>("id"));
-
-        // Assign default categories when newly added to library and uncategorized.
-        if add_to_library {
-            sqlx::query(
-                "INSERT OR IGNORE INTO manga_categories (manga_id, category_id)
-                 SELECT ?, id FROM categories WHERE is_default = 1
-                 AND NOT EXISTS (SELECT 1 FROM manga_categories WHERE manga_id = ?)",
-            )
-            .bind(id.get())
-            .bind(id.get())
-            .execute(&self.writer)
-            .await
-            .map_err(map_sqlx_err)?;
-        }
-
-        self.get_manga_with_pool(&self.writer, id).await
+        let mut tx = self.begin_write().await?;
+        let out = tx.upsert_manga(source, details, add_to_library).await?;
+        tx.commit().await?;
+        Ok(out)
     }
 
     /// Upserts lightweight catalog browse entries inside a single transaction without clobbering existing details or library flags.
@@ -487,34 +460,8 @@ impl SqliteStorage {
     }
 
     async fn get_manga_with_pool(&self, pool: &SqlitePool, id: MangaId) -> DomainResult<Manga> {
-        let row = sqlx::query(
-            "SELECT m.*,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id) AS chapter_count,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0) AS unread_count,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_downloaded = 1) AS downloaded_count
-             FROM mangas m
-             WHERE m.id = ?",
-        )
-        .bind(id.get())
-        .fetch_optional(pool)
-        .await
-        .map_err(map_sqlx_err)?
-        .ok_or_else(|| DomainError::NotFound(format!("manga {id} not found")))?;
-
-        let cat_rows = sqlx::query(
-            "SELECT category_id FROM manga_categories WHERE manga_id = ? ORDER BY category_id ASC",
-        )
-        .bind(id.get())
-        .fetch_all(pool)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let category_ids = cat_rows
-            .into_iter()
-            .map(|r| CategoryId(r.get::<i64, _>("category_id")))
-            .collect();
-
-        decode_manga_row(&row, category_ids)
+        let mut conn = pool.acquire().await.map_err(map_sqlx_err)?;
+        load_manga(&mut conn, id).await
     }
 
     pub async fn list_mangas(&self, filter: &MangaFilter) -> DomainResult<Vec<Manga>> {
@@ -578,7 +525,8 @@ impl SqliteStorage {
             }
         }
 
-        let mut q = sqlx::query(&sql);
+        // Built from fixed text only; every value is bound below.
+        let mut q = sqlx::query(AssertSqlSafe(sql));
         if let Some(in_lib) = filter.in_library {
             q = q.bind(i64::from(in_lib));
         }
@@ -620,35 +568,10 @@ impl SqliteStorage {
     }
 
     pub async fn patch_manga(&self, id: MangaId, patch: &MangaPatch) -> DomainResult<Manga> {
-        let existing = self.get_manga_with_pool(&self.writer, id).await?;
-        let now = unix_now();
-        let in_lib = patch.in_library.unwrap_or(existing.in_library);
-        let in_lib_at = match (existing.in_library, in_lib) {
-            (false, true) => Some(now),
-            (_, false) => None,
-            (true, true) => existing.in_library_at.or(Some(now)),
-        };
-        let strategy = patch.update_strategy.unwrap_or(existing.update_strategy);
-        let r_flags = patch.reader_flags.unwrap_or(existing.reader_flags);
-        let c_flags = patch.chapter_flags.unwrap_or(existing.chapter_flags);
-
-        sqlx::query(
-            "UPDATE mangas
-             SET in_library = ?, in_library_at = ?, update_strategy = ?, reader_flags = ?, chapter_flags = ?, updated_at = ?
-             WHERE id = ?",
-        )
-        .bind(i64::from(in_lib))
-        .bind(in_lib_at)
-        .bind(strategy as i64)
-        .bind(r_flags)
-        .bind(c_flags)
-        .bind(now)
-        .bind(id.get())
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        self.get_manga_with_pool(&self.writer, id).await
+        let mut tx = self.begin_write().await?;
+        let out = tx.patch_manga(id, patch).await?;
+        tx.commit().await?;
+        Ok(out)
     }
 
     pub async fn count_library_mangas(&self) -> DomainResult<i64> {
@@ -736,12 +659,10 @@ impl SqliteStorage {
         let now = unix_now();
         let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
 
-        let total = remote.len();
         for (idx, ch) in remote.iter().enumerate() {
             // Preserve source order: first element in descending source list gets highest order,
             // or ascending gets natural index. Remote drivers return oldest->newest (0..N).
             let source_order = (idx as i64) + 1;
-            let _ = total;
             sqlx::query(
                 "INSERT INTO chapters (
                     manga_id, source_key, url, title, chapter_number, volume_number,
@@ -912,28 +833,6 @@ impl SqliteStorage {
         Ok(())
     }
 
-    pub async fn mark_chapter_downloaded(
-        &self,
-        chapter_id: ChapterId,
-        rel_path: &str,
-        size_bytes: u64,
-        page_count: u32,
-    ) -> DomainResult<()> {
-        sqlx::query(
-            "UPDATE chapters
-             SET is_downloaded = 1, archive_rel_path = ?, archive_size_bytes = ?, page_count = ?
-             WHERE id = ?",
-        )
-        .bind(rel_path)
-        .bind(size_bytes as i64)
-        .bind(i64::from(page_count))
-        .bind(chapter_id.get())
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(())
-    }
-
     pub async fn clear_chapter_download(&self, chapter_id: ChapterId) -> DomainResult<()> {
         sqlx::query(
             "UPDATE chapters
@@ -972,54 +871,10 @@ impl SqliteStorage {
     }
 
     pub async fn create_category(&self, input: &CreateCategory) -> DomainResult<Category> {
-        let trimmed = input.name.trim();
-        if trimmed.is_empty() {
-            return Err(DomainError::Validation(
-                "category name must not be empty".to_owned(),
-            ));
-        }
-
-        let max_row = sqlx::query("SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM categories")
-            .fetch_one(&self.writer)
-            .await
-            .map_err(map_sqlx_err)?;
-        let next_order = max_row.get::<i64, _>("max_ord") + 1;
-
-        let res = sqlx::query(
-            "INSERT INTO categories (name, sort_order, is_default, include_update, auto_download)
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(trimmed)
-        .bind(next_order)
-        .bind(i64::from(input.is_default))
-        .bind(i64::from(input.include_update))
-        .bind(i64::from(input.auto_download))
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let id = CategoryId(res.last_insert_rowid());
-        self.get_category_with_pool(&self.writer, id).await
-    }
-
-    async fn get_category_with_pool(
-        &self,
-        pool: &SqlitePool,
-        id: CategoryId,
-    ) -> DomainResult<Category> {
-        let row = sqlx::query(
-            "SELECT c.*,
-                (SELECT COUNT(*) FROM manga_categories mc
-                 JOIN mangas m ON m.id = mc.manga_id
-                 WHERE mc.category_id = c.id AND m.in_library = 1) AS manga_count
-             FROM categories c WHERE c.id = ?",
-        )
-        .bind(id.get())
-        .fetch_optional(pool)
-        .await
-        .map_err(map_sqlx_err)?
-        .ok_or_else(|| DomainError::NotFound(format!("category {id} not found")))?;
-        Ok(decode_category_row(&row))
+        let mut tx = self.begin_write().await?;
+        let out = tx.create_category(input).await?;
+        tx.commit().await?;
+        Ok(out)
     }
 
     pub async fn patch_category(
@@ -1027,40 +882,10 @@ impl SqliteStorage {
         id: CategoryId,
         patch: &CategoryPatch,
     ) -> DomainResult<Category> {
-        let current = self.get_category_with_pool(&self.writer, id).await?;
-        let name = match patch.name.as_deref() {
-            Some(raw) => {
-                let t = raw.trim();
-                if t.is_empty() {
-                    return Err(DomainError::Validation(
-                        "category name must not be empty".to_owned(),
-                    ));
-                }
-                t.to_owned()
-            }
-            None => current.name,
-        };
-
-        sqlx::query(
-            "UPDATE categories
-             SET name = ?, sort_order = ?, is_default = ?, include_update = ?, auto_download = ?
-             WHERE id = ?",
-        )
-        .bind(name)
-        .bind(patch.sort_order.unwrap_or(current.sort_order))
-        .bind(i64::from(patch.is_default.unwrap_or(current.is_default)))
-        .bind(i64::from(
-            patch.include_update.unwrap_or(current.include_update),
-        ))
-        .bind(i64::from(
-            patch.auto_download.unwrap_or(current.auto_download),
-        ))
-        .bind(id.get())
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        self.get_category_with_pool(&self.writer, id).await
+        let mut tx = self.begin_write().await?;
+        let out = tx.patch_category(id, patch).await?;
+        tx.commit().await?;
+        Ok(out)
     }
 
     pub async fn delete_category(&self, id: CategoryId) -> DomainResult<()> {
@@ -1080,26 +905,9 @@ impl SqliteStorage {
         manga_id: MangaId,
         category_ids: &[CategoryId],
     ) -> DomainResult<()> {
-        let _ = self.get_manga_with_pool(&self.writer, manga_id).await?;
-        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
-        sqlx::query("DELETE FROM manga_categories WHERE manga_id = ?")
-            .bind(manga_id.get())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-
-        for cid in category_ids {
-            sqlx::query(
-                "INSERT OR IGNORE INTO manga_categories (manga_id, category_id) VALUES (?, ?)",
-            )
-            .bind(manga_id.get())
-            .bind(cid.get())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-        }
-        tx.commit().await.map_err(map_sqlx_err)?;
-        Ok(())
+        let mut tx = self.begin_write().await?;
+        tx.set_manga_categories(manga_id, category_ids).await?;
+        tx.commit().await
     }
 
     // -------------------------------------------------------------------------
@@ -1145,6 +953,7 @@ impl SqliteStorage {
                  VALUES (?, ?, 'queued', 0, 0, ?, ?)
                  ON CONFLICT(chapter_id) DO UPDATE SET
                     state = CASE WHEN download_jobs.state = 'failed' THEN 'queued' ELSE download_jobs.state END,
+                    retry_count = CASE WHEN download_jobs.state IN ('failed', 'queued') THEN 0 ELSE download_jobs.retry_count END,
                     last_error = NULL,
                     updated_at = excluded.updated_at",
             )
@@ -1199,8 +1008,13 @@ impl SqliteStorage {
         let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
 
         let next_row = sqlx::query(
-            "SELECT id FROM download_jobs WHERE state = 'queued' ORDER BY priority ASC, id ASC LIMIT 1",
+            // Failed attempts wait 30 s, then 2 min, before the job is offered again.
+            "SELECT id FROM download_jobs
+             WHERE state = 'queued'
+               AND (retry_count = 0 OR updated_at + (30 << (2 * (retry_count - 1))) <= ?)
+             ORDER BY priority ASC, id ASC LIMIT 1",
         )
+        .bind(now)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_err)?;
@@ -1244,7 +1058,7 @@ impl SqliteStorage {
         pages_total: u32,
     ) -> DomainResult<()> {
         let now = unix_now();
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE download_jobs
              SET state = ?, pages_done = ?, pages_total = ?, updated_at = ?
              WHERE id = ?",
@@ -1257,6 +1071,11 @@ impl SqliteStorage {
         .execute(&self.writer)
         .await
         .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound(format!(
+                "download job {job_id} was cancelled"
+            )));
+        }
         Ok(())
     }
 
@@ -1269,6 +1088,17 @@ impl SqliteStorage {
         page_count: u32,
     ) -> DomainResult<()> {
         let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+        let deleted = sqlx::query("DELETE FROM download_jobs WHERE id = ?")
+            .bind(job_id.get())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        if deleted.rows_affected() == 0 {
+            return Err(DomainError::NotFound(format!(
+                "download job {job_id} was cancelled"
+            )));
+        }
+
         sqlx::query(
             "UPDATE chapters
              SET is_downloaded = 1, archive_rel_path = ?, archive_size_bytes = ?, page_count = ?
@@ -1282,42 +1112,40 @@ impl SqliteStorage {
         .await
         .map_err(map_sqlx_err)?;
 
-        sqlx::query("DELETE FROM download_jobs WHERE id = ?")
-            .bind(job_id.get())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
-
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
     }
 
+    /// Records a failed attempt. The job is queued again until it used `MAX_DOWNLOAD_ATTEMPTS`.
+    /// Returns the new state, or `None` when the job was cancelled meanwhile.
     pub async fn fail_download_job(
         &self,
         job_id: DownloadJobId,
         err_msg: &str,
-    ) -> DomainResult<()> {
-        let now = unix_now();
-        sqlx::query(
+    ) -> DomainResult<Option<DownloadState>> {
+        let state: Option<String> = sqlx::query_scalar(
             "UPDATE download_jobs
-             SET state = 'failed', retry_count = retry_count + 1, last_error = ?, updated_at = ?
-             WHERE id = ?",
+             SET state = CASE WHEN retry_count + 1 < ? THEN 'queued' ELSE 'failed' END,
+                 retry_count = retry_count + 1, last_error = ?, updated_at = ?
+             WHERE id = ?
+             RETURNING state",
         )
+        .bind(MAX_DOWNLOAD_ATTEMPTS)
         .bind(err_msg)
-        .bind(now)
+        .bind(unix_now())
         .bind(job_id.get())
-        .execute(&self.writer)
+        .fetch_optional(&self.writer)
         .await
         .map_err(map_sqlx_err)?;
-        Ok(())
+        Ok(state.as_deref().map(DownloadState::from_db))
     }
 
     pub async fn retry_download_job(&self, job_id: DownloadJobId) -> DomainResult<()> {
         let now = unix_now();
         let res = sqlx::query(
             "UPDATE download_jobs
-             SET state = 'queued', pages_done = 0, last_error = NULL, updated_at = ?
-             WHERE id = ?",
+             SET state = 'queued', pages_done = 0, retry_count = 0, last_error = NULL, updated_at = ?
+             WHERE id = ? AND state = 'failed'",
         )
         .bind(now)
         .bind(job_id.get())
@@ -1326,7 +1154,7 @@ impl SqliteStorage {
         .map_err(map_sqlx_err)?;
         if res.rows_affected() == 0 {
             return Err(DomainError::NotFound(format!(
-                "download job {job_id} not found"
+                "no failed download job {job_id}"
             )));
         }
         Ok(())
@@ -1406,99 +1234,6 @@ impl SqliteStorage {
         Ok(out)
     }
 
-    /// Resolves a numeric source ID to its installed slug, or creates a disabled placeholder row
-    /// (`unmapped.<numeric_id>`) so restored `.tachibk` mangas never fail foreign-key constraints.
-    pub async fn resolve_or_create_backup_source(
-        &self,
-        numeric_id: SourceNumericId,
-        fallback_name: &str,
-    ) -> DomainResult<(SourceSlug, bool)> {
-        let existing = sqlx::query("SELECT slug, enabled FROM sources WHERE numeric_id = ?")
-            .bind(numeric_id.get())
-            .fetch_optional(&self.writer)
-            .await
-            .map_err(map_sqlx_err)?;
-
-        if let Some(r) = existing {
-            let slug = SourceSlug::parse(r.get::<String, _>("slug"))?;
-            let is_mapped =
-                r.get::<i64, _>("enabled") != 0 && !slug.as_str().starts_with("unmapped.");
-            return Ok((slug, is_mapped));
-        }
-
-        let placeholder =
-            SourceSlug::parse(format!("unmapped.{}", numeric_id.get().unsigned_abs()))?;
-        let now = unix_now();
-        let display = if fallback_name.trim().is_empty() {
-            format!("Unmapped Source ({numeric_id})")
-        } else {
-            fallback_name.trim().to_owned()
-        };
-
-        sqlx::query(
-            "INSERT INTO sources (slug, numeric_id, driver_kind, name, lang, version, enabled, installed_at)
-             VALUES (?, ?, 'native', ?, 'multi', 1, 0, ?)
-             ON CONFLICT(slug) DO NOTHING",
-        )
-        .bind(placeholder.as_str())
-        .bind(numeric_id.get())
-        .bind(display)
-        .bind(now)
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        Ok((placeholder, false))
-    }
-
-    /// Monotonically merges a chapter from a `.tachibk` backup (OR-merging `is_read`/`is_bookmarked` and `MAX(last_page_read)`).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn merge_backup_chapter(
-        &self,
-        manga_id: MangaId,
-        source_key: &str,
-        title: &str,
-        scanlator: Option<&str>,
-        chapter_number: Option<f64>,
-        source_order: i64,
-        uploaded_at: Option<i64>,
-        is_read: bool,
-        is_bookmarked: bool,
-        last_page_read: u32,
-    ) -> DomainResult<()> {
-        let now = unix_now();
-        sqlx::query(
-            "INSERT INTO chapters (
-                manga_id, source_key, title, chapter_number, source_order, scanlator,
-                uploaded_at, fetched_at, is_read, last_page_read, is_bookmarked
-             )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(manga_id, source_key) DO UPDATE SET
-                title = CASE WHEN chapters.title = '' THEN excluded.title ELSE chapters.title END,
-                chapter_number = COALESCE(chapters.chapter_number, excluded.chapter_number),
-                scanlator = COALESCE(chapters.scanlator, excluded.scanlator),
-                uploaded_at = COALESCE(chapters.uploaded_at, excluded.uploaded_at),
-                is_read = MAX(chapters.is_read, excluded.is_read),
-                last_page_read = MAX(chapters.last_page_read, excluded.last_page_read),
-                is_bookmarked = MAX(chapters.is_bookmarked, excluded.is_bookmarked)",
-        )
-        .bind(manga_id.get())
-        .bind(source_key)
-        .bind(title)
-        .bind(chapter_number)
-        .bind(source_order)
-        .bind(scanlator)
-        .bind(uploaded_at)
-        .bind(now)
-        .bind(i64::from(is_read))
-        .bind(i64::from(last_page_read))
-        .bind(i64::from(is_bookmarked))
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(())
-    }
-
     pub async fn upsert_tracker_account(
         &self,
         tracker_id: &str,
@@ -1565,44 +1300,10 @@ impl SqliteStorage {
         input: &UpsertMangaTrack,
         mark_pending: bool,
     ) -> DomainResult<MangaTrack> {
-        let _ = self.get_manga_with_pool(&self.writer, manga_id).await?;
-        sqlx::query(
-            "INSERT INTO manga_tracks (
-                manga_id, tracker_id, remote_id, remote_url, title,
-                last_chapter_read, total_chapters, status, score, sync_pending
-             )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(manga_id, tracker_id) DO UPDATE SET
-                remote_id = excluded.remote_id,
-                remote_url = COALESCE(excluded.remote_url, manga_tracks.remote_url),
-                title = excluded.title,
-                last_chapter_read = MAX(manga_tracks.last_chapter_read, excluded.last_chapter_read),
-                total_chapters = CASE WHEN excluded.total_chapters > 0 THEN excluded.total_chapters ELSE manga_tracks.total_chapters END,
-                status = CASE WHEN excluded.status > 0 THEN excluded.status ELSE manga_tracks.status END,
-                score = CASE WHEN excluded.score > 0 THEN excluded.score ELSE manga_tracks.score END,
-                sync_pending = MAX(manga_tracks.sync_pending, excluded.sync_pending)",
-        )
-        .bind(manga_id.get())
-        .bind(&input.tracker_id)
-        .bind(&input.remote_id)
-        .bind(&input.remote_url)
-        .bind(&input.title)
-        .bind(input.last_chapter_read)
-        .bind(i64::from(input.total_chapters))
-        .bind(i64::from(input.status))
-        .bind(input.score)
-        .bind(i64::from(mark_pending))
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-
-        let row = sqlx::query("SELECT * FROM manga_tracks WHERE manga_id = ? AND tracker_id = ?")
-            .bind(manga_id.get())
-            .bind(&input.tracker_id)
-            .fetch_one(&self.writer)
-            .await
-            .map_err(map_sqlx_err)?;
-        Ok(decode_manga_track_row(&row))
+        let mut tx = self.begin_write().await?;
+        let out = tx.upsert_manga_track(manga_id, input, mark_pending).await?;
+        tx.commit().await?;
+        Ok(out)
     }
 
     pub async fn list_manga_tracks(&self, manga_id: MangaId) -> DomainResult<Vec<MangaTrack>> {
@@ -1665,14 +1366,445 @@ impl SqliteStorage {
         Ok(rows.iter().map(decode_manga_track_row).collect())
     }
 
-    pub async fn clear_track_sync_pending(&self, track_id: i64) -> DomainResult<()> {
-        sqlx::query("UPDATE manga_tracks SET sync_pending = 0 WHERE id = ?")
-            .bind(track_id)
-            .execute(&self.writer)
-            .await
-            .map_err(map_sqlx_err)?;
+    /// Records what was pushed. Stays pending if the user changed the track during the push.
+    pub async fn complete_track_sync(
+        &self,
+        before: &MangaTrack,
+        pushed_chapter: f64,
+    ) -> DomainResult<()> {
+        sqlx::query(
+            "UPDATE manga_tracks
+             SET last_chapter_read = MAX(last_chapter_read, ?),
+                 sync_pending = (last_chapter_read > ? OR status != ? OR score != ? OR remote_id != ?)
+             WHERE id = ?",
+        )
+        .bind(pushed_chapter)
+        .bind(pushed_chapter)
+        .bind(i64::from(before.status))
+        .bind(before.score)
+        .bind(&before.remote_id)
+        .bind(before.id)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
         Ok(())
     }
+}
+
+/// All-or-nothing group of writes; dropping it without [`WriteTx::commit`] rolls everything back.
+pub struct WriteTx(Transaction<'static, Sqlite>);
+
+impl WriteTx {
+    pub async fn commit(self) -> DomainResult<()> {
+        self.0.commit().await.map_err(map_sqlx_err)
+    }
+
+    pub async fn upsert_manga(
+        &mut self,
+        source: &SourceDescriptor,
+        details: &MangaDetails,
+        add_to_library: bool,
+    ) -> DomainResult<Manga> {
+        let now = unix_now();
+        let genres_json =
+            serde_json::to_string(&details.genres).unwrap_or_else(|_| "[]".to_owned());
+        let in_lib_flag = i64::from(add_to_library);
+        let in_lib_at = if add_to_library { Some(now) } else { None };
+
+        let was_in_library = sqlx::query(
+            "SELECT 1 FROM mangas WHERE source_numeric_id = ? AND source_key = ? AND in_library = 1",
+        )
+        .bind(source.numeric_id.get())
+        .bind(&details.source_key)
+        .fetch_optional(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?
+        .is_some();
+
+        sqlx::query(
+            "INSERT INTO mangas (
+                source_slug, source_numeric_id, source_key, title, author, artist,
+                description, genres_json, status, cover_url, in_library, in_library_at,
+                details_initialized, updated_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+             ON CONFLICT(source_numeric_id, source_key) DO UPDATE SET
+                source_slug = excluded.source_slug,
+                title = excluded.title,
+                author = COALESCE(excluded.author, mangas.author),
+                artist = COALESCE(excluded.artist, mangas.artist),
+                description = COALESCE(excluded.description, mangas.description),
+                genres_json = CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE mangas.genres_json END,
+                status = CASE WHEN excluded.status != 0 THEN excluded.status ELSE mangas.status END,
+                cover_url = COALESCE(excluded.cover_url, mangas.cover_url),
+                in_library = CASE WHEN excluded.in_library = 1 THEN 1 ELSE mangas.in_library END,
+                in_library_at = COALESCE(mangas.in_library_at, excluded.in_library_at),
+                details_initialized = 1,
+                updated_at = excluded.updated_at",
+        )
+        .bind(source.slug.as_str())
+        .bind(source.numeric_id.get())
+        .bind(&details.source_key)
+        .bind(&details.title)
+        .bind(&details.author)
+        .bind(&details.artist)
+        .bind(&details.description)
+        .bind(&genres_json)
+        .bind(details.status as i64)
+        .bind(&details.cover_url)
+        .bind(in_lib_flag)
+        .bind(in_lib_at)
+        .bind(now)
+        .execute(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let row =
+            sqlx::query("SELECT id FROM mangas WHERE source_numeric_id = ? AND source_key = ?")
+                .bind(source.numeric_id.get())
+                .bind(&details.source_key)
+                .fetch_one(&mut *self.0)
+                .await
+                .map_err(map_sqlx_err)?;
+
+        let id = MangaId(row.get::<i64, _>("id"));
+
+        // Assign default categories when newly added to library and uncategorized.
+        if add_to_library && !was_in_library {
+            sqlx::query(
+                "INSERT OR IGNORE INTO manga_categories (manga_id, category_id)
+                 SELECT ?, id FROM categories WHERE is_default = 1
+                 AND NOT EXISTS (SELECT 1 FROM manga_categories WHERE manga_id = ?)",
+            )
+            .bind(id.get())
+            .bind(id.get())
+            .execute(&mut *self.0)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+
+        load_manga(&mut self.0, id).await
+    }
+
+    pub async fn patch_manga(&mut self, id: MangaId, patch: &MangaPatch) -> DomainResult<Manga> {
+        let existing = load_manga(&mut self.0, id).await?;
+        let now = unix_now();
+        let in_lib = patch.in_library.unwrap_or(existing.in_library);
+        let in_lib_at = match (existing.in_library, in_lib) {
+            (false, true) => Some(now),
+            (_, false) => None,
+            (true, true) => existing.in_library_at.or(Some(now)),
+        };
+        let strategy = patch.update_strategy.unwrap_or(existing.update_strategy);
+        let r_flags = patch.reader_flags.unwrap_or(existing.reader_flags);
+        let c_flags = patch.chapter_flags.unwrap_or(existing.chapter_flags);
+
+        sqlx::query(
+            "UPDATE mangas
+             SET in_library = ?, in_library_at = ?, update_strategy = ?, reader_flags = ?, chapter_flags = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(i64::from(in_lib))
+        .bind(in_lib_at)
+        .bind(strategy as i64)
+        .bind(r_flags)
+        .bind(c_flags)
+        .bind(now)
+        .bind(id.get())
+        .execute(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        load_manga(&mut self.0, id).await
+    }
+
+    pub async fn create_category(&mut self, input: &CreateCategory) -> DomainResult<Category> {
+        let trimmed = input.name.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::Validation(
+                "category name must not be empty".to_owned(),
+            ));
+        }
+
+        let max_row = sqlx::query("SELECT COALESCE(MAX(sort_order), 0) AS max_ord FROM categories")
+            .fetch_one(&mut *self.0)
+            .await
+            .map_err(map_sqlx_err)?;
+        let next_order = max_row.get::<i64, _>("max_ord") + 1;
+
+        let res = sqlx::query(
+            "INSERT INTO categories (name, sort_order, is_default, include_update, auto_download)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(trimmed)
+        .bind(next_order)
+        .bind(i64::from(input.is_default))
+        .bind(i64::from(input.include_update))
+        .bind(i64::from(input.auto_download))
+        .execute(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let id = CategoryId(res.last_insert_rowid());
+        load_category(&mut self.0, id).await
+    }
+
+    pub async fn patch_category(
+        &mut self,
+        id: CategoryId,
+        patch: &CategoryPatch,
+    ) -> DomainResult<Category> {
+        let current = load_category(&mut self.0, id).await?;
+        let name = match patch.name.as_deref() {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    return Err(DomainError::Validation(
+                        "category name must not be empty".to_owned(),
+                    ));
+                }
+                t.to_owned()
+            }
+            None => current.name,
+        };
+
+        sqlx::query(
+            "UPDATE categories
+             SET name = ?, sort_order = ?, is_default = ?, include_update = ?, auto_download = ?
+             WHERE id = ?",
+        )
+        .bind(name)
+        .bind(patch.sort_order.unwrap_or(current.sort_order))
+        .bind(i64::from(patch.is_default.unwrap_or(current.is_default)))
+        .bind(i64::from(
+            patch.include_update.unwrap_or(current.include_update),
+        ))
+        .bind(i64::from(
+            patch.auto_download.unwrap_or(current.auto_download),
+        ))
+        .bind(id.get())
+        .execute(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        load_category(&mut self.0, id).await
+    }
+
+    pub async fn set_manga_categories(
+        &mut self,
+        manga_id: MangaId,
+        category_ids: &[CategoryId],
+    ) -> DomainResult<()> {
+        let _ = load_manga(&mut self.0, manga_id).await?;
+        sqlx::query("DELETE FROM manga_categories WHERE manga_id = ?")
+            .bind(manga_id.get())
+            .execute(&mut *self.0)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        for cid in category_ids {
+            sqlx::query(
+                "INSERT OR IGNORE INTO manga_categories (manga_id, category_id) VALUES (?, ?)",
+            )
+            .bind(manga_id.get())
+            .bind(cid.get())
+            .execute(&mut *self.0)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves a numeric source ID to its installed slug, or creates a disabled placeholder row
+    /// (`unmapped.<numeric_id>`) so restored `.tachibk` mangas never fail foreign-key constraints.
+    pub async fn resolve_or_create_backup_source(
+        &mut self,
+        numeric_id: SourceNumericId,
+        fallback_name: &str,
+    ) -> DomainResult<(SourceSlug, bool)> {
+        let existing = sqlx::query("SELECT slug, enabled FROM sources WHERE numeric_id = ?")
+            .bind(numeric_id.get())
+            .fetch_optional(&mut *self.0)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        if let Some(r) = existing {
+            let slug = SourceSlug::parse(r.get::<String, _>("slug"))?;
+            let is_mapped =
+                r.get::<i64, _>("enabled") != 0 && !slug.as_str().starts_with("unmapped.");
+            return Ok((slug, is_mapped));
+        }
+
+        let placeholder =
+            SourceSlug::parse(format!("unmapped.{}", numeric_id.get().unsigned_abs()))?;
+        let now = unix_now();
+        let display = if fallback_name.trim().is_empty() {
+            format!("Unmapped Source ({numeric_id})")
+        } else {
+            fallback_name.trim().to_owned()
+        };
+
+        sqlx::query(
+            "INSERT INTO sources (slug, numeric_id, driver_kind, name, lang, version, enabled, installed_at)
+             VALUES (?, ?, 'native', ?, 'multi', 1, 0, ?)
+             ON CONFLICT(slug) DO NOTHING",
+        )
+        .bind(placeholder.as_str())
+        .bind(numeric_id.get())
+        .bind(display)
+        .bind(now)
+        .execute(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        Ok((placeholder, false))
+    }
+
+    /// Monotonically merges a chapter from a `.tachibk` backup (OR-merging `is_read`/`is_bookmarked` and `MAX(last_page_read)`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn merge_backup_chapter(
+        &mut self,
+        manga_id: MangaId,
+        source_key: &str,
+        title: &str,
+        scanlator: Option<&str>,
+        chapter_number: Option<f64>,
+        source_order: i64,
+        uploaded_at: Option<i64>,
+        is_read: bool,
+        is_bookmarked: bool,
+        last_page_read: u32,
+        last_read_at: Option<i64>,
+    ) -> DomainResult<()> {
+        let now = unix_now();
+        sqlx::query(
+            "INSERT INTO chapters (
+                manga_id, source_key, title, chapter_number, source_order, scanlator,
+                uploaded_at, fetched_at, is_read, last_page_read, is_bookmarked, last_read_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(manga_id, source_key) DO UPDATE SET
+                title = CASE WHEN chapters.title = '' THEN excluded.title ELSE chapters.title END,
+                chapter_number = COALESCE(chapters.chapter_number, excluded.chapter_number),
+                scanlator = COALESCE(chapters.scanlator, excluded.scanlator),
+                uploaded_at = COALESCE(chapters.uploaded_at, excluded.uploaded_at),
+                is_read = MAX(chapters.is_read, excluded.is_read),
+                last_page_read = MAX(chapters.last_page_read, excluded.last_page_read),
+                is_bookmarked = MAX(chapters.is_bookmarked, excluded.is_bookmarked),
+                last_read_at = COALESCE(
+                    MAX(chapters.last_read_at, excluded.last_read_at),
+                    chapters.last_read_at, excluded.last_read_at)",
+        )
+        .bind(manga_id.get())
+        .bind(source_key)
+        .bind(title)
+        .bind(chapter_number)
+        .bind(source_order)
+        .bind(scanlator)
+        .bind(uploaded_at)
+        .bind(now)
+        .bind(i64::from(is_read))
+        .bind(i64::from(last_page_read))
+        .bind(i64::from(is_bookmarked))
+        .bind(last_read_at)
+        .execute(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn upsert_manga_track(
+        &mut self,
+        manga_id: MangaId,
+        input: &UpsertMangaTrack,
+        mark_pending: bool,
+    ) -> DomainResult<MangaTrack> {
+        let _ = load_manga(&mut self.0, manga_id).await?;
+        sqlx::query(
+            "INSERT INTO manga_tracks (
+                manga_id, tracker_id, remote_id, remote_url, title,
+                last_chapter_read, total_chapters, status, score, sync_pending
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(manga_id, tracker_id) DO UPDATE SET
+                remote_id = excluded.remote_id,
+                remote_url = COALESCE(excluded.remote_url, manga_tracks.remote_url),
+                title = excluded.title,
+                last_chapter_read = MAX(manga_tracks.last_chapter_read, excluded.last_chapter_read),
+                total_chapters = CASE WHEN excluded.total_chapters > 0 THEN excluded.total_chapters ELSE manga_tracks.total_chapters END,
+                status = CASE WHEN excluded.status > 0 THEN excluded.status ELSE manga_tracks.status END,
+                score = CASE WHEN excluded.score > 0 THEN excluded.score ELSE manga_tracks.score END,
+                sync_pending = MAX(manga_tracks.sync_pending, excluded.sync_pending)",
+        )
+        .bind(manga_id.get())
+        .bind(&input.tracker_id)
+        .bind(&input.remote_id)
+        .bind(&input.remote_url)
+        .bind(&input.title)
+        .bind(input.last_chapter_read)
+        .bind(i64::from(input.total_chapters))
+        .bind(i64::from(input.status))
+        .bind(input.score)
+        .bind(i64::from(mark_pending))
+        .execute(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let row = sqlx::query("SELECT * FROM manga_tracks WHERE manga_id = ? AND tracker_id = ?")
+            .bind(manga_id.get())
+            .bind(&input.tracker_id)
+            .fetch_one(&mut *self.0)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(decode_manga_track_row(&row))
+    }
+}
+
+async fn load_manga(conn: &mut SqliteConnection, id: MangaId) -> DomainResult<Manga> {
+    let row = sqlx::query(
+            "SELECT m.*,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id) AS chapter_count,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0) AS unread_count,
+                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_downloaded = 1) AS downloaded_count
+             FROM mangas m
+             WHERE m.id = ?",
+        )
+        .bind(id.get())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| DomainError::NotFound(format!("manga {id} not found")))?;
+
+    let cat_rows = sqlx::query(
+        "SELECT category_id FROM manga_categories WHERE manga_id = ? ORDER BY category_id ASC",
+    )
+    .bind(id.get())
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?;
+
+    let category_ids = cat_rows
+        .into_iter()
+        .map(|r| CategoryId(r.get::<i64, _>("category_id")))
+        .collect();
+
+    decode_manga_row(&row, category_ids)
+}
+
+async fn load_category(conn: &mut SqliteConnection, id: CategoryId) -> DomainResult<Category> {
+    let row = sqlx::query(
+        "SELECT c.*,
+                (SELECT COUNT(*) FROM manga_categories mc
+                 JOIN mangas m ON m.id = mc.manga_id
+                 WHERE mc.category_id = c.id AND m.in_library = 1) AS manga_count
+             FROM categories c WHERE c.id = ?",
+    )
+    .bind(id.get())
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(map_sqlx_err)?
+    .ok_or_else(|| DomainError::NotFound(format!("category {id} not found")))?;
+    Ok(decode_category_row(&row))
 }
 
 fn decode_manga_row(
@@ -1827,14 +1959,13 @@ fn map_sqlx_err(err: sqlx::Error) -> DomainError {
     {
         return DomainError::Conflict(db_err.message().to_owned());
     }
-    let _ = ContentRating::Safe;
-    let _ = DriverKind::Local;
     DomainError::Storage(err.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tachirust_domain::{ContentRating, DriverKind};
 
     #[tokio::test]
     async fn split_wal_storage_preserves_progress_and_supports_fts_and_crash_recovery() {
@@ -1964,5 +2095,123 @@ mod tests {
         let claimed = db.claim_next_download_job().await;
         assert!(claimed.as_ref().is_ok_and(Option::is_some));
         assert_eq!(db.recover_interrupted_downloads().await.ok(), Some(1));
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn descriptor(slug: &str) -> DomainResult<SourceDescriptor> {
+        let slug = SourceSlug::parse(slug)?;
+        Ok(SourceDescriptor {
+            numeric_id: slug.deterministic_numeric_id(),
+            slug,
+            driver_kind: DriverKind::Declarative,
+            name: "Test".to_owned(),
+            lang: "en".to_owned(),
+            version: 1,
+            base_url: None,
+            content_rating: ContentRating::Safe,
+            supports_latest: true,
+        })
+    }
+
+    fn details(key: &str) -> MangaDetails {
+        MangaDetails {
+            source_key: key.to_owned(),
+            title: key.to_owned(),
+            author: None,
+            artist: None,
+            description: None,
+            genres: Vec::new(),
+            status: PublicationStatus::Ongoing,
+            cover_url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_installed_after_restore_takes_over_its_mangas() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        let real = descriptor("en.demo")?;
+
+        let mut tx = db.begin_write().await?;
+        let (slug, mapped) = tx
+            .resolve_or_create_backup_source(real.numeric_id, "Demo")
+            .await?;
+        assert!(!mapped);
+        let restored = SourceDescriptor {
+            slug,
+            ..real.clone()
+        };
+        let manga = tx.upsert_manga(&restored, &details("m"), true).await?;
+        tx.commit().await?;
+
+        db.upsert_installed_source(&real, Some("demo.toml"), None)
+            .await?;
+        assert_eq!(db.get_manga(manga.id).await?.source_slug, real.slug);
+        assert_eq!(db.list_all_stored_sources().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_write_transaction_leaves_nothing_behind() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        let src = descriptor("en.demo")?;
+        db.upsert_source(&src).await?;
+        let mut tx = db.begin_write().await?;
+        tx.upsert_manga(&src, &details("m"), true).await?;
+        drop(tx);
+        assert_eq!(db.count_library_mangas().await?, 0);
+        // The writer connection is usable again.
+        db.upsert_manga(&src, &details("m"), true).await?;
+        assert_eq!(db.count_library_mangas().await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_download_waits_and_gives_up_after_three_attempts() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        let src = descriptor("en.demo")?;
+        db.upsert_source(&src).await?;
+        let manga = db.upsert_manga(&src, &details("m"), true).await?;
+        let remote = RemoteChapter {
+            source_key: "c".to_owned(),
+            url: None,
+            title: "c".to_owned(),
+            chapter_number: None,
+            volume_number: None,
+            scanlator: None,
+            uploaded_at: None,
+        };
+        let chapter = db.sync_chapters(manga.id, &[remote]).await?[0].id;
+        let job = db.enqueue_downloads(&[chapter]).await?[0].id;
+
+        for (wait_secs, expected) in [
+            (30, DownloadState::Queued),
+            (120, DownloadState::Queued),
+            (0, DownloadState::Failed),
+        ] {
+            assert!(db.claim_next_download_job().await?.is_some());
+            assert_eq!(db.fail_download_job(job, "offline").await?, Some(expected));
+            assert!(db.claim_next_download_job().await?.is_none(), "must wait");
+            sqlx::query("UPDATE download_jobs SET updated_at = updated_at - ?")
+                .bind(wait_secs)
+                .execute(&db.writer)
+                .await?;
+        }
+        db.retry_download_job(job).await?;
+        assert!(db.claim_next_download_job().await?.is_some());
+        assert!(db.retry_download_job(job).await.is_err(), "already running");
+
+        db.delete_download_job(job).await?;
+        assert_eq!(db.fail_download_job(job, "x").await?, None);
+        assert!(
+            db.complete_download_job(job, chapter, "a.cbz", 1, 1)
+                .await
+                .is_err()
+        );
+        assert!(!db.get_chapter(chapter).await?.is_downloaded);
+        Ok(())
     }
 }

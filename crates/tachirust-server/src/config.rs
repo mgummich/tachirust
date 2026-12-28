@@ -31,6 +31,7 @@ pub(crate) struct ServerSection {
     pub(crate) log_level: String,
     pub(crate) enable_embedded_ui: bool,
     pub(crate) enable_suwayomi_compat: bool,
+    pub(crate) allowed_hosts: Vec<String>,
 }
 
 impl Default for ServerSection {
@@ -41,6 +42,7 @@ impl Default for ServerSection {
             log_level: "info".to_owned(),
             enable_embedded_ui: true,
             enable_suwayomi_compat: true,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -260,6 +262,11 @@ fn apply_env_overrides(cfg: &mut AppConfig) -> DomainResult<()> {
         && !v.is_empty()
     {
         cfg.server.enable_suwayomi_compat = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
+    }
+    if let Ok(v) = std::env::var("TACHIRUST_ALLOWED_HOSTS")
+        && !v.trim().is_empty()
+    {
+        cfg.server.allowed_hosts = v.split(',').map(|h| h.trim().to_owned()).collect();
     }
     if let Ok(v) = std::env::var("TACHIRUST_FLARESOLVERR_URL") {
         cfg.network.flaresolverr_url = (!v.trim().is_empty()).then_some(v);

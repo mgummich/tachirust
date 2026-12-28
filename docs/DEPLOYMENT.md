@@ -40,6 +40,8 @@ docker compose --profile flaresolverr up -d
 
 Because TachiRust serves Server-Sent Events (`/api/v1/events`) and optional GraphQL WebSocket subscriptions (`/api/graphql`), configure your TLS reverse proxy for streaming connections.
 
+If you use a public host name without TachiRust's own `[auth]` credentials, list it in `server.allowed_hosts` (`TACHIRUST_ALLOWED_HOSTS`); other public names get `403`. The proxy must pass the original `Host` header, as below.
+
 ### Caddy (`Caddyfile`)
 ```caddyfile
 manga.example.com {

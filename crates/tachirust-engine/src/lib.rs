@@ -4,13 +4,13 @@ pub mod plugins;
 pub mod transcode;
 pub mod updater;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, OnceCell, broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
@@ -35,6 +35,11 @@ use tachirust_trackers::TrackerHub;
 pub use transcode::ImageTranscoder;
 pub use updater::UpdaterConfig;
 use updater::UpdaterProgressState;
+
+/// Sources sign image URLs for a limited time (MangaDex: 15 minutes), so keep lists well below that.
+const PAGE_LIST_TTL: Duration = Duration::from_secs(300);
+
+type CachedPageList = (Instant, Arc<OnceCell<Vec<PageRef>>>);
 
 #[derive(Debug, Clone)]
 pub struct BackupConfig {
@@ -73,7 +78,7 @@ impl Default for EngineConfig {
             wasm_limits: WasmSandboxLimits::default(),
             updater: UpdaterConfig::default(),
             backup: BackupConfig::default(),
-            max_concurrent_transcodes: 2,
+            max_concurrent_transcodes: 1,
         }
     }
 }
@@ -82,6 +87,7 @@ pub struct AppEngine {
     pub(crate) db: SqliteStorage,
     archive: ArchiveManager,
     page_cache: DiskPageCache,
+    page_lists: tokio::sync::Mutex<HashMap<ChapterId, CachedPageList>>,
     cover_cache: DiskPageCache,
     cover_cache_dir: PathBuf,
     pub(crate) sources: SourceRegistry,
@@ -147,6 +153,7 @@ impl AppEngine {
             db,
             archive,
             page_cache,
+            page_lists: tokio::sync::Mutex::new(HashMap::new()),
             cover_cache,
             cover_cache_dir,
             sources,
@@ -231,8 +238,22 @@ impl AppEngine {
         Ok(engine)
     }
 
+    /// Tells workers, updates and event streams to stop, without waiting for them.
+    pub fn begin_shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+    }
+
+    #[must_use]
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        *self.shutdown_tx.borrow()
+    }
+
     pub async fn shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.begin_shutdown();
         self.download_wake.notify_waiters();
         self.tracker_wake.notify_waiters();
         let handles: Vec<JoinHandle<()>> = {
@@ -406,7 +427,8 @@ impl AppEngine {
 
         let _ = self
             .db
-            .upsert_manga(src.descriptor(), &details, current.in_library)
+            // `false` keeps the stored library state and never re-adds default categories.
+            .upsert_manga(src.descriptor(), &details, false)
             .await?;
         let synced = self.db.sync_chapters(id, &chapters).await?;
 
@@ -482,9 +504,19 @@ impl AppEngine {
             .await
             .map_err(|e| DomainError::Storage(format!("failed renaming custom cover: {e}")))?;
 
-        self.db
+        let previous = self.db.get_custom_cover_path(id).await?;
+        let manga = self
+            .db
             .set_custom_cover_path(id, Some(&final_path.to_string_lossy()))
-            .await
+            .await?;
+        // Another image format means another file name; nothing else would remove the old one.
+        if let Some(old) = previous.map(PathBuf::from)
+            && old != final_path
+            && old.starts_with(&self.cover_cache_dir)
+        {
+            let _ = tokio::fs::remove_file(old).await;
+        }
+        Ok(manga)
     }
 
     pub async fn clear_custom_manga_cover(&self, id: MangaId) -> DomainResult<Manga> {
@@ -552,12 +584,20 @@ impl AppEngine {
         chapter_id: ChapterId,
         patch: &ChapterPatch,
     ) -> DomainResult<Chapter> {
-        let mut updated = self.db.patch_chapter(chapter_id, patch).await?;
-        if updated.is_read
-            && let Some(ch_num) = updated.chapter_number
+        let updated = self.db.patch_chapter(chapter_id, patch).await?;
+        if patch.is_read == Some(true) {
+            self.after_chapter_read(&updated).await;
+            return self.db.get_chapter(chapter_id).await;
+        }
+        Ok(updated)
+    }
+
+    /// Follow-up work for every way a chapter can become read: tracker sync and `delete_after_read`.
+    async fn after_chapter_read(&self, chapter: &Chapter) {
+        if let Some(num) = chapter.chapter_number
             && self
                 .db
-                .advance_tracks_for_manga(updated.manga_id, ch_num)
+                .advance_tracks_for_manga(chapter.manga_id, num)
                 .await
                 .unwrap_or(0)
                 > 0
@@ -565,15 +605,11 @@ impl AppEngine {
             self.tracker_wake.notify_one();
         }
         if self.delete_after_read
-            && patch.is_read == Some(true)
-            && updated.is_downloaded
-            && let Some(ref rel) = updated.archive_rel_path
+            && chapter.is_downloaded
+            && let Err(err) = self.delete_chapter_download(chapter.id).await
         {
-            let _ = self.archive.delete_download(rel).await;
-            let _ = self.db.clear_chapter_download(chapter_id).await;
-            updated = self.db.get_chapter(chapter_id).await?;
+            warn!(chapter_id = chapter.id.get(), error = %err, "delete_after_read failed");
         }
-        Ok(updated)
     }
 
     pub async fn batch_update_chapters(
@@ -587,22 +623,10 @@ impl AppEngine {
             .batch_update_chapters(chapter_ids, is_read, is_bookmarked)
             .await?;
         if is_read == Some(true) {
-            let mut woke = false;
             for &cid in chapter_ids {
-                if let Ok(ch) = self.db.get_chapter(cid).await
-                    && let Some(num) = ch.chapter_number
-                    && self
-                        .db
-                        .advance_tracks_for_manga(ch.manga_id, num)
-                        .await
-                        .unwrap_or(0)
-                        > 0
-                {
-                    woke = true;
+                if let Ok(ch) = self.db.get_chapter(cid).await {
+                    self.after_chapter_read(&ch).await;
                 }
-            }
-            if woke {
-                self.tracker_wake.notify_one();
             }
         }
         Ok(updated)
@@ -631,15 +655,40 @@ impl AppEngine {
 
         let manga = self.db.get_manga(chapter.manga_id).await?;
         let src = self.sources.get(manga.source_slug.as_str())?;
-        let pages = src
-            .fetch_page_list(&manga.source_key, &chapter.source_key)
-            .await?;
+        let pages = self.page_list(&src, &manga, &chapter).await?;
 
         let count = pages.len() as u32;
         if chapter.page_count != Some(count) {
             let _ = self.db.set_chapter_page_count(chapter_id, count).await;
         }
 
+        Ok(pages)
+    }
+
+    /// Page list of a chapter, kept for a few minutes because readers request one page at a time.
+    /// Parallel requests for the same chapter share a single upstream call.
+    async fn page_list(
+        &self,
+        src: &Arc<dyn tachirust_domain::MangaSource>,
+        manga: &Manga,
+        chapter: &Chapter,
+    ) -> DomainResult<Vec<PageRef>> {
+        let fetch = || src.fetch_page_list(&manga.source_key, &chapter.source_key);
+        if manga.source_slug.as_str() == "local" {
+            return fetch().await;
+        }
+        let cell = {
+            let mut lists = self.page_lists.lock().await;
+            lists.retain(|_, (created, _)| created.elapsed() < PAGE_LIST_TTL);
+            let (_, cell) = lists
+                .entry(chapter.id)
+                .or_insert_with(|| (Instant::now(), Arc::default()));
+            Arc::clone(cell)
+        };
+        let pages = cell.get_or_try_init(fetch).await?.clone();
+        if pages.is_empty() {
+            self.page_lists.lock().await.remove(&chapter.id);
+        }
         Ok(pages)
     }
 
@@ -678,9 +727,7 @@ impl AppEngine {
         // 3. Upstream / local source fetch with magic-byte validation.
         let manga = self.db.get_manga(chapter.manga_id).await?;
         let src = self.sources.get(manga.source_slug.as_str())?;
-        let pages = src
-            .fetch_page_list(&manga.source_key, &chapter.source_key)
-            .await?;
+        let pages = self.page_list(&src, &manga, &chapter).await?;
 
         let total = pages.len() as u32;
         if chapter.page_count != Some(total) {
@@ -698,7 +745,12 @@ impl AppEngine {
                 locator: page_ref.locator.clone(),
                 headers: page_ref.headers.clone(),
             })
-            .await?;
+            .await;
+        if payload.is_err() {
+            // The signed URLs may have expired: fetch a new list on the next try.
+            self.page_lists.lock().await.remove(&chapter.id);
+        }
+        let payload = payload?;
 
         if manga.source_slug.as_str() != "local" {
             let _ = self.page_cache.put(&cache_key, &payload.bytes).await;
@@ -725,10 +777,11 @@ impl AppEngine {
         self.transcoder.apply(raw, transform).await
     }
 
-    pub async fn read_downloaded_cbz_bytes(
+    /// Opens a downloaded CBZ for streaming: file name, open file and size in bytes.
+    pub async fn open_downloaded_cbz(
         &self,
         chapter_id: ChapterId,
-    ) -> DomainResult<(String, Vec<u8>)> {
+    ) -> DomainResult<(String, tokio::fs::File, u64)> {
         let chapter = self.db.get_chapter(chapter_id).await?;
         let rel = chapter.archive_rel_path.ok_or_else(|| {
             DomainError::NotFound(format!("chapter {chapter_id} is not downloaded"))
@@ -738,10 +791,12 @@ impl AppEngine {
             || format!("chapter_{chapter_id}.cbz"),
             |n| n.to_string_lossy().into_owned(),
         );
-        let bytes = tokio::fs::read(&path).await.map_err(|e| {
+        let missing = |e: std::io::Error| {
             DomainError::NotFound(format!("downloaded CBZ file missing on disk: {e}"))
-        })?;
-        Ok((file_name, bytes))
+        };
+        let file = tokio::fs::File::open(&path).await.map_err(missing)?;
+        let size = file.metadata().await.map_err(missing)?.len();
+        Ok((file_name, file, size))
     }
 
     async fn record_streamed_progress(
@@ -765,17 +820,9 @@ impl AppEngine {
                     },
                 )
                 .await;
-            if new_read
-                && let Some(num) = chapter.chapter_number
-                && self
-                    .db
-                    .advance_tracks_for_manga(chapter.manga_id, num)
-                    .await
-                    .unwrap_or(0)
-                    > 0
-            {
-                self.tracker_wake.notify_one();
-            }
+        }
+        if completed {
+            self.after_chapter_read(chapter).await;
         }
     }
 
@@ -977,21 +1024,14 @@ impl AppEngine {
             if !self.downloads_paused.load(Ordering::Relaxed) {
                 match self.db.claim_next_download_job().await {
                     Ok(Some(job)) => {
-                        if let Err(err) = self.execute_download_job(&job).await {
-                            warn!(
-                                worker = worker_idx,
-                                job_id = job.id.get(),
-                                chapter_id = job.chapter_id.get(),
-                                error = %err,
-                                "download job failed"
-                            );
-                            let msg = err.to_string();
-                            let _ = self.db.fail_download_job(job.id, &msg).await;
-                            self.emit(DomainEvent::DownloadFailed {
-                                job_id: job.id,
-                                chapter_id: job.chapter_id,
-                                error: msg,
-                            });
+                        tokio::select! {
+                            res = self.execute_download_job(&job) => {
+                                if let Err(err) = res {
+                                    self.record_failed_download(worker_idx, &job, &err).await;
+                                }
+                            }
+                            // The job stays `downloading`; the next start queues it again.
+                            () = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => break,
                         }
                         continue;
                     }
@@ -1012,6 +1052,33 @@ impl AppEngine {
                 () = tokio::time::sleep(Duration::from_secs(3)) => {}
             }
         }
+    }
+
+    async fn record_failed_download(&self, worker: usize, job: &DownloadJob, err: &DomainError) {
+        let msg = err.to_string();
+        let event = match self.db.fail_download_job(job.id, &msg).await {
+            Ok(None) => {
+                info!(job_id = job.id.get(), "download job cancelled");
+                return;
+            }
+            Ok(Some(DownloadState::Queued)) => DomainEvent::DownloadQueued {
+                job_id: job.id,
+                chapter_id: job.chapter_id,
+            },
+            _ => DomainEvent::DownloadFailed {
+                job_id: job.id,
+                chapter_id: job.chapter_id,
+                error: msg,
+            },
+        };
+        warn!(
+            worker,
+            job_id = job.id.get(),
+            chapter_id = job.chapter_id.get(),
+            error = %err,
+            "download attempt failed"
+        );
+        self.emit(event);
     }
 
     async fn execute_download_job(&self, job: &DownloadJob) -> DomainResult<()> {
@@ -1122,9 +1189,15 @@ impl AppEngine {
             .write_cbz_atomic(job.id.get(), &rel_cbz, comic_info, staged)
             .await?;
 
-        self.db
+        if let Err(err) = self
+            .db
             .complete_download_job(job.id, job.chapter_id, &rel_cbz, size_bytes, total)
-            .await?;
+            .await
+        {
+            // Cancelled while packaging: do not leave a file nobody knows about.
+            let _ = self.archive.delete_download(&rel_cbz).await;
+            return Err(err);
+        }
 
         self.emit(DomainEvent::DownloadCompleted {
             job_id: job.id,

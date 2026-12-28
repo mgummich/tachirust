@@ -152,10 +152,10 @@ impl MangaSource for MangaDexSource {
         validate_md_id(manga_key)?;
         let mut out = Vec::new();
         let mut offset = 0_u32;
-        let page_limit = 100_u32;
+        let page_limit = 500_u32;
 
-        // Bound maximum paginated requests (15 pages = 1,500 chapters) for safety.
-        for _ in 0..15 {
+        // 20 full pages reach 10,000 entries, the highest offset the MangaDex API accepts.
+        for _ in 0..20 {
             let url = format!(
                 "{API_BASE}/manga/{manga_key}/feed?limit={page_limit}&offset={offset}\
                  &translatedLanguage[]={}&includes[]=scanlation_group\

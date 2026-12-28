@@ -24,10 +24,11 @@ pub use error::ApiError;
 pub struct ApiState {
     pub engine: Arc<AppEngine>,
     pub auth: Option<Arc<BasicAuthCredentials>>,
+    pub allowed_hosts: Arc<[String]>,
 }
 
 pub fn build_router(engine: Arc<AppEngine>, auth: Option<BasicAuthCredentials>) -> Router {
-    build_router_with_extra(engine, auth, true, Router::new())
+    build_router_with_extra(engine, auth, true, Router::new(), &[])
 }
 
 pub fn build_router_with_extra(
@@ -35,10 +36,15 @@ pub fn build_router_with_extra(
     auth: Option<BasicAuthCredentials>,
     enable_embedded_ui: bool,
     extra_protected_routes: Router,
+    allowed_hosts: &[String],
 ) -> Router {
     let state = ApiState {
         engine,
         auth: auth.map(Arc::new),
+        allowed_hosts: allowed_hosts
+            .iter()
+            .map(|h| auth::host_name(h.trim()))
+            .collect(),
     };
 
     let app = Router::new()
@@ -57,8 +63,12 @@ pub fn build_router_with_extra(
     app.with_state(state.clone())
         .merge(extra_protected_routes)
         .route_layer(middleware::from_fn_with_state(
-            state,
+            state.clone(),
             auth::require_basic_auth,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state,
+            auth::reject_foreign_sites,
         ))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())

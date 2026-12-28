@@ -1,15 +1,17 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.89-bookworm AS builder
+FROM rust:1.94-bookworm AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-RUN cargo build --release --locked -p tachirust-server
+RUN cargo build --release --locked -p tachirust-server && mkdir /data
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 
 COPY --from=builder /src/target/release/tachirust /usr/local/bin/tachirust
+# New volumes copy this owner; without it the nonroot user cannot write to /data.
+COPY --from=builder --chown=nonroot:nonroot /data /data
 
 ENV TACHIRUST_BIND_ADDR="0.0.0.0:4567" \
     TACHIRUST_DATA_DIR="/data" \

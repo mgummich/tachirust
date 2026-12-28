@@ -204,7 +204,7 @@ Enqueues one or more chapters for atomic `.cbz` download:
 Pauses or resumes background download workers.
 
 ### `POST /api/v1/downloads/{job_id}/retry` | `DELETE /api/v1/downloads/{job_id}`
-Retries a failed job or cancels/removes a job.
+Retries a job in state `failed` (other states return `404`), or cancels/removes a job, also while it is downloading. Failed attempts are repeated automatically after 30 seconds and 2 minutes before the job becomes `failed`.
 
 ### `DELETE /api/v1/chapters/{id}/download`
 Deletes a chapter's downloaded `.cbz` archive from disk and clears `is_downloaded`.

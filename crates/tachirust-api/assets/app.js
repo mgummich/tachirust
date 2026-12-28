@@ -825,11 +825,10 @@
     const file = $("backup-file").files[0];
     if (!file) return toast("Select a .tachibk or .proto.gz file first");
     try {
-      const buf = await file.arrayBuffer();
-      const b64 = arrayBufferToBase64(buf);
       const rep = await api("/api/v1/backups/import", {
         method: "POST",
-        json: { backup_base64: b64 },
+        headers: { "Content-Type": "application/gzip" },
+        body: file,
       });
       toast(`Restored ${rep.mangas_restored} mangas & merged ${rep.chapters_merged} chapters`);
     } catch (e) {

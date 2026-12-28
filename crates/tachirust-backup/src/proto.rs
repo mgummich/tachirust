@@ -18,6 +18,13 @@ pub struct ProtoBackupCategory {
     pub order: Option<i64>,
     #[prost(int64, optional, tag = "100")]
     pub flags: Option<i64>,
+    // TachiRust-only settings. Other apps skip unknown field numbers.
+    #[prost(bool, optional, tag = "9001")]
+    pub is_default: Option<bool>,
+    #[prost(bool, optional, tag = "9002")]
+    pub include_update: Option<bool>,
+    #[prost(bool, optional, tag = "9003")]
+    pub auto_download: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]

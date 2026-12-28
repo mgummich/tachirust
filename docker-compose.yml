@@ -13,11 +13,13 @@ services:
       # Set credentials before exposing on LAN/WAN:
       # TACHIRUST_AUTH_USERNAME: "reader"
       # TACHIRUST_AUTH_PASSWORD: "change-me-strong-password"
-      # Uncomment when running with `--profile flaresolverr`:
-      # TACHIRUST_FLARESOLVERR_URL: "http://flaresolverr:8191/v1"
+      # Without credentials, public host names must be listed (comma-separated):
+      # TACHIRUST_ALLOWED_HOSTS: "manga.example.com"
+      # Taken from your shell; empty means FlareSolverr is off.
+      TACHIRUST_FLARESOLVERR_URL: "${TACHIRUST_FLARESOLVERR_URL:-}"
     volumes:
       - tachirust_data:/data
-    mem_limit: 128m
+    mem_limit: 384m
     security_opt:
       - no-new-privileges:true
 

@@ -17,7 +17,7 @@ Restart=on-failure
 RestartSec=3
 
 # Resource & Sandboxing Hardening
-MemoryMax=128M
+MemoryMax=384M
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
