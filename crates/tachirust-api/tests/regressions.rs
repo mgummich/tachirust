@@ -12,7 +12,9 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-use tachirust_api::{BasicAuthCredentials, build_router, build_router_with_extra};
+use tachirust_api::{
+    ApiRouterConfig, BasicAuthCredentials, IpCidr, build_router, build_router_with_config,
+};
 use tachirust_domain::{
     CategoryId, ContentRating, CreateCategory, DomainError, DomainResult, DriverKind, FilterValue,
     ImageRequest, ListingKind, MangaDetails, MangaId, MangaPage, MangaSource, MediaPayload,
@@ -163,8 +165,11 @@ async fn foreign_websites_cannot_drive_the_server() -> TestResult {
         }
         req.body(Body::empty())
     };
-    let allowed = ["Manga.Example.com".to_owned()];
-    let open = build_router_with_extra(fx.engine.clone(), None, true, Router::new(), &allowed);
+    let allowed = vec!["Manga.Example.com".to_owned()];
+    let open = build_router_with_config(
+        fx.engine.clone(),
+        ApiRouterConfig::new().with_allowed_hosts(allowed),
+    );
 
     for (host, origin, expected) in [
         ("localhost:4567", None, StatusCode::NO_CONTENT),
@@ -486,36 +491,37 @@ async fn wrong_passwords_are_sharded_per_client_subnet_without_blocking_other_cl
 async fn trusted_proxy_extracts_rightmost_untrusted_xff_and_rejects_spoofing() -> TestResult {
     use axum::extract::connect_info::ConnectInfo;
     use std::net::SocketAddr;
-    use tachirust_api::{IpCidr, build_router_with_proxies};
 
     let fx = Fixture::new(EngineConfig::default()).await?;
-    let trusted = [IpCidr::parse("127.0.0.1/32")?];
-    let app = build_router_with_proxies(
+    let trusted = vec![IpCidr::parse("127.0.0.1/32")?];
+    let app = build_router_with_config(
         fx.engine.clone(),
-        Some(BasicAuthCredentials::new("reader", "secret")),
-        false,
-        axum::Router::new(),
-        &[],
-        &trusted,
+        ApiRouterConfig::new()
+            .with_auth(Some(BasicAuthCredentials::new("reader", "secret")))
+            .with_embedded_ui(false)
+            .with_trusted_proxies(trusted),
     );
     let proxy_peer: SocketAddr = "127.0.0.1:44300".parse()?;
 
-    let mk_proxied_login = |xff: &str, pass: &str| {
-        Request::post("/api/v1/auth/login")
+    let mk_proxied_login = |xff: &str, proto: Option<&str>, pass: &str| {
+        let mut builder = Request::post("/api/v1/auth/login")
             .header(header::CONTENT_TYPE, "application/json")
             .header("x-forwarded-for", xff)
-            .extension(ConnectInfo(proxy_peer))
-            .body(Body::from(format!(
-                r#"{{"username":"reader","password":"{pass}"}}"#
-            )))
+            .extension(ConnectInfo(proxy_peer));
+        if let Some(p) = proto {
+            builder = builder.header("x-forwarded-proto", p);
+        }
+        builder.body(Body::from(format!(
+            r#"{{"username":"reader","password":"{pass}"}}"#
+        )))
     };
 
     // Attacker (`198.51.100.10`) rotates spoofed leftmost X-Forwarded-For values on each attempt;
     // right-to-left hop resolution pins all 3 requests to `198.51.100.10`'s backoff bucket.
-    let att1 = mk_proxied_login("10.0.0.1, 198.51.100.10", "bad-1")?;
-    let att2 = mk_proxied_login("10.0.0.2, 198.51.100.10", "bad-2")?;
-    let att3 = mk_proxied_login("203.0.113.99, 198.51.100.10", "bad-3")?;
-    let legit = mk_proxied_login("203.0.113.99", "secret")?;
+    let att1 = mk_proxied_login("10.0.0.1, 198.51.100.10", None, "bad-1")?;
+    let att2 = mk_proxied_login("10.0.0.2, 198.51.100.10", None, "bad-2")?;
+    let att3 = mk_proxied_login("203.0.113.99, 198.51.100.10", None, "bad-3")?;
+    let legit = mk_proxied_login("203.0.113.99", Some("https"), "secret")?;
 
     let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
     let attacker_flood = tokio::spawn(async move {
@@ -525,12 +531,31 @@ async fn trusted_proxy_extracts_rightmost_untrusted_xff_and_rejects_spoofing() -
     });
 
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let Ok(legit_resp) = app.oneshot(legit).await;
+    let Ok(legit_resp) = app.clone().oneshot(legit).await;
     assert_eq!(legit_resp.status(), StatusCode::OK);
+    let set_cookie = legit_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        set_cookie.contains("; Secure"),
+        "HTTPS reverse-proxy login must set `; Secure` cookie attribute: {set_cookie}"
+    );
     assert!(
         !attacker_flood.is_finished(),
         "legitimate proxied client must succeed immediately despite attacker rotating leftmost XFF"
     );
+
+    // Plain HTTP login omits `; Secure` so LAN HTTP deployments remain functional.
+    let plain_http_req = mk_proxied_login("203.0.113.99", Some("http"), "secret")?;
+    let Ok(plain_resp) = app.oneshot(plain_http_req).await;
+    let plain_cookie = plain_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(!plain_cookie.contains("; Secure"));
 
     let (s1, s2, s3) = attacker_flood.await?;
     assert_eq!(s1, StatusCode::UNAUTHORIZED);
@@ -632,5 +657,599 @@ async fn rest_and_opds_keyset_pagination_walk_library_without_duplicates_or_gaps
     );
 
     fx.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_auth_sessions_survive_restart_invalidate_on_password_rotation_and_honor_logout()
+-> TestResult {
+    let dir = tempfile::tempdir()?;
+    let paths = DataPaths::initialize(dir.path()).await?;
+    let http = HardenedHttpClient::new(NetworkConfig::default())?;
+
+    // 1. First server boot: issue a session token via POST /api/v1/auth/login.
+    let engine1 = AppEngine::start(
+        paths.clone(),
+        EngineConfig::default(),
+        SourceRegistry::new(),
+        http.clone(),
+    )
+    .await?;
+    let app1 = build_router(
+        engine1.clone(),
+        Some(BasicAuthCredentials::new("reader", "secret-v1")),
+    );
+    let Ok(login_resp) = app1
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"reader","password":"secret-v1"}"#,
+                ))?,
+        )
+        .await;
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_json: serde_json::Value =
+        serde_json::from_slice(&login_resp.into_body().collect().await?.to_bytes())?;
+    let token_v1 = login_json["token"]
+        .as_str()
+        .ok_or("missing session token")?
+        .to_owned();
+    engine1.shutdown().await;
+
+    // 2. Second server boot (fresh in-memory cache, same credentials): Bearer & Cookie must survive.
+    let engine2 = AppEngine::start(
+        paths.clone(),
+        EngineConfig::default(),
+        SourceRegistry::new(),
+        http,
+    )
+    .await?;
+    let app2 = build_router(
+        engine2.clone(),
+        Some(BasicAuthCredentials::new("reader", "secret-v1")),
+    );
+    assert_eq!(
+        status(
+            &app2,
+            Request::get("/api/v1/health")
+                .header(header::AUTHORIZATION, format!("Bearer {token_v1}"))
+                .body(Body::empty())?
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status(
+            &app2,
+            Request::get("/api/v1/health")
+                .header(header::COOKIE, format!("tachirust_session={token_v1}"))
+                .body(Body::empty())?
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    // 3. Credential rotation (`secret-v2-rotated`): tokens issued under `secret-v1` must be rejected.
+    let app_rotated = build_router(
+        engine2.clone(),
+        Some(BasicAuthCredentials::new("reader", "secret-v2-rotated")),
+    );
+    assert_eq!(
+        status(
+            &app_rotated,
+            Request::get("/api/v1/health")
+                .header(header::AUTHORIZATION, format!("Bearer {token_v1}"))
+                .body(Body::empty())?
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 4. Login under rotated password, then logout -> fresh credential instance must reject revoked token.
+    let Ok(login_v2_resp) = app_rotated
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"username":"reader","password":"secret-v2-rotated"}"#,
+                ))?,
+        )
+        .await;
+    assert_eq!(login_v2_resp.status(), StatusCode::OK);
+    let v2_json: serde_json::Value =
+        serde_json::from_slice(&login_v2_resp.into_body().collect().await?.to_bytes())?;
+    let token_v2 = v2_json["token"]
+        .as_str()
+        .ok_or("missing v2 token")?
+        .to_owned();
+
+    assert_eq!(
+        status(
+            &app_rotated,
+            Request::post("/api/v1/auth/logout")
+                .header(header::AUTHORIZATION, format!("Bearer {token_v2}"))
+                .body(Body::empty())?
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+
+    let app_after_logout = build_router(
+        engine2.clone(),
+        Some(BasicAuthCredentials::new("reader", "secret-v2-rotated")),
+    );
+    assert_eq!(
+        status(
+            &app_after_logout,
+            Request::get("/api/v1/health")
+                .header(header::AUTHORIZATION, format!("Bearer {token_v2}"))
+                .body(Body::empty())?
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 5. Sliding renewal: a session with < 6 days remaining renews SQLite + Set-Cookie once, then debounces for 24h.
+    let sliding_creds = BasicAuthCredentials::new("reader", "secret-v2-rotated");
+    let fp = sliding_creds.credential_fingerprint_hex().to_owned();
+    let aged_token = "tr_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let aged_hash_hex = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+        aged_token.as_bytes(),
+    ));
+    let now = tachirust_domain::unix_timestamp_secs_u64();
+    engine2
+        .store_auth_session(&aged_hash_hex, &fp, now + 2 * 86_400)
+        .await?;
+
+    let app_sliding = build_router(engine2.clone(), Some(sliding_creds));
+    let Ok(first_resp) = app_sliding
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/health")
+                .header(header::COOKIE, format!("tachirust_session={aged_token}"))
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let renewed_cookie = first_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        renewed_cookie.contains("Max-Age=604800"),
+        "aged cookie session must emit refreshed Set-Cookie header: {renewed_cookie}"
+    );
+    let updated_db_exp = engine2
+        .verify_auth_session(&aged_hash_hex, &fp)
+        .await?
+        .unwrap_or(0);
+    assert!(
+        updated_db_exp >= now + 6 * 86_400,
+        "SQLite auth_sessions expires_at must advance to full 7-day window"
+    );
+
+    let Ok(second_resp) = app_sliding
+        .oneshot(
+            Request::get("/api/v1/health")
+                .header(header::COOKIE, format!("tachirust_session={aged_token}"))
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(second_resp.status(), StatusCode::OK);
+    assert!(
+        second_resp.headers().get(header::SET_COOKIE).is_none(),
+        "subsequent requests within 24h must not re-write SQLite or emit Set-Cookie"
+    );
+
+    engine2.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_all_revokes_every_active_session_and_rejects_unauthenticated_callers() -> TestResult
+{
+    let fx = Fixture::new(EngineConfig::default()).await?;
+    let app = build_router(
+        fx.engine.clone(),
+        Some(BasicAuthCredentials::new("reader", "secret-pass")),
+    );
+
+    // Unauthenticated callers cannot trigger global session revocation.
+    assert_eq!(
+        status(
+            &app,
+            Request::post("/api/v1/auth/logout-all").body(Body::empty())?
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut tokens = Vec::new();
+    for _ in 0..3 {
+        let Ok(resp) = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"reader","password":"secret-pass"}"#,
+                    ))?,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
+        let tok = body["token"].as_str().ok_or("missing token")?.to_owned();
+        tokens.push(tok);
+    }
+
+    for tok in &tokens {
+        assert_eq!(
+            status(
+                &app,
+                Request::get("/api/v1/health")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::empty())?
+            )
+            .await,
+            StatusCode::OK
+        );
+    }
+
+    let Ok(logout_all_resp) = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/auth/logout-all")
+                .header(header::AUTHORIZATION, format!("Bearer {}", tokens[0]))
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(logout_all_resp.status(), StatusCode::OK);
+    let clear_cookie = logout_all_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(clear_cookie.contains("Max-Age=0"));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&logout_all_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(payload["revoked_sessions"].as_u64(), Some(3));
+
+    // Every issued token must now fail both in-memory and against a cold SQLite-backed verifier.
+    let fresh_app = build_router(
+        fx.engine.clone(),
+        Some(BasicAuthCredentials::new("reader", "secret-pass")),
+    );
+    for tok in &tokens {
+        for router in [&app, &fresh_app] {
+            assert_eq!(
+                status(
+                    router,
+                    Request::get("/api/v1/health")
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                        .body(Body::empty())?
+                )
+                .await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+
+    fx.engine.shutdown().await;
+    Ok(())
+}
+
+struct MockSearchSource {
+    desc: SourceDescriptor,
+    delay: Duration,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl MangaSource for MockSearchSource {
+    fn descriptor(&self) -> &SourceDescriptor {
+        &self.desc
+    }
+    async fn fetch_listing(&self, _: ListingKind, _: u32) -> DomainResult<MangaPage> {
+        Ok(MangaPage {
+            entries: Vec::new(),
+            has_next_page: false,
+        })
+    }
+    async fn search(&self, query: &str, _: &[FilterValue], _: u32) -> DomainResult<MangaPage> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        if self.fail {
+            return Err(DomainError::Network("upstream 502 bad gateway".to_owned()));
+        }
+        Ok(MangaPage {
+            entries: vec![tachirust_domain::MangaSummary {
+                source_key: format!("{}:{query}", self.desc.slug),
+                title: format!("{} Match for {query}", self.desc.name),
+                cover_url: None,
+            }],
+            has_next_page: false,
+        })
+    }
+    async fn fetch_manga_details(&self, key: &str) -> DomainResult<MangaDetails> {
+        Ok(MangaDetails {
+            source_key: key.to_owned(),
+            title: key.to_owned(),
+            author: None,
+            artist: None,
+            description: None,
+            genres: Vec::new(),
+            status: PublicationStatus::Ongoing,
+            cover_url: None,
+        })
+    }
+    async fn fetch_chapters(&self, _: &str) -> DomainResult<Vec<RemoteChapter>> {
+        Ok(Vec::new())
+    }
+    async fn fetch_page_list(&self, _: &str, _: &str) -> DomainResult<Vec<PageRef>> {
+        Ok(Vec::new())
+    }
+    async fn fetch_image(&self, _: &ImageRequest) -> DomainResult<MediaPayload> {
+        Err(DomainError::NotFound("no image".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn global_multi_source_search_isolates_slow_failing_and_nsfw_sources() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let paths = DataPaths::initialize(dir.path()).await?;
+    let registry = SourceRegistry::new();
+
+    let mk_src = |slug_raw: &str,
+                  name: &str,
+                  rating: ContentRating,
+                  delay_ms: u64,
+                  fail: bool|
+     -> DomainResult<Arc<MockSearchSource>> {
+        let slug = SourceSlug::parse(slug_raw)?;
+        Ok(Arc::new(MockSearchSource {
+            desc: SourceDescriptor {
+                numeric_id: slug.deterministic_numeric_id(),
+                slug,
+                driver_kind: DriverKind::Native,
+                name: name.to_owned(),
+                lang: "en".to_owned(),
+                version: 1,
+                base_url: None,
+                content_rating: rating,
+                supports_latest: true,
+            },
+            delay: Duration::from_millis(delay_ms),
+            fail,
+        }))
+    };
+
+    registry.register(mk_src(
+        "test.alpha",
+        "Alpha",
+        ContentRating::Safe,
+        0,
+        false,
+    )?)?;
+    registry.register(mk_src(
+        "test.broken",
+        "Broken",
+        ContentRating::Safe,
+        0,
+        true,
+    )?)?;
+    registry.register(mk_src("test.nsfw", "Adult", ContentRating::Nsfw, 0, false)?)?;
+    registry.register(mk_src(
+        "test.stalled",
+        "Stalled",
+        ContentRating::Safe,
+        900,
+        false,
+    )?)?;
+
+    let http = HardenedHttpClient::new(NetworkConfig::default())?;
+    let engine = AppEngine::start(paths, EngineConfig::default(), registry, http).await?;
+    let app = build_router(engine.clone(), None);
+
+    let Ok(resp) = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sources/search-all")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"query":"crab","include_nsfw":false,"per_source_timeout_ms":250}"#,
+                ))?,
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(body["total_entries"].as_u64(), Some(1));
+    assert_eq!(body["succeeded_sources"].as_u64(), Some(1));
+    assert_eq!(body["failed_sources"].as_u64(), Some(2));
+    let results = body["results"].as_array().ok_or("missing results array")?;
+    assert_eq!(results.len(), 3, "NSFW source must be filtered out");
+    assert_eq!(results[0]["source"]["slug"].as_str(), Some("test.alpha"));
+    assert!(results[0]["error"].is_null());
+    assert_eq!(results[1]["source"]["slug"].as_str(), Some("test.broken"));
+    assert!(
+        results[1]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("502 bad gateway")
+    );
+    assert_eq!(results[2]["source"]["slug"].as_str(), Some("test.stalled"));
+    assert!(
+        results[2]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out")
+    );
+
+    // Explicit GET subset query
+    let Ok(subset_resp) = app
+        .oneshot(
+            Request::get("/api/v1/sources/search-all?q=rust&sources=test.alpha")
+                .body(Body::empty())?,
+        )
+        .await;
+    assert_eq!(subset_resp.status(), StatusCode::OK);
+    let subset_json: serde_json::Value =
+        serde_json::from_slice(&subset_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(subset_json["results"].as_array().map(Vec::len), Some(1));
+    assert_eq!(subset_json["total_entries"].as_u64(), Some(1));
+
+    engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn on_demand_cbz_export_and_maintenance_verify_repair_and_gc() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let paths = DataPaths::initialize(dir.path()).await?;
+    let slug = SourceSlug::parse("test.slow")?;
+    let source = Arc::new(SlowSource {
+        desc: SourceDescriptor {
+            numeric_id: slug.deterministic_numeric_id(),
+            slug,
+            driver_kind: DriverKind::Native,
+            name: "Slow".to_owned(),
+            lang: "en".to_owned(),
+            version: 1,
+            base_url: None,
+            content_rating: ContentRating::Safe,
+            supports_latest: false,
+        },
+        page_list_calls: AtomicUsize::new(0),
+        image_calls: AtomicUsize::new(0),
+    });
+    let registry = SourceRegistry::new();
+    registry.register(source)?;
+    let http = HardenedHttpClient::new(NetworkConfig::default())?;
+    let engine = AppEngine::start(paths.clone(), EngineConfig::default(), registry, http).await?;
+    let app = build_router(engine.clone(), None);
+
+    let manga = engine
+        .import_from_source("test.slow", "Export Saga", true)
+        .await?;
+    let chapter = engine.list_chapters(manga.id).await?[0].clone();
+    assert!(!chapter.is_downloaded);
+
+    // 1. Export un-downloaded chapter on demand via GET /api/v1/chapters/{id}/cbz
+    let Ok(export_resp) = app
+        .clone()
+        .oneshot(Request::get(format!("/api/v1/chapters/{}/cbz", chapter.id)).body(Body::empty())?)
+        .await;
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    assert_eq!(
+        export_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.comicbook+zip")
+    );
+    let cbz_bytes = export_resp.into_body().collect().await?.to_bytes();
+    assert!(cbz_bytes.starts_with(b"PK"));
+
+    let exported_file = paths.root.join("verify_export.cbz");
+    tokio::fs::write(&exported_file, &cbz_bytes).await?;
+    assert_eq!(
+        tachirust_storage::count_cbz_pages(exported_file.clone()).await?,
+        PAGES
+    );
+    let comic_info = tachirust_storage::read_cbz_comic_info(exported_file).await?;
+    assert_eq!(
+        comic_info.as_ref().and_then(|c| c.series.as_deref()),
+        Some("Export Saga")
+    );
+
+    // Ephemeral export `.cbz.tmp` in `.staging` must have been unlinked on stream drop.
+    let mut staging_rd = tokio::fs::read_dir(paths.downloads_dir.join(".staging")).await?;
+    let mut leftover_exports = 0_usize;
+    while let Some(ent) = staging_rd.next_entry().await? {
+        if ent.file_name().to_string_lossy().starts_with("export_") {
+            leftover_exports += 1;
+        }
+    }
+    assert_eq!(leftover_exports, 0);
+
+    // 2. Download chapter permanently, then corrupt/remove it and plant an orphan CBZ + expired session.
+    engine.enqueue_downloads(&[chapter.id]).await?;
+    let done = eventually(async || {
+        engine
+            .get_chapter(chapter.id)
+            .await
+            .is_ok_and(|c| c.is_downloaded)
+    });
+    assert!(done.await);
+
+    let dl_ch = engine.get_chapter(chapter.id).await?;
+    let rel = dl_ch.archive_rel_path.ok_or("missing archive_rel_path")?;
+    tokio::fs::remove_file(paths.downloads_dir.join(&rel)).await?;
+
+    let orphan_dir = paths.downloads_dir.join("orphan_src").join("stale_series");
+    tokio::fs::create_dir_all(&orphan_dir).await?;
+    let orphan_file = orphan_dir.join("stale.cbz");
+    tokio::fs::write(&orphan_file, b"PK-stale-orphan").await?;
+
+    engine.store_auth_session("expired_hash_1", "fp", 1).await?;
+
+    // Audit without repair detects missing archive + orphan file.
+    let Ok(audit_resp) = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/maintenance/verify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"repair":false}"#))?,
+        )
+        .await;
+    assert_eq!(audit_resp.status(), StatusCode::OK);
+    let audit_json: serde_json::Value =
+        serde_json::from_slice(&audit_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(audit_json["checked_downloaded_chapters"].as_u64(), Some(1));
+    assert_eq!(audit_json["valid_downloaded_chapters"].as_u64(), Some(0));
+    assert_eq!(
+        audit_json["missing_or_corrupt_chapters"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(audit_json["orphan_archive_files"].as_u64(), Some(1));
+
+    // Audit WITH repair clears stale download flag and reconciles manga downloaded_count to 0.
+    let Ok(repair_resp) = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/maintenance/verify")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"repair":true}"#))?,
+        )
+        .await;
+    assert_eq!(repair_resp.status(), StatusCode::OK);
+    assert!(!engine.get_chapter(chapter.id).await?.is_downloaded);
+    assert_eq!(engine.get_manga(manga.id).await?.downloaded_count, 0);
+
+    // Storage GC removes orphan CBZ + empty directory tree and prunes expired session.
+    let Ok(gc_resp) = app
+        .oneshot(
+            Request::post("/api/v1/maintenance/gc")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"remove_orphan_archives":true,"clear_page_cache":true,"prune_expired_sessions":true}"#,
+                ))?,
+        )
+        .await;
+    assert_eq!(gc_resp.status(), StatusCode::OK);
+    let gc_json: serde_json::Value =
+        serde_json::from_slice(&gc_resp.into_body().collect().await?.to_bytes())?;
+    assert_eq!(gc_json["orphan_archives_removed"].as_u64(), Some(1));
+    assert!(!orphan_file.exists());
+    assert!(!paths.downloads_dir.join("orphan_src").exists());
+
+    engine.shutdown().await;
     Ok(())
 }

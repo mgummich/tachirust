@@ -28,6 +28,7 @@
       </nav>
       <div class="spacer"></div>
       <button id="btn-logout" class="btn secondary hidden" type="button">Sign Out</button>
+      <button id="btn-logout-all" class="btn danger hidden" type="button">Sign Out All</button>
     </aside>
 
     <main class="main-area">
@@ -177,21 +178,34 @@
           </div>
 
           <div class="card">
-            <h3>External Trackers (AniList / MAL / MangaUpdates)</h3>
+            <h3>External Trackers (AniList / MAL / Kitsu / Shikimori / MangaUpdates)</h3>
             <div class="form-row">
               <select id="tracker-id" class="select">
                 <option value="anilist">AniList</option>
                 <option value="myanimelist">MyAnimeList</option>
+                <option value="kitsu">Kitsu</option>
+                <option value="shikimori">Shikimori</option>
                 <option value="mangaupdates">MangaUpdates</option>
               </select>
               <input id="tracker-token" class="input" type="password" placeholder="Direct Access Token" />
               <button id="btn-connect-tracker" class="btn primary" type="button">Save Token</button>
             </div>
             <div class="form-row">
-              <input id="tracker-client-id" class="input" placeholder="OAuth2 Client ID (AniList / MAL)" />
+              <input id="tracker-client-id" class="input" placeholder="OAuth2 Client ID (AniList / MAL / Shikimori)" />
               <button id="btn-oauth-tracker" class="btn secondary" type="button">OAuth2 PKCE Login</button>
             </div>
             <div id="trackers-list" class="stack-list compact"></div>
+          </div>
+
+          <div class="card">
+            <h3>Library &amp; Storage Maintenance</h3>
+            <p class="muted">Audit downloaded <code>.cbz</code> archives, custom covers, rollup counters, and reclaim orphaned cache/session storage:</p>
+            <div class="form-row">
+              <button id="btn-maint-verify" class="btn secondary" type="button">Verify Integrity</button>
+              <button id="btn-maint-repair" class="btn primary" type="button">Verify &amp; Repair</button>
+              <button id="btn-maint-gc" class="btn secondary" type="button">Run Storage GC</button>
+            </div>
+            <code id="maintenance-report" class="code-box hidden"></code>
           </div>
 
           <div class="card full-span">

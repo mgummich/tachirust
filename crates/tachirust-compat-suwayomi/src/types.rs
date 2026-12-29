@@ -37,7 +37,7 @@ impl ScalarType for LongString {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
-pub enum MangaStatus {
+pub(crate) enum MangaStatus {
     Unknown,
     Ongoing,
     Completed,
@@ -62,27 +62,27 @@ impl From<PublicationStatus> for MangaStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
-pub enum IncludeOrExclude {
+pub(crate) enum IncludeOrExclude {
     Include,
     Exclude,
     Unset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
-pub enum FetchSourceMangaType {
+pub(crate) enum FetchSourceMangaType {
     Search,
     Popular,
     Latest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
-pub enum DownloaderState {
+pub(crate) enum DownloaderState {
     Started,
     Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
-pub enum DownloadItemState {
+pub(crate) enum DownloadItemState {
     Queued,
     Downloading,
     Finished,
@@ -91,37 +91,37 @@ pub enum DownloadItemState {
 
 #[derive(Debug, Clone, Default, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct PageInfo {
-    pub has_next_page: bool,
-    pub has_previous_page: bool,
-    pub start_cursor: Option<String>,
-    pub end_cursor: Option<String>,
+pub(crate) struct PageInfo {
+    pub(crate) has_next_page: bool,
+    pub(crate) has_previous_page: bool,
+    pub(crate) start_cursor: Option<String>,
+    pub(crate) end_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct AboutServerPayload {
-    pub name: String,
-    pub version: String,
-    pub build_type: String,
-    pub build_time: LongString,
-    pub github: String,
-    pub discord: String,
+pub(crate) struct AboutServerPayload {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) build_type: String,
+    pub(crate) build_time: LongString,
+    pub(crate) github: String,
+    pub(crate) discord: String,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct MetaType {
-    pub key: String,
-    pub value: String,
+pub(crate) struct MetaType {
+    pub(crate) key: String,
+    pub(crate) value: String,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct GlobalMetaNodeList {
-    pub nodes: Vec<MetaType>,
-    pub total_count: usize,
-    pub page_info: PageInfo,
+pub(crate) struct GlobalMetaNodeList {
+    pub(crate) nodes: Vec<MetaType>,
+    pub(crate) total_count: usize,
+    pub(crate) page_info: PageInfo,
 }
 
 // -----------------------------------------------------------------------------
@@ -130,25 +130,25 @@ pub struct GlobalMetaNodeList {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(complex, rename_fields = "camelCase")]
-pub struct MangaType {
-    pub id: i32,
-    pub source_id: LongString,
-    pub url: String,
-    pub title: String,
-    pub thumbnail_url: Option<String>,
-    pub artist: Option<String>,
-    pub author: Option<String>,
-    pub description: Option<String>,
-    pub genre: Vec<String>,
-    pub status: MangaStatus,
-    pub in_library: bool,
-    pub in_library_at: LongString,
-    pub initialized: bool,
-    pub unread_count: i64,
-    pub download_count: i64,
-    pub chapter_count: i64,
+pub(crate) struct MangaType {
+    pub(crate) id: i32,
+    pub(crate) source_id: LongString,
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) thumbnail_url: Option<String>,
+    pub(crate) artist: Option<String>,
+    pub(crate) author: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) genre: Vec<String>,
+    pub(crate) status: MangaStatus,
+    pub(crate) in_library: bool,
+    pub(crate) in_library_at: LongString,
+    pub(crate) initialized: bool,
+    pub(crate) unread_count: i64,
+    pub(crate) download_count: i64,
+    pub(crate) chapter_count: i64,
     #[graphql(skip)]
-    pub category_ids: Vec<CategoryId>,
+    pub(crate) category_ids: Vec<CategoryId>,
 }
 
 impl From<Manga> for MangaType {
@@ -224,15 +224,15 @@ impl MangaType {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct MangaNodeList {
-    pub nodes: Vec<MangaType>,
-    pub total_count: usize,
-    pub page_info: PageInfo,
+pub(crate) struct MangaNodeList {
+    pub(crate) nodes: Vec<MangaType>,
+    pub(crate) total_count: usize,
+    pub(crate) page_info: PageInfo,
 }
 
 impl MangaNodeList {
     #[must_use]
-    pub fn from_vec(items: Vec<Manga>) -> Self {
+    pub(crate) fn from_vec(items: Vec<Manga>) -> Self {
         let nodes: Vec<MangaType> = items.into_iter().map(MangaType::from).collect();
         let total_count = nodes.len();
         Self {
@@ -249,21 +249,21 @@ impl MangaNodeList {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(complex, rename_fields = "camelCase")]
-pub struct ChapterType {
-    pub id: i32,
-    pub url: String,
-    pub name: String,
-    pub upload_date: LongString,
-    pub chapter_number: f64,
-    pub scanlator: Option<String>,
-    pub manga_id: i32,
-    pub is_read: bool,
-    pub is_bookmarked: bool,
-    pub is_downloaded: bool,
-    pub page_count: i32,
-    pub source_order: i64,
-    pub last_page_read: i32,
-    pub last_read_at: LongString,
+pub(crate) struct ChapterType {
+    pub(crate) id: i32,
+    pub(crate) url: String,
+    pub(crate) name: String,
+    pub(crate) upload_date: LongString,
+    pub(crate) chapter_number: f64,
+    pub(crate) scanlator: Option<String>,
+    pub(crate) manga_id: i32,
+    pub(crate) is_read: bool,
+    pub(crate) is_bookmarked: bool,
+    pub(crate) is_downloaded: bool,
+    pub(crate) page_count: i32,
+    pub(crate) source_order: i64,
+    pub(crate) last_page_read: i32,
+    pub(crate) last_read_at: LongString,
 }
 
 impl From<Chapter> for ChapterType {
@@ -309,15 +309,15 @@ impl ChapterType {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct ChapterNodeList {
-    pub nodes: Vec<ChapterType>,
-    pub total_count: usize,
-    pub page_info: PageInfo,
+pub(crate) struct ChapterNodeList {
+    pub(crate) nodes: Vec<ChapterType>,
+    pub(crate) total_count: usize,
+    pub(crate) page_info: PageInfo,
 }
 
 impl ChapterNodeList {
     #[must_use]
-    pub fn from_vec(items: Vec<Chapter>) -> Self {
+    pub(crate) fn from_vec(items: Vec<Chapter>) -> Self {
         let nodes: Vec<ChapterType> = items.into_iter().map(ChapterType::from).collect();
         let total_count = nodes.len();
         Self {
@@ -334,13 +334,13 @@ impl ChapterNodeList {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(complex, rename_fields = "camelCase")]
-pub struct CategoryType {
-    pub id: i32,
-    pub order: i64,
-    pub name: String,
-    pub default: bool,
-    pub include_in_update: IncludeOrExclude,
-    pub include_in_download: IncludeOrExclude,
+pub(crate) struct CategoryType {
+    pub(crate) id: i32,
+    pub(crate) order: i64,
+    pub(crate) name: String,
+    pub(crate) default: bool,
+    pub(crate) include_in_update: IncludeOrExclude,
+    pub(crate) include_in_download: IncludeOrExclude,
 }
 
 impl From<Category> for CategoryType {
@@ -387,15 +387,15 @@ impl CategoryType {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct CategoryNodeList {
-    pub nodes: Vec<CategoryType>,
-    pub total_count: usize,
-    pub page_info: PageInfo,
+pub(crate) struct CategoryNodeList {
+    pub(crate) nodes: Vec<CategoryType>,
+    pub(crate) total_count: usize,
+    pub(crate) page_info: PageInfo,
 }
 
 impl CategoryNodeList {
     #[must_use]
-    pub fn from_vec(items: Vec<Category>) -> Self {
+    pub(crate) fn from_vec(items: Vec<Category>) -> Self {
         let nodes: Vec<CategoryType> = items.into_iter().map(CategoryType::from).collect();
         let total_count = nodes.len();
         Self {
@@ -411,8 +411,8 @@ impl CategoryNodeList {
 // -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub struct SourceType {
-    pub desc: SourceDescriptor,
+pub(crate) struct SourceType {
+    pub(crate) desc: SourceDescriptor,
 }
 
 impl From<SourceDescriptor> for SourceType {
@@ -501,33 +501,33 @@ impl SourceType {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SourceNodeList {
-    pub nodes: Vec<SourceType>,
-    pub total_count: usize,
-    pub page_info: PageInfo,
+pub(crate) struct SourceNodeList {
+    pub(crate) nodes: Vec<SourceType>,
+    pub(crate) total_count: usize,
+    pub(crate) page_info: PageInfo,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct ExtensionType {
-    pub pkg_name: String,
-    pub name: String,
-    pub lang: String,
-    pub version_code: i32,
-    pub version_code_long: LongString,
-    pub version_name: String,
-    pub icon_url: String,
-    pub repo: Option<String>,
-    pub is_installed: bool,
-    pub has_update: bool,
-    pub is_obsolete: bool,
-    pub is_nsfw: bool,
-    pub apk_name: String,
+pub(crate) struct ExtensionType {
+    pub(crate) pkg_name: String,
+    pub(crate) name: String,
+    pub(crate) lang: String,
+    pub(crate) version_code: i32,
+    pub(crate) version_code_long: LongString,
+    pub(crate) version_name: String,
+    pub(crate) icon_url: String,
+    pub(crate) repo: Option<String>,
+    pub(crate) is_installed: bool,
+    pub(crate) has_update: bool,
+    pub(crate) is_obsolete: bool,
+    pub(crate) is_nsfw: bool,
+    pub(crate) apk_name: String,
 }
 
 impl ExtensionType {
     #[must_use]
-    pub fn from_installed(d: &SourceDescriptor) -> Self {
+    pub(crate) fn from_installed(d: &SourceDescriptor) -> Self {
         let ext = match d.driver_kind {
             DriverKind::WasmAix => "aix",
             DriverKind::WasmWit => "wasm",
@@ -553,7 +553,7 @@ impl ExtensionType {
     }
 
     #[must_use]
-    pub fn from_remote(r: &RemotePluginEntry) -> Self {
+    pub(crate) fn from_remote(r: &RemotePluginEntry) -> Self {
         let ext = match r.driver_kind {
             DriverKind::WasmAix => "aix",
             DriverKind::WasmWit => "wasm",
@@ -582,10 +582,10 @@ impl ExtensionType {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct ExtensionNodeList {
-    pub nodes: Vec<ExtensionType>,
-    pub total_count: usize,
-    pub page_info: PageInfo,
+pub(crate) struct ExtensionNodeList {
+    pub(crate) nodes: Vec<ExtensionType>,
+    pub(crate) total_count: usize,
+    pub(crate) page_info: PageInfo,
 }
 
 // -----------------------------------------------------------------------------
@@ -594,12 +594,12 @@ pub struct ExtensionNodeList {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(complex, rename_fields = "camelCase")]
-pub struct DownloadType {
-    pub chapter_id: i32,
-    pub manga_id: i32,
-    pub state: DownloadItemState,
-    pub progress: f64,
-    pub tries: i32,
+pub(crate) struct DownloadType {
+    pub(crate) chapter_id: i32,
+    pub(crate) manga_id: i32,
+    pub(crate) state: DownloadItemState,
+    pub(crate) progress: f64,
+    pub(crate) tries: i32,
 }
 
 impl From<DownloadJob> for DownloadType {
@@ -646,9 +646,9 @@ impl DownloadType {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct DownloadStatus {
-    pub state: DownloaderState,
-    pub queue: Vec<DownloadType>,
+pub(crate) struct DownloadStatus {
+    pub(crate) state: DownloaderState,
+    pub(crate) queue: Vec<DownloadType>,
 }
 
 // -----------------------------------------------------------------------------
@@ -657,304 +657,304 @@ pub struct DownloadStatus {
 
 #[derive(Debug, Default, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct MangaConditionInput {
-    pub in_library: Option<bool>,
-    pub category_id: Option<i32>,
-    pub query: Option<String>,
-    pub unread: Option<bool>,
-    pub downloaded: Option<bool>,
-    pub tracked: Option<bool>,
+pub(crate) struct MangaConditionInput {
+    pub(crate) in_library: Option<bool>,
+    pub(crate) category_id: Option<i32>,
+    pub(crate) query: Option<String>,
+    pub(crate) unread: Option<bool>,
+    pub(crate) downloaded: Option<bool>,
+    pub(crate) tracked: Option<bool>,
 }
 
 #[derive(Debug, Default, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct ChapterConditionInput {
-    pub manga_id: i32,
-    pub is_read: Option<bool>,
-    pub is_downloaded: Option<bool>,
-    pub is_bookmarked: Option<bool>,
+pub(crate) struct ChapterConditionInput {
+    pub(crate) manga_id: i32,
+    pub(crate) is_read: Option<bool>,
+    pub(crate) is_downloaded: Option<bool>,
+    pub(crate) is_bookmarked: Option<bool>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SourceFilterChangeInput {
-    pub position: Option<i32>,
-    pub id: Option<String>,
-    pub state: Option<String>,
+pub(crate) struct SourceFilterChangeInput {
+    pub(crate) position: Option<i32>,
+    pub(crate) id: Option<String>,
+    pub(crate) state: Option<String>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchSourceMangaInput {
-    pub client_mutation_id: Option<String>,
-    pub source: LongString,
+pub(crate) struct FetchSourceMangaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) source: LongString,
     #[graphql(name = "type")]
-    pub kind: FetchSourceMangaType,
-    pub page: i32,
-    pub query: Option<String>,
-    pub filters: Option<Vec<SourceFilterChangeInput>>,
+    pub(crate) kind: FetchSourceMangaType,
+    pub(crate) page: i32,
+    pub(crate) query: Option<String>,
+    pub(crate) filters: Option<Vec<SourceFilterChangeInput>>,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchSourceMangaPayload {
-    pub client_mutation_id: Option<String>,
-    pub mangas: Vec<MangaType>,
-    pub has_next_page: bool,
+pub(crate) struct FetchSourceMangaPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) mangas: Vec<MangaType>,
+    pub(crate) has_next_page: bool,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchMangaInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
+pub(crate) struct FetchMangaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchMangaPayload {
-    pub client_mutation_id: Option<String>,
-    pub manga: MangaType,
+pub(crate) struct FetchMangaPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) manga: MangaType,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchChaptersInput {
-    pub client_mutation_id: Option<String>,
-    pub manga_id: i32,
+pub(crate) struct FetchChaptersInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) manga_id: i32,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchChaptersPayload {
-    pub client_mutation_id: Option<String>,
-    pub chapters: Vec<ChapterType>,
+pub(crate) struct FetchChaptersPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) chapters: Vec<ChapterType>,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchMangaAndChaptersPayload {
-    pub client_mutation_id: Option<String>,
-    pub manga: MangaType,
-    pub chapters: Vec<ChapterType>,
+pub(crate) struct FetchMangaAndChaptersPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) manga: MangaType,
+    pub(crate) chapters: Vec<ChapterType>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchChapterPagesInput {
-    pub client_mutation_id: Option<String>,
-    pub chapter_id: i32,
+pub(crate) struct FetchChapterPagesInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) chapter_id: i32,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct FetchChapterPagesPayload {
-    pub client_mutation_id: Option<String>,
-    pub chapter: ChapterType,
-    pub pages: Vec<String>,
+pub(crate) struct FetchChapterPagesPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) chapter: ChapterType,
+    pub(crate) pages: Vec<String>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateMangaPatchInput {
-    pub in_library: Option<bool>,
+pub(crate) struct UpdateMangaPatchInput {
+    pub(crate) in_library: Option<bool>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateMangaInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
-    pub patch: UpdateMangaPatchInput,
+pub(crate) struct UpdateMangaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
+    pub(crate) patch: UpdateMangaPatchInput,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateMangaPayload {
-    pub client_mutation_id: Option<String>,
-    pub manga: MangaType,
+pub(crate) struct UpdateMangaPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) manga: MangaType,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateChapterPatchInput {
-    pub is_read: Option<bool>,
-    pub is_bookmarked: Option<bool>,
-    pub last_page_read: Option<i32>,
+pub(crate) struct UpdateChapterPatchInput {
+    pub(crate) is_read: Option<bool>,
+    pub(crate) is_bookmarked: Option<bool>,
+    pub(crate) last_page_read: Option<i32>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateChapterInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
-    pub patch: UpdateChapterPatchInput,
+pub(crate) struct UpdateChapterInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
+    pub(crate) patch: UpdateChapterPatchInput,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateChapterPayload {
-    pub client_mutation_id: Option<String>,
-    pub chapter: ChapterType,
+pub(crate) struct UpdateChapterPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) chapter: ChapterType,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateChaptersInput {
-    pub client_mutation_id: Option<String>,
-    pub ids: Vec<i32>,
-    pub patch: UpdateChapterPatchInput,
+pub(crate) struct UpdateChaptersInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) ids: Vec<i32>,
+    pub(crate) patch: UpdateChapterPatchInput,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateChaptersPayload {
-    pub client_mutation_id: Option<String>,
-    pub chapters: Vec<ChapterType>,
+pub(crate) struct UpdateChaptersPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) chapters: Vec<ChapterType>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct CreateCategoryInput {
-    pub client_mutation_id: Option<String>,
-    pub name: String,
-    pub default: Option<bool>,
+pub(crate) struct CreateCategoryInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) default: Option<bool>,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct CreateCategoryPayload {
-    pub client_mutation_id: Option<String>,
-    pub category: CategoryType,
+pub(crate) struct CreateCategoryPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) category: CategoryType,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct EnqueueChapterDownloadInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
+pub(crate) struct EnqueueChapterDownloadInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct EnqueueChapterDownloadsInput {
-    pub client_mutation_id: Option<String>,
-    pub ids: Vec<i32>,
+pub(crate) struct EnqueueChapterDownloadsInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) ids: Vec<i32>,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct EnqueueChapterDownloadsPayload {
-    pub client_mutation_id: Option<String>,
-    pub download_status: DownloadStatus,
+pub(crate) struct EnqueueChapterDownloadsPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) download_status: DownloadStatus,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct DownloaderControlInput {
-    pub client_mutation_id: Option<String>,
+pub(crate) struct DownloaderControlInput {
+    pub(crate) client_mutation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct TrackerType {
-    pub id: i32,
-    pub name: String,
-    pub icon: &'static str,
-    pub is_logged_in: bool,
+pub(crate) struct TrackerType {
+    pub(crate) id: i32,
+    pub(crate) name: String,
+    pub(crate) icon: &'static str,
+    pub(crate) is_logged_in: bool,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct TrackerNodeList {
-    pub nodes: Vec<TrackerType>,
-    pub total_count: usize,
-    pub page_info: PageInfo,
+pub(crate) struct TrackerNodeList {
+    pub(crate) nodes: Vec<TrackerType>,
+    pub(crate) total_count: usize,
+    pub(crate) page_info: PageInfo,
 }
 
 #[derive(Debug, Default, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateLibraryMangaInput {
-    pub client_mutation_id: Option<String>,
-    pub categories: Option<Vec<i32>>,
+pub(crate) struct UpdateLibraryMangaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) categories: Option<Vec<i32>>,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateLibraryStatusPayload {
-    pub client_mutation_id: Option<String>,
-    pub is_running: bool,
-    pub total: usize,
-    pub completed: usize,
+pub(crate) struct UpdateLibraryStatusPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) is_running: bool,
+    pub(crate) total: usize,
+    pub(crate) completed: usize,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct CreateBackupPayload {
-    pub client_mutation_id: Option<String>,
-    pub url: String,
+pub(crate) struct CreateBackupPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) url: String,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateCategoryPatchInput {
-    pub name: Option<String>,
-    pub default: Option<bool>,
-    pub order: Option<i64>,
+pub(crate) struct UpdateCategoryPatchInput {
+    pub(crate) name: Option<String>,
+    pub(crate) default: Option<bool>,
+    pub(crate) order: Option<i64>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateCategoryInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
-    pub patch: UpdateCategoryPatchInput,
+pub(crate) struct UpdateCategoryInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
+    pub(crate) patch: UpdateCategoryPatchInput,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct DeleteCategoryInput {
-    pub client_mutation_id: Option<String>,
-    pub category_id: i32,
+pub(crate) struct DeleteCategoryInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) category_id: i32,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct DeleteCategoryPayload {
-    pub client_mutation_id: Option<String>,
+pub(crate) struct DeleteCategoryPayload {
+    pub(crate) client_mutation_id: Option<String>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateMangaCategoriesPatchInput {
-    pub add_to_categories: Option<Vec<i32>>,
-    pub remove_from_categories: Option<Vec<i32>>,
-    pub clear_categories: Option<bool>,
+pub(crate) struct UpdateMangaCategoriesPatchInput {
+    pub(crate) add_to_categories: Option<Vec<i32>>,
+    pub(crate) remove_from_categories: Option<Vec<i32>>,
+    pub(crate) clear_categories: Option<bool>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateMangaCategoriesInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
-    pub patch: UpdateMangaCategoriesPatchInput,
+pub(crate) struct UpdateMangaCategoriesInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
+    pub(crate) patch: UpdateMangaCategoriesPatchInput,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct DeleteDownloadedChapterInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
+pub(crate) struct DeleteDownloadedChapterInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
 }
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SourceFilterType {
-    pub id: String,
-    pub name: String,
-    pub filter_type: String,
-    pub options: Vec<String>,
-    pub default_value: String,
+pub(crate) struct SourceFilterType {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) filter_type: String,
+    pub(crate) options: Vec<String>,
+    pub(crate) default_value: String,
 }
 
 impl From<SourceFilterDescriptor> for SourceFilterType {
@@ -980,120 +980,120 @@ impl From<SourceFilterDescriptor> for SourceFilterType {
 
 #[derive(Debug, Clone, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SourcePreferenceType {
-    pub key: String,
-    pub value: String,
+pub(crate) struct SourcePreferenceType {
+    pub(crate) key: String,
+    pub(crate) value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
 #[serde(default, rename_all = "camelCase")]
-pub struct SettingsType {
-    pub ip: String,
-    pub port: i32,
-    pub socks_proxy_enabled: bool,
-    pub socks_proxy_host: String,
-    pub socks_proxy_port: String,
+pub(crate) struct SettingsType {
+    pub(crate) ip: String,
+    pub(crate) port: i32,
+    pub(crate) socks_proxy_enabled: bool,
+    pub(crate) socks_proxy_host: String,
+    pub(crate) socks_proxy_port: String,
     #[graphql(name = "webUIFlavor")]
     #[serde(rename = "webUIFlavor")]
-    pub web_ui_flavor: String,
-    pub initial_open_in_browser_enabled: bool,
+    pub(crate) web_ui_flavor: String,
+    pub(crate) initial_open_in_browser_enabled: bool,
     #[graphql(name = "webUIInterface")]
     #[serde(rename = "webUIInterface")]
-    pub web_ui_interface: String,
+    pub(crate) web_ui_interface: String,
     #[graphql(name = "webUIChannel")]
     #[serde(rename = "webUIChannel")]
-    pub web_ui_channel: String,
+    pub(crate) web_ui_channel: String,
     #[graphql(name = "webUIUpdateCheckInterval")]
     #[serde(rename = "webUIUpdateCheckInterval")]
-    pub web_ui_update_check_interval: f64,
-    pub download_as_cbz: bool,
-    pub downloads_path: String,
-    pub auto_download_new_chapters: bool,
-    pub exclude_entry_with_unread_chapters: bool,
-    pub auto_download_new_chapters_limit: i32,
-    pub basic_auth_enabled: bool,
-    pub basic_auth_username: String,
-    pub extension_repos: Vec<String>,
-    pub max_sources_in_parallel: i32,
-    pub local_source_path: String,
-    pub flare_solverr_enabled: bool,
-    pub flare_solverr_url: String,
-    pub flare_solverr_timeout: i32,
-    pub backup_path: String,
-    pub backup_time: String,
-    pub backup_interval: i32,
+    pub(crate) web_ui_update_check_interval: f64,
+    pub(crate) download_as_cbz: bool,
+    pub(crate) downloads_path: String,
+    pub(crate) auto_download_new_chapters: bool,
+    pub(crate) exclude_entry_with_unread_chapters: bool,
+    pub(crate) auto_download_new_chapters_limit: i32,
+    pub(crate) basic_auth_enabled: bool,
+    pub(crate) basic_auth_username: String,
+    pub(crate) extension_repos: Vec<String>,
+    pub(crate) max_sources_in_parallel: i32,
+    pub(crate) local_source_path: String,
+    pub(crate) flare_solverr_enabled: bool,
+    pub(crate) flare_solverr_url: String,
+    pub(crate) flare_solverr_timeout: i32,
+    pub(crate) backup_path: String,
+    pub(crate) backup_time: String,
+    pub(crate) backup_interval: i32,
     #[graphql(name = "backupTTL")]
     #[serde(rename = "backupTTL")]
-    pub backup_ttl: i32,
+    pub(crate) backup_ttl: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, InputObject)]
 #[graphql(rename_fields = "camelCase")]
 #[serde(default, rename_all = "camelCase")]
-pub struct PartialSettingsType {
+pub(crate) struct PartialSettingsType {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip: Option<String>,
+    pub(crate) ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<i32>,
+    pub(crate) port: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub socks_proxy_enabled: Option<bool>,
+    pub(crate) socks_proxy_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub socks_proxy_host: Option<String>,
+    pub(crate) socks_proxy_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub socks_proxy_port: Option<String>,
+    pub(crate) socks_proxy_port: Option<String>,
     #[graphql(name = "webUIFlavor")]
     #[serde(rename = "webUIFlavor", skip_serializing_if = "Option::is_none")]
-    pub web_ui_flavor: Option<String>,
+    pub(crate) web_ui_flavor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub initial_open_in_browser_enabled: Option<bool>,
+    pub(crate) initial_open_in_browser_enabled: Option<bool>,
     #[graphql(name = "webUIInterface")]
     #[serde(rename = "webUIInterface", skip_serializing_if = "Option::is_none")]
-    pub web_ui_interface: Option<String>,
+    pub(crate) web_ui_interface: Option<String>,
     #[graphql(name = "webUIChannel")]
     #[serde(rename = "webUIChannel", skip_serializing_if = "Option::is_none")]
-    pub web_ui_channel: Option<String>,
+    pub(crate) web_ui_channel: Option<String>,
     #[graphql(name = "webUIUpdateCheckInterval")]
     #[serde(
         rename = "webUIUpdateCheckInterval",
         skip_serializing_if = "Option::is_none"
     )]
-    pub web_ui_update_check_interval: Option<f64>,
+    pub(crate) web_ui_update_check_interval: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub download_as_cbz: Option<bool>,
+    pub(crate) download_as_cbz: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub downloads_path: Option<String>,
+    pub(crate) downloads_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_download_new_chapters: Option<bool>,
+    pub(crate) auto_download_new_chapters: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub exclude_entry_with_unread_chapters: Option<bool>,
+    pub(crate) exclude_entry_with_unread_chapters: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_download_new_chapters_limit: Option<i32>,
+    pub(crate) auto_download_new_chapters_limit: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub basic_auth_enabled: Option<bool>,
+    pub(crate) basic_auth_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub basic_auth_username: Option<String>,
+    pub(crate) basic_auth_username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub extension_repos: Option<Vec<String>>,
+    pub(crate) extension_repos: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_sources_in_parallel: Option<i32>,
+    pub(crate) max_sources_in_parallel: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub local_source_path: Option<String>,
+    pub(crate) local_source_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub flare_solverr_enabled: Option<bool>,
+    pub(crate) flare_solverr_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub flare_solverr_url: Option<String>,
+    pub(crate) flare_solverr_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub flare_solverr_timeout: Option<i32>,
+    pub(crate) flare_solverr_timeout: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub backup_path: Option<String>,
+    pub(crate) backup_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub backup_time: Option<String>,
+    pub(crate) backup_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub backup_interval: Option<i32>,
+    pub(crate) backup_interval: Option<i32>,
     #[graphql(name = "backupTTL")]
     #[serde(rename = "backupTTL", skip_serializing_if = "Option::is_none")]
-    pub backup_ttl: Option<i32>,
+    pub(crate) backup_ttl: Option<i32>,
 }
 
 impl Default for SettingsType {
@@ -1132,144 +1132,144 @@ impl Default for SettingsType {
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SetSettingsInput {
-    pub client_mutation_id: Option<String>,
-    pub settings: PartialSettingsType,
+pub(crate) struct SetSettingsInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) settings: PartialSettingsType,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SetSettingsPayload {
-    pub client_mutation_id: Option<String>,
-    pub settings: SettingsType,
+pub(crate) struct SetSettingsPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) settings: SettingsType,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SetGlobalMetaInput {
-    pub client_mutation_id: Option<String>,
-    pub meta: MetaPairInput,
+pub(crate) struct SetGlobalMetaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) meta: MetaPairInput,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct MetaPairInput {
-    pub key: String,
-    pub value: String,
+pub(crate) struct MetaPairInput {
+    pub(crate) key: String,
+    pub(crate) value: String,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct DeleteGlobalMetaInput {
-    pub client_mutation_id: Option<String>,
-    pub key: String,
+pub(crate) struct DeleteGlobalMetaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) key: String,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct GlobalMetaPayload {
-    pub client_mutation_id: Option<String>,
-    pub meta: Option<MetaType>,
+pub(crate) struct GlobalMetaPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) meta: Option<MetaType>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SetEntityMetaInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
-    pub key: String,
-    pub value: String,
+pub(crate) struct SetEntityMetaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
+    pub(crate) key: String,
+    pub(crate) value: String,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct DeleteEntityMetaInput {
-    pub client_mutation_id: Option<String>,
-    pub id: i32,
-    pub key: String,
+pub(crate) struct DeleteEntityMetaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: i32,
+    pub(crate) key: String,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SetSourceMetaInput {
-    pub client_mutation_id: Option<String>,
-    pub source_id: LongString,
-    pub key: String,
-    pub value: String,
+pub(crate) struct SetSourceMetaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) source_id: LongString,
+    pub(crate) key: String,
+    pub(crate) value: String,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct DeleteSourceMetaInput {
-    pub client_mutation_id: Option<String>,
-    pub source_id: LongString,
-    pub key: String,
+pub(crate) struct DeleteSourceMetaInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) source_id: LongString,
+    pub(crate) key: String,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct SourceMetaPayload {
-    pub client_mutation_id: Option<String>,
-    pub source: SourceType,
+pub(crate) struct SourceMetaPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) source: SourceType,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateSourcePreferenceInput {
-    pub client_mutation_id: Option<String>,
-    pub source: LongString,
-    pub key: String,
-    pub value: serde_json::Value,
+pub(crate) struct UpdateSourcePreferenceInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) source: LongString,
+    pub(crate) key: String,
+    pub(crate) value: serde_json::Value,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateSourcePreferencePayload {
-    pub client_mutation_id: Option<String>,
-    pub source: SourceType,
+pub(crate) struct UpdateSourcePreferencePayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) source: SourceType,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct InstallExternalExtensionInput {
-    pub client_mutation_id: Option<String>,
-    pub extension_file_base64: Option<String>,
-    pub download_url: Option<String>,
-    pub driver_kind: Option<String>,
+pub(crate) struct InstallExternalExtensionInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) extension_file_base64: Option<String>,
+    pub(crate) download_url: Option<String>,
+    pub(crate) driver_kind: Option<String>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateExtensionInput {
-    pub client_mutation_id: Option<String>,
-    pub id: String,
-    pub install: Option<bool>,
-    pub uninstall: Option<bool>,
-    pub update: Option<bool>,
+pub(crate) struct UpdateExtensionInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) id: String,
+    pub(crate) install: Option<bool>,
+    pub(crate) uninstall: Option<bool>,
+    pub(crate) update: Option<bool>,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct UpdateExtensionPayload {
-    pub client_mutation_id: Option<String>,
-    pub extension: Option<ExtensionType>,
+pub(crate) struct UpdateExtensionPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) extension: Option<ExtensionType>,
 }
 
 #[derive(Debug, InputObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct RestoreBackupInput {
-    pub client_mutation_id: Option<String>,
-    pub backup_base64: String,
+pub(crate) struct RestoreBackupInput {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) backup_base64: String,
 }
 
 #[derive(Debug, SimpleObject)]
 #[graphql(rename_fields = "camelCase")]
-pub struct RestoreBackupPayload {
-    pub client_mutation_id: Option<String>,
-    pub mangas_restored: usize,
-    pub chapters_merged: usize,
-    pub categories_restored: usize,
-    pub missing_sources: Vec<String>,
+pub(crate) struct RestoreBackupPayload {
+    pub(crate) client_mutation_id: Option<String>,
+    pub(crate) mangas_restored: usize,
+    pub(crate) chapters_merged: usize,
+    pub(crate) categories_restored: usize,
+    pub(crate) missing_sources: Vec<String>,
 }
 
 pub(crate) async fn load_meta_vec(

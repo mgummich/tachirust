@@ -196,15 +196,46 @@
   }
 
   // ---------------- BROWSE ----------------
+  const ALL_SOURCES_VALUE = "__all__";
+
+  function buildCatalogCard(slug, item) {
+    const remoteCover = item.cover_url && item.cover_url.startsWith("http") ? item.cover_url : null;
+    const cover = buildCoverWrap(remoteCover, item.title, "+ Import", { referrerpolicy: "no-referrer" });
+    return el(
+      "article",
+      {
+        className: "manga-card",
+        onClick: async () => {
+          try {
+            toast(`Importing ${item.title}…`);
+            const m = await api(`/api/v1/sources/${encodeURIComponent(slug)}/import`, {
+              method: "POST",
+              json: { source_key: item.source_key, add_to_library: true },
+            });
+            openMangaDetail(m.id);
+          } catch (e) {
+            toast(`Import failed: ${e.message}`);
+          }
+        },
+      },
+      [cover, el("div", { className: "card-title", text: item.title })]
+    );
+  }
+
   async function loadSourcesAndBrowse() {
     state.sources = await api("/api/v1/sources");
     const sel = $("browse-source");
     const prev = sel.value;
     sel.replaceChildren();
+    sel.appendChild(el("option", { value: ALL_SOURCES_VALUE, text: "All Sources (Global Search)" }));
     for (const s of state.sources) {
       sel.appendChild(el("option", { value: s.slug, text: `${s.name} [${s.lang}] (${s.driver_kind})` }));
     }
-    if (prev && state.sources.some((s) => s.slug === prev)) sel.value = prev;
+    if (prev === ALL_SOURCES_VALUE || (prev && state.sources.some((s) => s.slug === prev))) {
+      sel.value = prev;
+    } else if (state.sources.length > 0) {
+      sel.value = state.sources[0].slug;
+    }
     await loadSourceFilters();
     await runBrowse(1);
   }
@@ -215,7 +246,10 @@
     bar.replaceChildren();
     state.sourceFilters = [];
     state.filterValues = {};
-    if (!slug) return;
+    if (!slug || slug === ALL_SOURCES_VALUE) {
+      if (slug === ALL_SOURCES_VALUE) $("browse-mode").value = "search";
+      return;
+    }
     try {
       state.sourceFilters = await api(`/api/v1/sources/${encodeURIComponent(slug)}/filters`);
     } catch {
@@ -254,6 +288,56 @@
     state.browsePage = Math.max(1, page);
     const mode = $("browse-mode").value;
     const q = $("browse-query").value.trim();
+    const grid = $("browse-grid");
+
+    if (slug === ALL_SOURCES_VALUE) {
+      grid.classList.add("global-groups");
+      grid.replaceChildren();
+      if (!q) {
+        state.browseHasNext = false;
+        $("browse-page-label").textContent = `Page ${state.browsePage}`;
+        $("btn-page-prev").disabled = true;
+        $("btn-page-next").disabled = true;
+        grid.appendChild(
+          el("p", { className: "muted", text: "Enter a keyword above and click Fetch to search across all sources." })
+        );
+        return;
+      }
+      const res = await api("/api/v1/sources/search-all", {
+        method: "POST",
+        json: { query: q, page: state.browsePage },
+      });
+      state.browseHasNext = res.results.some((r) => r.has_next_page);
+      $("browse-page-label").textContent = `Page ${state.browsePage}`;
+      $("btn-page-prev").disabled = state.browsePage <= 1;
+      $("btn-page-next").disabled = !state.browseHasNext;
+
+      for (const group of res.results) {
+        if (!group.error && group.entries.length === 0) continue;
+        const headBadge = group.error
+          ? el("span", { className: "danger-text", text: group.error })
+          : el("span", { className: "pill", text: `${group.entries.length} result(s) • ${group.duration_ms} ms` });
+        const innerGrid = el("div", { className: "manga-grid" });
+        for (const item of group.entries) {
+          innerGrid.appendChild(buildCatalogCard(group.source.slug, item));
+        }
+        grid.appendChild(
+          el("section", { className: "global-source-group" }, [
+            el("div", { className: "global-source-head" }, [
+              el("strong", { text: `${group.source.name} [${group.source.lang}]` }),
+              headBadge,
+            ]),
+            group.entries.length > 0 ? innerGrid : null,
+          ])
+        );
+      }
+      if (grid.children.length === 0) {
+        grid.appendChild(el("p", { className: "muted", text: `No matches found for "${q}" across installed sources.` }));
+      }
+      return;
+    }
+
+    grid.classList.remove("global-groups");
     const activeFilters = Object.entries(state.filterValues)
       .filter(([, v]) => v !== "" && v !== undefined && v !== null)
       .map(([id, value]) => ({ id, value }));
@@ -273,32 +357,9 @@
     $("btn-page-prev").disabled = state.browsePage <= 1;
     $("btn-page-next").disabled = !state.browseHasNext;
 
-    const grid = $("browse-grid");
     grid.replaceChildren();
     for (const item of res.entries) {
-      const remoteCover = item.cover_url && item.cover_url.startsWith("http") ? item.cover_url : null;
-      const cover = buildCoverWrap(remoteCover, item.title, "+ Import", { referrerpolicy: "no-referrer" });
-      grid.appendChild(
-        el(
-          "article",
-          {
-            className: "manga-card",
-            onClick: async () => {
-              try {
-                toast(`Importing ${item.title}…`);
-                const m = await api(`/api/v1/sources/${encodeURIComponent(slug)}/import`, {
-                  method: "POST",
-                  json: { source_key: item.source_key, add_to_library: true },
-                });
-                openMangaDetail(m.id);
-              } catch (e) {
-                toast(`Import failed: ${e.message}`);
-              }
-            },
-          },
-          [cover, el("div", { className: "card-title", text: item.title })]
-        )
-      );
+      grid.appendChild(buildCatalogCard(slug, item));
     }
   }
 
@@ -455,7 +516,30 @@
         : el("span", { className: "muted", style: "font-size:12px", text: "Connect AniList/MAL/MangaUpdates in Plugins tab to sync progress." });
 
     const trackerPanel = el("div", { className: "sub-panel" }, [
-      el("div", { className: "muted", style: "font-size:12px", text: "Progress Trackers:" }),
+      el("div", { className: "form-row", style: "align-items:center;justify-content:space-between" }, [
+        el("div", { className: "muted", style: "font-size:12px", text: "Progress Trackers:" }),
+        tracks.length > 0
+          ? el("button", {
+              className: "btn secondary",
+              type: "button",
+              text: "↓ Pull Remote Progress",
+              onClick: async () => {
+                try {
+                  const rep = await api(`/api/v1/mangas/${manga.id}/tracks/pull`, {
+                    method: "POST",
+                    json: { mark_chapters_read: true },
+                  });
+                  toast(
+                    `Pulled ${rep.tracks_checked} tracker(s) (${rep.chapters_marked_read} ch marked read)`
+                  );
+                  openMangaDetail(manga.id);
+                } catch (e) {
+                  toast(`Tracker pull failed: ${e.message}`);
+                }
+              },
+            })
+          : null,
+      ]),
       ...trackRows,
       bindRow,
     ]);
@@ -585,6 +669,12 @@
                 openMangaDetail(manga.id);
               },
             }),
+            el("a", {
+              className: "btn secondary",
+              href: `/api/v1/chapters/${ch.id}/cbz`,
+              download: "",
+              text: "Export CBZ",
+            }),
             ch.is_downloaded
               ? el("button", {
                   className: "btn danger",
@@ -598,7 +688,7 @@
               : el("button", {
                   className: "btn secondary",
                   type: "button",
-                  text: "↓ CBZ",
+                  text: "↓ Queue CBZ",
                   onClick: async () => {
                     await api("/api/v1/downloads", { method: "POST", json: { chapter_ids: [ch.id] } });
                     toast(`Queued ${ch.title}`);
@@ -1159,6 +1249,50 @@
     }
   });
 
+  function setAuthButtonsVisible(visible) {
+    $("btn-logout").classList.toggle("hidden", !visible);
+    $("btn-logout-all").classList.toggle("hidden", !visible);
+  }
+
+  async function runMaintenanceVerify(repair) {
+    try {
+      const rep = await api("/api/v1/maintenance/verify", {
+        method: "POST",
+        json: { repair, deep_verify_archives: true },
+      });
+      const box = $("maintenance-report");
+      box.textContent =
+        `Valid CBZ: ${rep.valid_downloaded_chapters}/${rep.checked_downloaded_chapters} • ` +
+        `Missing/Corrupt: ${rep.missing_or_corrupt_chapters.length} • ` +
+        `Orphan files: ${rep.orphan_archive_files} • Drifted rollups: ${rep.drifted_manga_rollups}` +
+        (rep.repaired ? " (repaired)" : "");
+      box.classList.remove("hidden");
+      toast(repair ? "Integrity check & repair complete" : "Integrity check complete");
+    } catch (e) {
+      toast(`Maintenance error: ${e.message}`);
+    }
+  }
+
+  $("btn-maint-verify").addEventListener("click", () => runMaintenanceVerify(false));
+  $("btn-maint-repair").addEventListener("click", () => runMaintenanceVerify(true));
+  $("btn-maint-gc").addEventListener("click", async () => {
+    try {
+      const rep = await api("/api/v1/maintenance/gc", {
+        method: "POST",
+        json: { remove_orphan_archives: true, clear_page_cache: false, prune_expired_sessions: true },
+      });
+      const box = $("maintenance-report");
+      box.textContent =
+        `Pruned sessions: ${rep.expired_sessions_pruned} • ` +
+        `Orphan CBZ removed: ${rep.orphan_archives_removed} • ` +
+        `Cache evicted: ${rep.cache_files_removed} • Staging cleaned: ${rep.staging_files_removed}`;
+      box.classList.remove("hidden");
+      toast("Storage garbage collection complete");
+    } catch (e) {
+      toast(`GC error: ${e.message}`);
+    }
+  });
+
   $("login-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     $("login-error").classList.add("hidden");
@@ -1172,7 +1306,7 @@
       });
       $("login-pass").value = "";
       $("login-modal").classList.add("hidden");
-      $("btn-logout").classList.remove("hidden");
+      setAuthButtonsVisible(true);
       bootAuthenticated();
     } catch (e) {
       $("login-error").textContent = e.message;
@@ -1182,8 +1316,15 @@
 
   $("btn-logout").addEventListener("click", async () => {
     await api("/api/v1/auth/logout", { method: "POST" }).catch(() => {});
-    $("btn-logout").classList.add("hidden");
+    setAuthButtonsVisible(false);
     $("login-modal").classList.remove("hidden");
+  });
+
+  $("btn-logout-all").addEventListener("click", async () => {
+    const res = await api("/api/v1/auth/logout-all", { method: "POST" }).catch(() => null);
+    setAuthButtonsVisible(false);
+    $("login-modal").classList.remove("hidden");
+    if (res) toast(`Signed out all devices (${res.revoked_sessions} session(s) revoked)`);
   });
 
   function bootAuthenticated() {
@@ -1200,7 +1341,7 @@
         $("login-modal").classList.remove("hidden");
         return;
       }
-      if (state.authEnabled) $("btn-logout").classList.remove("hidden");
+      if (state.authEnabled) setAuthButtonsVisible(true);
       bootAuthenticated();
     } catch {
       bootAuthenticated();

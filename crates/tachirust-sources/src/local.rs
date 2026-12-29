@@ -9,14 +9,11 @@ use tachirust_domain::{
     MangaDetails, MangaPage, MangaSource, MangaSummary, MediaPayload, PageRef, PublicationStatus,
     RemoteChapter, SourceDescriptor, SourceSlug,
 };
-use tachirust_net::compute_etag;
-use tachirust_net::media::detect_image_mime;
-use tachirust_storage::ComicInfo;
-use tachirust_storage::archive::{
-    count_cbz_pages, is_valid_archive_image_name, natural_cmp, read_cbz_comic_info, read_cbz_page,
-};
-use tachirust_storage::ebook::{
-    count_epub_pages, count_pdf_pages, read_epub_metadata, read_epub_page, read_pdf_page,
+use tachirust_net::{compute_etag, detect_image_mime};
+use tachirust_storage::{
+    ComicInfo, count_pdf_pages, is_valid_archive_image_name, list_cbz_page_entries,
+    list_epub_page_entries, natural_cmp, read_cbz_comic_info, read_cbz_page, read_epub_metadata,
+    read_epub_page, read_pdf_page, read_zip_image_entry,
 };
 
 const PAGE_SIZE: usize = 24;
@@ -353,17 +350,31 @@ impl MangaSource for LocalSource {
         if meta.is_file()
             && let Some(scheme) = archive_scheme(chapter_key)
         {
-            let count = if is_epub_filename(chapter_key) {
-                count_epub_pages(target).await?
-            } else if is_pdf_filename(chapter_key) {
-                count_pdf_pages(target).await?
+            if is_pdf_filename(chapter_key) {
+                let count = count_pdf_pages(target).await?;
+                return Ok((0..count)
+                    .map(|idx| PageRef {
+                        index: idx,
+                        locator: format!("{scheme}://{chapter_key}#{idx}"),
+                        headers: BTreeMap::new(),
+                    })
+                    .collect());
+            }
+
+            let entries = if is_epub_filename(chapter_key) {
+                list_epub_page_entries(target).await?
             } else {
-                count_cbz_pages(target).await?
+                list_cbz_page_entries(target).await?
             };
-            return Ok((0..count)
-                .map(|idx| PageRef {
-                    index: idx,
-                    locator: format!("{scheme}://{chapter_key}#{idx}"),
+            return Ok(entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx, entry)| PageRef {
+                    index: idx as u32,
+                    locator: format!(
+                        "{scheme}://{chapter_key}#@{}",
+                        encode_entry_fragment(&entry)
+                    ),
                     headers: BTreeMap::new(),
                 })
                 .collect());
@@ -419,15 +430,21 @@ impl MangaSource for LocalSource {
         }
 
         if let Some(rest) = req.locator.strip_prefix("local-cbz://") {
-            let (rel_cbz, page_idx) = parse_indexed_locator(rest, "local-cbz")?;
+            let (rel_cbz, target) = parse_zip_locator(rest, "local-cbz")?;
             let cbz_path = self.resolve_safe_path(rel_cbz)?;
-            return read_cbz_page(cbz_path, page_idx).await;
+            return match target {
+                ZipPageTarget::Entry(entry) => read_zip_image_entry(cbz_path, entry).await,
+                ZipPageTarget::Index(idx) => read_cbz_page(cbz_path, idx).await,
+            };
         }
 
         if let Some(rest) = req.locator.strip_prefix("local-epub://") {
-            let (rel_epub, page_idx) = parse_indexed_locator(rest, "local-epub")?;
+            let (rel_epub, target) = parse_zip_locator(rest, "local-epub")?;
             let epub_path = self.resolve_safe_path(rel_epub)?;
-            return read_epub_page(epub_path, page_idx).await;
+            return match target {
+                ZipPageTarget::Entry(entry) => read_zip_image_entry(epub_path, entry).await,
+                ZipPageTarget::Index(idx) => read_epub_page(epub_path, idx).await,
+            };
         }
 
         if let Some(rest) = req.locator.strip_prefix("local-pdf://") {
@@ -458,6 +475,40 @@ fn paginate(all: Vec<MangaSummary>, page: u32) -> MangaPage {
         entries: all[start..end].to_vec(),
         has_next_page,
     }
+}
+
+enum ZipPageTarget {
+    Entry(String),
+    Index(u32),
+}
+
+fn encode_entry_fragment(entry: &str) -> String {
+    entry.replace('%', "%25").replace('#', "%23")
+}
+
+fn decode_entry_fragment(encoded: &str) -> String {
+    encoded.replace("%23", "#").replace("%25", "%")
+}
+
+fn parse_zip_locator<'a>(rest: &'a str, scheme: &str) -> DomainResult<(&'a str, ZipPageTarget)> {
+    let (rel, frag) = rest
+        .rsplit_once('#')
+        .ok_or_else(|| DomainError::Validation(format!("malformed {scheme} locator")))?;
+    if let Some(encoded_entry) = frag.strip_prefix('@') {
+        if encoded_entry.is_empty() {
+            return Err(DomainError::Validation(format!(
+                "empty entry name in {scheme} locator"
+            )));
+        }
+        return Ok((
+            rel,
+            ZipPageTarget::Entry(decode_entry_fragment(encoded_entry)),
+        ));
+    }
+    let page_idx: u32 = frag
+        .parse()
+        .map_err(|_| DomainError::Validation(format!("invalid page index in {scheme} locator")))?;
+    Ok((rel, ZipPageTarget::Index(page_idx)))
 }
 
 fn parse_indexed_locator<'a>(rest: &'a str, scheme: &str) -> DomainResult<(&'a str, u32)> {

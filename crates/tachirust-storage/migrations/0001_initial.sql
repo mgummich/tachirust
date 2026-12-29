@@ -67,7 +67,7 @@ CREATE TRIGGER IF NOT EXISTS mangas_ad AFTER DELETE ON mangas BEGIN
     VALUES ('delete', old.id, old.title, COALESCE(old.author, ''), COALESCE(old.artist, ''), COALESCE(old.description, ''), old.genres_json);
 END;
 
-CREATE TRIGGER IF NOT EXISTS mangas_au AFTER UPDATE ON mangas BEGIN
+CREATE TRIGGER IF NOT EXISTS mangas_au AFTER UPDATE OF title, author, artist, description, genres_json ON mangas BEGIN
     INSERT INTO mangas_fts(mangas_fts, rowid, title, author, artist, description, genres_json)
     VALUES ('delete', old.id, old.title, COALESCE(old.author, ''), COALESCE(old.artist, ''), COALESCE(old.description, ''), old.genres_json);
     INSERT INTO mangas_fts(rowid, title, author, artist, description, genres_json)

@@ -3,9 +3,11 @@
 
 mod cookies;
 mod flaresolverr;
-pub mod media;
+mod media;
 mod ratelimit;
 mod ssrf;
+
+pub use media::{detect_image_mime, extension_for_mime};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,7 +26,6 @@ use tachirust_domain::{DomainError, DomainResult, MediaPayload};
 
 use crate::cookies::PersistentCookieJar;
 use crate::flaresolverr::{FlareSolverrBridge, looks_like_anti_bot_challenge};
-use crate::media::detect_image_mime;
 use crate::ratelimit::HostRateLimiter;
 use crate::ssrf::{HardenedDnsResolver, validate_url_target};
 
@@ -147,27 +148,18 @@ impl HardenedHttpClient {
         headers: &BTreeMap<String, String>,
     ) -> DomainResult<HeaderMap> {
         let mut header_map = to_header_map(headers)?;
+        // Cookies come directly from `PersistentCookieJar` (`cookie_provider`) so subsequent
+        // `Set-Cookie` rotations stay live; only the matched FlareSolverr `User-Agent` needs injection.
         if let (Some(fs), Some(h)) = (&self.flaresolverr, host)
-            && let Some(clearance) = fs.get_clearance(h)
+            && !header_map.contains_key(reqwest::header::USER_AGENT)
+            && let Some(ua) = fs.get_clearance_user_agent(h)
         {
-            if !header_map.contains_key(reqwest::header::COOKIE) {
-                let cookie_val = HeaderValue::from_str(&clearance.cookie_header).map_err(|e| {
-                    DomainError::Validation(format!(
-                        "invalid FlareSolverr Cookie header value: {e}"
-                    ))
-                })?;
-                header_map.insert(reqwest::header::COOKIE, cookie_val);
-            }
-            if let Some(ua) = clearance.user_agent
-                && !header_map.contains_key(reqwest::header::USER_AGENT)
-            {
-                let ua_val = HeaderValue::from_str(&ua).map_err(|e| {
-                    DomainError::Validation(format!(
-                        "invalid FlareSolverr User-Agent header value: {e}"
-                    ))
-                })?;
-                header_map.insert(reqwest::header::USER_AGENT, ua_val);
-            }
+            let ua_val = HeaderValue::from_str(&ua).map_err(|e| {
+                DomainError::Validation(format!(
+                    "invalid FlareSolverr User-Agent header value: {e}"
+                ))
+            })?;
+            header_map.insert(reqwest::header::USER_AGENT, ua_val);
         }
         Ok(header_map)
     }
@@ -194,14 +186,43 @@ impl HardenedHttpClient {
         headers: &BTreeMap<String, String>,
         payload: &Req,
     ) -> DomainResult<Resp> {
+        self.send_json(reqwest::Method::POST, raw_url, headers, payload)
+            .await
+    }
+
+    pub async fn patch_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        payload: &Req,
+    ) -> DomainResult<Resp> {
+        self.send_json(reqwest::Method::PATCH, raw_url, headers, payload)
+            .await
+    }
+
+    pub async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        raw_url: &str,
+        headers: &BTreeMap<String, String>,
+        payload: &Req,
+    ) -> DomainResult<Resp> {
         let url = self.prepare_url(raw_url).await?;
-        let header_map = to_header_map(headers)?;
+        let mut header_map = self.build_request_headers(url.host_str(), headers)?;
+        if !header_map.contains_key(reqwest::header::CONTENT_TYPE) {
+            header_map.insert(
+                reqwest::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+        }
+        let encoded_body = serde_json::to_vec(payload)
+            .map_err(|e| DomainError::Validation(format!("JSON request encode error: {e}")))?;
 
         let resp = self
             .client
-            .post(url)
+            .request(method, url)
             .headers(header_map)
-            .json(payload)
+            .body(encoded_body)
             .send()
             .await
             .map_err(|e| map_reqwest_err(raw_url, e))?;

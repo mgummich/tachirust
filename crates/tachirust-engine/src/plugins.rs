@@ -258,6 +258,30 @@ impl AppEngine {
         Ok(desc)
     }
 
+    pub async fn install_plugin_bytes(
+        &self,
+        driver_kind: DriverKind,
+        bytes: &[u8],
+        expected_sha256: Option<&str>,
+        repo_url: Option<&str>,
+    ) -> DomainResult<SourceDescriptor> {
+        verify_optional_sha256(bytes, expected_sha256)?;
+
+        match driver_kind {
+            DriverKind::WasmAix => self.install_aix_bytes(bytes, None, repo_url).await,
+            DriverKind::WasmWit => self.install_wasm_bytes(bytes, None, None, repo_url).await,
+            DriverKind::Declarative => {
+                let raw = std::str::from_utf8(bytes).map_err(|e| {
+                    DomainError::Validation(format!("declarative TOML is not valid UTF-8: {e}"))
+                })?;
+                self.install_declarative_toml(raw, repo_url).await
+            }
+            DriverKind::Local | DriverKind::Native => Err(DomainError::Validation(
+                "cannot dynamically install built-in 'local' or 'native' driver kinds".to_owned(),
+            )),
+        }
+    }
+
     pub async fn install_plugin_from_url(
         &self,
         download_url: &str,
@@ -269,21 +293,8 @@ impl AppEngine {
             .http
             .get_bytes_bounded(download_url, &BTreeMap::new(), MAX_PLUGIN_PACKAGE_BYTES)
             .await?;
-        verify_optional_sha256(&bytes, expected_sha256)?;
-
-        match driver_kind {
-            DriverKind::WasmAix => self.install_aix_bytes(&bytes, None, repo_url).await,
-            DriverKind::WasmWit => self.install_wasm_bytes(&bytes, None, None, repo_url).await,
-            DriverKind::Declarative => {
-                let raw = std::str::from_utf8(&bytes).map_err(|e| {
-                    DomainError::Validation(format!("declarative TOML is not valid UTF-8: {e}"))
-                })?;
-                self.install_declarative_toml(raw, repo_url).await
-            }
-            DriverKind::Local | DriverKind::Native => Err(DomainError::Validation(
-                "cannot dynamically install built-in 'local' or 'native' driver kinds".to_owned(),
-            )),
-        }
+        self.install_plugin_bytes(driver_kind, &bytes, expected_sha256, repo_url)
+            .await
     }
 
     pub async fn uninstall_plugin(&self, slug_raw: &str) -> DomainResult<()> {
@@ -327,35 +338,10 @@ impl AppEngine {
         slug: &str,
         settings: serde_json::Value,
     ) -> DomainResult<serde_json::Value> {
-        let _ = self.sources.get(slug)?;
+        let source = self.sources.get(slug)?;
         self.db.set_source_settings(slug, &settings).await?;
-
-        // Hot-reload settings on disk-backed WASM / AIX plugins if present
-        if let Ok(Some(pkg_str)) = self.db.get_source_pkg_path(slug).await {
-            let path = PathBuf::from(pkg_str);
-            if path.extension().and_then(|e| e.to_str()) == Some("aix") {
-                if let Ok(bytes) = tokio::fs::read(&path).await {
-                    let _ = self.register_aix_loaded(&bytes, Some(&path), None).await;
-                }
-            } else if path.extension().and_then(|e| e.to_str()) == Some("wasm") {
-                let sidecar = path.with_extension("manifest.json");
-                let ext = if sidecar.is_file() {
-                    tokio::fs::read(&sidecar)
-                        .await
-                        .ok()
-                        .and_then(|b| serde_json::from_slice(&b).ok())
-                } else {
-                    None
-                };
-                if let Ok(bytes) = tokio::fs::read(&path).await {
-                    let _ = self
-                        .register_wasm_loaded(&bytes, ext, Some(&path), None)
-                        .await;
-                }
-            }
-        }
-
-        self.db.get_source_settings(slug).await
+        source.update_settings(settings.clone())?;
+        Ok(settings)
     }
 
     pub async fn list_plugin_repos(&self) -> DomainResult<Vec<PluginRepo>> {

@@ -16,8 +16,6 @@ use tachirust_domain::unix_timestamp_secs_u64 as unix_now;
 use tracing::warn;
 use url::Url;
 
-use crate::flaresolverr::ClearanceTokens;
-
 const MAX_STORED_COOKIES: usize = 2_048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,9 +37,8 @@ struct JarSnapshot {
     clearances: HashMap<String, PersistedClearance>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedClearance {
-    cookie_header: String,
     user_agent: Option<String>,
 }
 
@@ -68,45 +65,28 @@ impl PersistentCookieJar {
     }
 
     #[must_use]
-    pub(crate) fn get_clearance(&self, host: &str) -> Option<ClearanceTokens> {
+    pub(crate) fn get_clearance_user_agent(&self, host: &str) -> Option<String> {
         let key = host.trim().to_ascii_lowercase();
-        self.state.read().ok().and_then(|g| {
-            g.clearances.get(&key).map(|c| ClearanceTokens {
-                cookie_header: c.cookie_header.clone(),
-                user_agent: c.user_agent.clone(),
-            })
-        })
+        self.state
+            .read()
+            .ok()
+            .and_then(|g| g.clearances.get(&key).and_then(|c| c.user_agent.clone()))
     }
 
     pub(crate) fn set_clearance(
         &self,
         host: &str,
-        tokens: ClearanceTokens,
+        user_agent: Option<String>,
         pairs: &[(String, String)],
     ) {
         let key = host.trim().trim_start_matches('.').to_ascii_lowercase();
         if key.is_empty() || !is_registrable_cookie_domain(&key, "") {
             return;
         }
-        if !tokens
-            .cookie_header
-            .bytes()
-            .all(|b| (0x20..0x7F).contains(&b))
-        {
-            return;
-        }
+        let clean_ua = user_agent.filter(|ua| ua.bytes().all(|b| (0x20..0x7F).contains(&b)));
 
         let snapshot_to_save = if let Ok(mut guard) = self.state.write() {
-            if guard.clearances.len() >= 512 && !guard.clearances.contains_key(&key) {
-                guard.clearances.clear();
-            }
-            guard.clearances.insert(
-                key.clone(),
-                PersistedClearance {
-                    cookie_header: tokens.cookie_header,
-                    user_agent: tokens.user_agent,
-                },
-            );
+            let mut stored_any = false;
             for (name, value) in pairs {
                 if !is_valid_cookie_token(name) || !is_valid_cookie_value(value) {
                     continue;
@@ -123,8 +103,22 @@ impl PersistentCookieJar {
                         expires_at: None,
                     },
                 );
+                stored_any = true;
             }
-            self.backing_path.as_ref().map(|_| guard.clone())
+            if clean_ua.is_some() || stored_any {
+                if guard.clearances.len() >= 512 && !guard.clearances.contains_key(&key) {
+                    guard.clearances.clear();
+                }
+                guard.clearances.insert(
+                    key,
+                    PersistedClearance {
+                        user_agent: clean_ua,
+                    },
+                );
+                self.backing_path.as_ref().map(|_| guard.clone())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -472,10 +466,7 @@ mod tests {
         jar.set_cookies(&mut hdrs.iter(), &site_url);
         jar.set_clearance(
             "manga.example.org",
-            ClearanceTokens {
-                cookie_header: "cf_clearance=tok123".to_owned(),
-                user_agent: Some("Mozilla/5.0 Test".to_owned()),
-            },
+            Some("Mozilla/5.0 Test".to_owned()),
             &[],
         );
 
@@ -506,12 +497,24 @@ mod tests {
             assert!(reloaded.cookies(&other_url).is_none());
         }
 
-        // FlareSolverr clearance survived restart too
-        let cl = reloaded.get_clearance("MANGA.EXAMPLE.ORG");
-        assert!(cl.is_some());
-        if let Some(c) = cl {
-            assert_eq!(c.user_agent.as_deref(), Some("Mozilla/5.0 Test"));
-        }
+        // FlareSolverr clearance User-Agent survived restart, and subsequent Set-Cookie rotation updates cookies live
+        assert_eq!(
+            reloaded
+                .get_clearance_user_agent("MANGA.EXAMPLE.ORG")
+                .as_deref(),
+            Some("Mozilla/5.0 Test")
+        );
+        let rotated = [HeaderValue::from_static(
+            "cf_clearance=rotated456; Domain=manga.example.org; Path=/; Secure",
+        )];
+        reloaded.set_cookies(&mut rotated.iter(), &site_url);
+        assert_eq!(
+            reloaded
+                .cookies(&site_url)
+                .as_ref()
+                .and_then(|v| v.to_str().ok()),
+            Some("cf_clearance=rotated456")
+        );
 
         // Reject country-code public suffixes (`co.uk`), separator chars in cookie names, and injected FlareSolverr pairs
         if let Ok(uk_url) = Url::parse("https://shop.co.uk/catalog") {
@@ -520,26 +523,17 @@ mod tests {
                 HeaderValue::from_static("bad@name=1; Path=/"),
             ];
             reloaded.set_cookies(&mut bad_hdrs.iter(), &uk_url);
-            reloaded.set_clearance(
-                "co.uk",
-                ClearanceTokens {
-                    cookie_header: "super=1".to_owned(),
-                    user_agent: None,
-                },
-                &[("super".to_owned(), "1".to_owned())],
-            );
+            reloaded.set_clearance("co.uk", None, &[("super".to_owned(), "1".to_owned())]);
             reloaded.set_clearance(
                 "shop.co.uk",
-                ClearanceTokens {
-                    cookie_header: "ok=1".to_owned(),
-                    user_agent: None,
-                },
+                Some("Bad\x07UA".to_owned()),
                 &[
                     ("bad\x07name".to_owned(), "1".to_owned()),
                     ("cf".to_owned(), "val;injected=1".to_owned()),
                 ],
             );
             assert!(reloaded.cookies(&uk_url).is_none());
+            assert!(reloaded.get_clearance_user_agent("shop.co.uk").is_none());
         }
     }
 }

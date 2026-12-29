@@ -7,7 +7,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use tachirust_api::build_router_with_extra;
+use tachirust_api::{ApiRouterConfig, build_router_with_config};
 use tachirust_compat_suwayomi::{build_compat_router, build_schema};
 use tachirust_engine::{AppEngine, EngineConfig};
 use tachirust_net::{HardenedHttpClient, NetworkConfig};
@@ -68,7 +68,10 @@ async fn suwayomi_graphql_queries_mutations_subscriptions_and_legacy_media_route
     };
 
     let compat = build_compat_router(Arc::clone(&engine));
-    let app = build_router_with_extra(Arc::clone(&engine), None, true, compat, &[]);
+    let app = build_router_with_config(
+        Arc::clone(&engine),
+        ApiRouterConfig::new().with_extra_routes(compat),
+    );
 
     // 1. GraphiQL explorer on GET /api/graphql
     if let Ok(get_req) = Request::builder().uri("/api/graphql").body(Body::empty()) {

@@ -1,22 +1,20 @@
 //! OPDS 1.2 + OPDS-PSE v1.1 (`http://vaemendis.net/opds-pse/ns`) Atom XML catalog & page streaming.
 
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use bytes::BytesMut;
 use quick_xml::escape::escape;
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
 
 use tachirust_domain::{
     ChapterId, DomainError, ListingKind, Manga, MangaFilter, MangaId, MangaSortField,
     unix_timestamp_secs as current_unix_secs,
 };
+use tachirust_engine::ExportedCbzStream;
 
-use crate::rest::{encode_query_component, media_response};
+use crate::rest::{encode_query_component, media_response, stream_exported_cbz};
 use crate::{ApiError, ApiState};
 
 const ATOM_MIME: &str = "application/atom+xml;profile=opds-catalog;kind=navigation;charset=utf-8";
@@ -466,23 +464,9 @@ async fn download_chapter_cbz(
     Path(id): Path<i64>,
 ) -> Result<Response, ApiError> {
     let (file_name, file, size) = state.engine.open_downloaded_cbz(ChapterId(id)).await?;
-    let chunks = futures_util::stream::try_unfold(file, |mut file| async move {
-        let mut buf = BytesMut::with_capacity(64 * 1024);
-        let read = file.read_buf(&mut buf).await?;
-        Ok::<_, std::io::Error>((read > 0).then(|| (buf.freeze(), file)))
-    });
-    let mut resp = Body::from_stream(chunks).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/vnd.comicbook+zip"),
-    );
-    let safe_disp = format!("attachment; filename=\"{}\"", file_name.replace('"', "_"));
-    if let Ok(hv) = HeaderValue::from_str(&safe_disp) {
-        resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
-    }
-    Ok(resp)
+    Ok(stream_exported_cbz(ExportedCbzStream::persistent(
+        file_name, file, size,
+    )))
 }
 
 #[derive(Debug, Deserialize)]

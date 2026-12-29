@@ -139,6 +139,26 @@ body {
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   gap: 16px;
 }
+.manga-grid.global-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.global-source-group {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.global-source-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
 .manga-card {
   background: var(--surface);
   border: 1px solid var(--border);

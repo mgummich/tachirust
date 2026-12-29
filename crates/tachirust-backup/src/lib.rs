@@ -552,6 +552,8 @@ pub fn tracker_id_to_sync_id(tracker_id: &str) -> i32 {
     match tracker_id {
         "myanimelist" => 1,
         "anilist" => 2,
+        "kitsu" => 3,
+        "shikimori" => 4,
         "mangaupdates" => 7,
         _ => 0,
     }
@@ -562,6 +564,8 @@ pub fn sync_id_to_tracker_id(sync_id: i32) -> Option<&'static str> {
     match sync_id {
         1 => Some("myanimelist"),
         2 => Some("anilist"),
+        3 => Some("kitsu"),
+        4 => Some("shikimori"),
         7 => Some("mangaupdates"),
         _ => None,
     }

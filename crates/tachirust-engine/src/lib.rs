@@ -1,45 +1,48 @@
 //! Core application engine coordinating storage, sources, page streaming, downloads, and events.
 
+mod maintenance;
 mod plugins;
 mod transcode;
 mod updater;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, OnceCell, broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, OnceCell, Semaphore, broadcast, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn};
 
 use tachirust_backup::BackupManager;
 use tachirust_domain::{
     BackupFileInfo, BackupImportReport, Category, CategoryId, CategoryPatch, Chapter, ChapterId,
-    ChapterPatch, CreateCategory, DeepUrlMatch, DomainError, DomainEvent, DomainResult,
-    DownloadJob, DownloadJobId, DownloadState, FilterValue, ImageRequest, ImageTransform,
-    ListingKind, Manga, MangaFilter, MangaId, MangaPage, MangaPatch, MangaTrack, MediaPayload,
-    OAuthAuthorizeRequest, OAuthAuthorizeResponse, PageRef, ReadingHistoryEntry, ServerHealth,
-    SourceDescriptor, SourceFilterDescriptor, TrackerAccountInfo, TrackerSearchItem,
+    ChapterPatch, ContentRating, CreateCategory, DeepUrlMatch, DomainError, DomainEvent,
+    DomainResult, DownloadJob, DownloadJobId, DownloadState, FilterValue, GlobalSearchRequest,
+    GlobalSearchResponse, ImageRequest, ImageTransform, ListingKind, Manga, MangaFilter, MangaId,
+    MangaPage, MangaPatch, MangaTrack, MediaPayload, OAuthAuthorizeRequest, OAuthAuthorizeResponse,
+    PageRef, ReadingHistoryEntry, ServerHealth, SourceDescriptor, SourceFilterDescriptor,
+    SourceSearchOutcome, TrackerAccountInfo, TrackerPullReport, TrackerSearchItem,
     UpsertMangaTrack,
 };
-use tachirust_net::media::{detect_image_mime, extension_for_mime};
-use tachirust_net::{HardenedHttpClient, compute_etag};
+use tachirust_net::{HardenedHttpClient, compute_etag, detect_image_mime, extension_for_mime};
 use tachirust_sources::{SourceRegistry, WasmSandboxLimits, WasmSandboxRuntime};
-use tachirust_storage::archive::{count_cbz_pages, read_cbz_page};
 use tachirust_storage::{
-    ArchiveManager, ComicInfo, DataPaths, DiskPageCache, SqliteStorage, StagedPage,
-    write_bytes_atomic,
+    ArchiveManager, DataPaths, DiskPageCache, SqliteStorage, StagedPage, count_cbz_pages,
+    read_cbz_page, write_bytes_atomic,
 };
 use tachirust_trackers::TrackerHub;
 
+pub use maintenance::ExportedCbzStream;
 pub use transcode::ImageTranscoder;
 pub use updater::UpdaterConfig;
 use updater::UpdaterProgressState;
 
 /// Sources sign image URLs for a limited time (MangaDex: 15 minutes), so keep lists well below that.
 const PAGE_LIST_TTL: Duration = Duration::from_secs(300);
+/// Maximum concurrent source search requests during a cross-source `search_all_sources` query.
+const GLOBAL_SEARCH_CONCURRENCY: usize = 6;
 
 type CachedPageList = (Instant, Arc<OnceCell<Vec<PageRef>>>);
 
@@ -417,6 +420,126 @@ impl AppEngine {
         src.search(query, filters, page.max(1)).await
     }
 
+    /// Fans out a keyword search across enabled sources under bounded concurrency and per-source timeouts,
+    /// isolating individual source failures while preserving deterministic source ordering.
+    pub async fn search_all_sources(
+        &self,
+        req: &GlobalSearchRequest,
+    ) -> DomainResult<GlobalSearchResponse> {
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Err(DomainError::Validation(
+                "global search query must not be empty".to_owned(),
+            ));
+        }
+        let page = req.page.max(1);
+        let timeout = Duration::from_millis(
+            req.per_source_timeout_ms
+                .unwrap_or(10_000)
+                .clamp(250, 30_000),
+        );
+
+        let targets = if req.source_slugs.is_empty() {
+            self.sources
+                .all()?
+                .into_iter()
+                .filter(|s| {
+                    req.include_nsfw || s.descriptor().content_rating != ContentRating::Nsfw
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let mut seen = HashSet::with_capacity(req.source_slugs.len());
+            let mut selected = Vec::with_capacity(req.source_slugs.len());
+            for raw_slug in &req.source_slugs {
+                let slug = raw_slug.trim();
+                if slug.is_empty() || !seen.insert(slug.to_owned()) {
+                    continue;
+                }
+                let src = self.sources.get(slug)?;
+                if req.include_nsfw || src.descriptor().content_rating != ContentRating::Nsfw {
+                    selected.push(src);
+                }
+            }
+            selected
+        };
+
+        let limiter = Arc::new(Semaphore::new(GLOBAL_SEARCH_CONCURRENCY));
+        let query_owned = query.to_owned();
+        let mut join_set = JoinSet::new();
+
+        for (idx, src) in targets.into_iter().enumerate() {
+            let sem = Arc::clone(&limiter);
+            let q = query_owned.clone();
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let desc = src.descriptor().clone();
+                let started = Instant::now();
+                let res = tokio::time::timeout(timeout, src.search(&q, &[], page)).await;
+                let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+                let outcome = match res {
+                    Ok(Ok(mp)) => SourceSearchOutcome {
+                        source: desc,
+                        entries: mp.entries,
+                        has_next_page: mp.has_next_page,
+                        duration_ms,
+                        error: None,
+                    },
+                    Ok(Err(err)) => SourceSearchOutcome {
+                        source: desc,
+                        entries: Vec::new(),
+                        has_next_page: false,
+                        duration_ms,
+                        error: Some(err.to_string()),
+                    },
+                    Err(_) => SourceSearchOutcome {
+                        source: desc,
+                        entries: Vec::new(),
+                        has_next_page: false,
+                        duration_ms,
+                        error: Some(format!(
+                            "source search timed out after {} ms",
+                            timeout.as_millis()
+                        )),
+                    },
+                };
+                (idx, outcome)
+            });
+        }
+
+        let mut indexed = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(pair) = joined {
+                indexed.push(pair);
+            }
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+
+        let mut total_entries = 0_usize;
+        let mut succeeded_sources = 0_usize;
+        let mut failed_sources = 0_usize;
+        let mut results = Vec::with_capacity(indexed.len());
+
+        for (_, outcome) in indexed {
+            if outcome.error.is_some() {
+                failed_sources += 1;
+            } else {
+                succeeded_sources += 1;
+                total_entries = total_entries.saturating_add(outcome.entries.len());
+            }
+            results.push(outcome);
+        }
+
+        Ok(GlobalSearchResponse {
+            query: query_owned,
+            page,
+            total_entries,
+            succeeded_sources,
+            failed_sources,
+            results,
+        })
+    }
+
     pub async fn import_from_source(
         &self,
         slug: &str,
@@ -482,6 +605,12 @@ impl AppEngine {
             .upsert_manga(src.descriptor(), &details, false)
             .await?;
         let synced = self.db.sync_chapters(id, &chapters).await?;
+        {
+            let mut lists = self.page_lists.lock().await;
+            for ch in &synced {
+                lists.remove(&ch.id);
+            }
+        }
 
         self.emit(DomainEvent::ChaptersRefreshed {
             manga_id: id,
@@ -778,7 +907,7 @@ impl AppEngine {
     }
 
     /// Page list of a chapter, kept for a few minutes because readers request one page at a time.
-    /// Parallel requests for the same chapter share a single upstream call.
+    /// Parallel requests for the same chapter share a single upstream or archive scan.
     async fn page_list(
         &self,
         src: &Arc<dyn tachirust_domain::MangaSource>,
@@ -786,9 +915,6 @@ impl AppEngine {
         chapter: &Chapter,
     ) -> DomainResult<Vec<PageRef>> {
         let fetch = || src.fetch_page_list(&manga.source_key, &chapter.source_key);
-        if manga.source_slug.as_str() == "local" {
-            return fetch().await;
-        }
         let cell = {
             let mut lists = self.page_lists.lock().await;
             lists.retain(|_, (created, _)| created.elapsed() < PAGE_LIST_TTL);
@@ -1032,6 +1158,46 @@ impl AppEngine {
         self.db.put_setting_json(key, val).await
     }
 
+    pub async fn store_auth_session(
+        &self,
+        token_hash_hex: &str,
+        cred_fingerprint_hex: &str,
+        expires_at: u64,
+    ) -> DomainResult<()> {
+        self.db
+            .store_auth_session(token_hash_hex, cred_fingerprint_hex, expires_at)
+            .await
+    }
+
+    pub async fn verify_auth_session(
+        &self,
+        token_hash_hex: &str,
+        cred_fingerprint_hex: &str,
+    ) -> DomainResult<Option<u64>> {
+        self.db
+            .verify_auth_session(token_hash_hex, cred_fingerprint_hex)
+            .await
+    }
+
+    pub async fn renew_auth_session(
+        &self,
+        token_hash_hex: &str,
+        cred_fingerprint_hex: &str,
+        new_expires_at: u64,
+    ) -> DomainResult<bool> {
+        self.db
+            .renew_auth_session(token_hash_hex, cred_fingerprint_hex, new_expires_at)
+            .await
+    }
+
+    pub async fn revoke_auth_session(&self, token_hash_hex: &str) -> DomainResult<()> {
+        self.db.delete_auth_session(token_hash_hex).await
+    }
+
+    pub async fn revoke_all_auth_sessions(&self) -> DomainResult<u64> {
+        self.db.delete_all_auth_sessions().await
+    }
+
     pub async fn connect_tracker_account(
         &self,
         tracker_id: &str,
@@ -1078,6 +1244,38 @@ impl AppEngine {
         tracker_id: &str,
     ) -> DomainResult<()> {
         self.db.delete_manga_track(manga_id, tracker_id).await
+    }
+
+    pub async fn pull_manga_tracks(
+        &self,
+        manga_id: MangaId,
+        mark_chapters_read: bool,
+    ) -> DomainResult<TrackerPullReport> {
+        let (report, synced) = self
+            .trackers
+            .pull_manga_tracks(&self.db, manga_id, mark_chapters_read)
+            .await?;
+        for (mid, tracker_id, last_chapter_read) in synced {
+            self.emit(DomainEvent::TrackerSynced {
+                manga_id: mid,
+                tracker_id,
+                last_chapter_read,
+            });
+        }
+        if self.delete_after_read
+            && report.chapters_marked_read > 0
+            && let Ok(chapters) = self.db.list_chapters(manga_id).await
+        {
+            for ch in chapters {
+                if ch.is_read
+                    && ch.is_downloaded
+                    && let Err(err) = self.delete_chapter_download(ch.id).await
+                {
+                    warn!(chapter_id = ch.id.get(), error = %err, "delete_after_read after tracker pull failed");
+                }
+            }
+        }
+        Ok(report)
     }
 
     pub async fn flush_tracker_outbox(&self) -> DomainResult<usize> {
@@ -1350,18 +1548,7 @@ impl AppEngine {
             chapter.id.get(),
         );
 
-        let comic_info = ComicInfo {
-            title: Some(chapter.title.clone()),
-            series: Some(manga.title.clone()),
-            number: chapter.chapter_number.map(|n| format!("{n}")),
-            volume: chapter.volume_number.map(|v| v as i32),
-            summary: manga.description.clone(),
-            writer: manga.author.clone(),
-            penciller: manga.artist.clone(),
-            genre: (!manga.genres.is_empty()).then(|| manga.genres.join(", ")),
-            page_count: Some(total),
-            web: chapter.url.clone(),
-        };
+        let comic_info = maintenance::build_chapter_comic_info(manga, chapter, total);
 
         let size_bytes = self
             .archive

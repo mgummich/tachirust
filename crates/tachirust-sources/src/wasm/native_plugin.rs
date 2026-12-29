@@ -178,6 +178,10 @@ impl MangaSource for WasmNativeSource {
         self.settings_schema.clone()
     }
 
+    fn update_settings(&self, settings: serde_json::Value) -> DomainResult<()> {
+        Self::update_settings(self, settings)
+    }
+
     fn resolve_deep_url(&self, raw_url: &str) -> Option<(String, Option<String>)> {
         let base = self.descriptor.base_url.as_deref()?.trim_end_matches('/');
         let rest = raw_url.trim().strip_prefix(base)?.trim_start_matches('/');

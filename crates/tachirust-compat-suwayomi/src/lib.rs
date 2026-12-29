@@ -4,8 +4,8 @@
 //! `graphql-ws` WebSocket subscriptions) plus legacy singular `/api/v1/manga/...` media routes
 //! on top of `tachirust-engine` without coupling core domain models to GraphQL or APK concepts.
 
-pub mod schema;
-pub mod types;
+mod schema;
+mod types;
 
 use std::str::FromStr;
 use std::sync::Arc;

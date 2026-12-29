@@ -3,8 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Cursor, Read};
-use std::path::PathBuf;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Instant, SystemTime};
 
 use bytes::Bytes;
 use flate2::read::ZlibDecoder;
@@ -15,14 +17,24 @@ use quick_xml::events::Event;
 use zip::ZipArchive;
 
 use tachirust_domain::{DomainError, DomainResult, MediaPayload};
-use tachirust_net::media::detect_image_mime;
-use tachirust_net::{MAX_PAYLOAD_BYTES, compute_etag};
+use tachirust_net::{MAX_PAYLOAD_BYTES, compute_etag, detect_image_mime};
 
-use crate::archive::{is_valid_archive_image_name, natural_cmp};
+use crate::archive::{extract_verified_zip_image, is_valid_archive_image_name, natural_cmp};
 
 const MAX_XML_ENTRY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PDF_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_RAW_PIXELS: u64 = 32_000_000;
+const MAX_CACHED_PDF_INDEXES: usize = 32;
+
+struct CachedPdfIndex {
+    file_len: u64,
+    modified: Option<SystemTime>,
+    last_used: Instant,
+    streams: Arc<[PdfImageStream]>,
+}
+
+static PDF_INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedPdfIndex>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Default)]
 pub struct EbookMetadata {
@@ -45,14 +57,14 @@ pub async fn read_epub_metadata(epub_path: PathBuf) -> DomainResult<EbookMetadat
     .map_err(|e| DomainError::Internal(format!("EPUB metadata task failed: {e}")))?
 }
 
-pub async fn count_epub_pages(epub_path: PathBuf) -> DomainResult<u32> {
+pub async fn list_epub_page_entries(epub_path: PathBuf) -> DomainResult<Vec<String>> {
     tokio::task::spawn_blocking(move || {
         let mut archive = open_epub_zip(&epub_path)?;
         let (_, pages) = inspect_epub(&mut archive)?;
-        Ok(pages.len() as u32)
+        Ok(pages)
     })
     .await
-    .map_err(|e| DomainError::Internal(format!("EPUB page count task failed: {e}")))?
+    .map_err(|e| DomainError::Internal(format!("EPUB page list task failed: {e}")))?
 }
 
 pub async fn read_epub_page(epub_path: PathBuf, page_index: u32) -> DomainResult<MediaPayload> {
@@ -65,34 +77,7 @@ pub async fn read_epub_page(epub_path: PathBuf, page_index: u32) -> DomainResult
                 pages.len()
             )));
         };
-
-        let entry = archive
-            .by_name(entry_name)
-            .map_err(|e| DomainError::CorruptMedia(format!("EPUB image entry missing: {e}")))?;
-        if entry.size() > MAX_PAYLOAD_BYTES as u64 {
-            return Err(DomainError::Validation(
-                "EPUB image entry exceeds maximum size".to_owned(),
-            ));
-        }
-
-        let mut buf = Vec::with_capacity(entry.size().min(4 * 1024 * 1024) as usize);
-        entry
-            .take((MAX_PAYLOAD_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| DomainError::CorruptMedia(format!("EPUB image read error: {e}")))?;
-        if buf.len() > MAX_PAYLOAD_BYTES {
-            return Err(DomainError::Validation(
-                "EPUB image uncompressed size exceeded limit".to_owned(),
-            ));
-        }
-
-        let mime = detect_image_mime(&buf)?;
-        let etag = compute_etag(&buf);
-        Ok(MediaPayload {
-            bytes: Bytes::from(buf),
-            content_type: mime.to_owned(),
-            etag,
-        })
+        extract_verified_zip_image(&mut archive, entry_name)
     })
     .await
     .map_err(|e| DomainError::Internal(format!("EPUB page task failed: {e}")))?
@@ -460,8 +445,7 @@ fn percent_decode_path(s: &str) -> String {
 
 pub async fn count_pdf_pages(pdf_path: PathBuf) -> DomainResult<u32> {
     tokio::task::spawn_blocking(move || {
-        let data = read_pdf_file_bounded(&pdf_path)?;
-        let streams = locate_pdf_image_streams(&data)?;
+        let (_, streams) = open_and_index_pdf(&pdf_path)?;
         Ok(streams.len() as u32)
     })
     .await
@@ -470,15 +454,15 @@ pub async fn count_pdf_pages(pdf_path: PathBuf) -> DomainResult<u32> {
 
 pub async fn read_pdf_page(pdf_path: PathBuf, page_index: u32) -> DomainResult<MediaPayload> {
     tokio::task::spawn_blocking(move || {
-        let data = read_pdf_file_bounded(&pdf_path)?;
-        let streams = locate_pdf_image_streams(&data)?;
+        let (mut file, streams) = open_and_index_pdf(&pdf_path)?;
         let Some(spec) = streams.get(page_index as usize) else {
             return Err(DomainError::NotFound(format!(
                 "PDF page index {page_index} out of bounds (total {})",
                 streams.len()
             )));
         };
-        decode_pdf_image_stream(&data, spec)
+        let raw_stream = read_pdf_stream_range(&mut file, spec)?;
+        decode_pdf_image_bytes(raw_stream, spec)
     })
     .await
     .map_err(|e| DomainError::Internal(format!("PDF page read task failed: {e}")))?
@@ -503,26 +487,82 @@ enum PdfStreamFilter {
     FlatePixels,
 }
 
-fn read_pdf_file_bounded(path: &PathBuf) -> DomainResult<Vec<u8>> {
-    let file = File::open(path).map_err(|e| {
+/// Opens `path`, validates its size cap, and returns an open handle plus its `(len, mtime)`-validated
+/// stream-offset table so subsequent page reads seek directly to the target stream instead of re-reading the file.
+fn open_and_index_pdf(path: &Path) -> DomainResult<(File, Arc<[PdfImageStream]>)> {
+    let mut file = File::open(path).map_err(|e| {
         DomainError::NotFound(format!("PDF '{}' not accessible: {e}", path.display()))
     })?;
     let meta = file
         .metadata()
         .map_err(|e| DomainError::Storage(format!("PDF metadata error: {e}")))?;
-    if meta.len() > MAX_PDF_FILE_BYTES {
+    let file_len = meta.len();
+    if file_len > MAX_PDF_FILE_BYTES {
         return Err(DomainError::Validation(
             "PDF exceeds 128 MiB memory safety bound".to_owned(),
         ));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_PDF_FILE_BYTES + 1)
+    let modified = meta.modified().ok();
+
+    if let Ok(mut cache) = PDF_INDEX_CACHE.lock()
+        && let Some(entry) = cache.get_mut(path)
+        && entry.file_len == file_len
+        && entry.modified == modified
+    {
+        entry.last_used = Instant::now();
+        return Ok((file, Arc::clone(&entry.streams)));
+    }
+
+    let mut buf = Vec::with_capacity(file_len as usize);
+    (&mut file)
+        .take(MAX_PDF_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| DomainError::Storage(format!("PDF read error: {e}")))?;
     if !buf.starts_with(b"%PDF-") {
         return Err(DomainError::CorruptMedia("missing %PDF- header".to_owned()));
     }
-    Ok(buf)
+
+    let streams: Arc<[PdfImageStream]> = Arc::from(locate_pdf_image_streams(&buf)?);
+    if let Ok(mut cache) = PDF_INDEX_CACHE.lock() {
+        if cache.len() >= MAX_CACHED_PDF_INDEXES
+            && !cache.contains_key(path)
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedPdfIndex {
+                file_len,
+                modified,
+                last_used: Instant::now(),
+                streams: Arc::clone(&streams),
+            },
+        );
+    }
+
+    Ok((file, streams))
+}
+
+fn read_pdf_stream_range(file: &mut File, spec: &PdfImageStream) -> DomainResult<Vec<u8>> {
+    let stream_len = spec
+        .data_end
+        .checked_sub(spec.data_start)
+        .ok_or_else(|| DomainError::CorruptMedia("PDF stream slice out of bounds".to_owned()))?;
+    if stream_len > MAX_PAYLOAD_BYTES {
+        return Err(DomainError::Validation(
+            "PDF image stream exceeds payload limit".to_owned(),
+        ));
+    }
+    file.seek(SeekFrom::Start(spec.data_start as u64))
+        .map_err(|e| DomainError::Storage(format!("PDF stream seek error: {e}")))?;
+    let mut raw = vec![0_u8; stream_len];
+    file.read_exact(&mut raw)
+        .map_err(|e| DomainError::CorruptMedia(format!("PDF stream read error: {e}")))?;
+    Ok(raw)
 }
 
 fn locate_pdf_image_streams(pdf: &[u8]) -> DomainResult<Vec<PdfImageStream>> {
@@ -649,28 +689,19 @@ fn locate_pdf_image_streams(pdf: &[u8]) -> DomainResult<Vec<PdfImageStream>> {
     Ok(ordered)
 }
 
-fn decode_pdf_image_stream(pdf: &[u8], spec: &PdfImageStream) -> DomainResult<MediaPayload> {
-    let raw = pdf
-        .get(spec.data_start..spec.data_end)
-        .ok_or_else(|| DomainError::CorruptMedia("PDF stream slice out of bounds".to_owned()))?;
-    if raw.len() > MAX_PAYLOAD_BYTES {
-        return Err(DomainError::Validation(
-            "PDF image stream exceeds payload limit".to_owned(),
-        ));
-    }
-
+fn decode_pdf_image_bytes(raw: Vec<u8>, spec: &PdfImageStream) -> DomainResult<MediaPayload> {
     match spec.filter {
         PdfStreamFilter::DctOrRaw => {
-            let mime = detect_image_mime(raw)?;
-            let etag = compute_etag(raw);
+            let mime = detect_image_mime(&raw)?;
+            let etag = compute_etag(&raw);
             Ok(MediaPayload {
-                bytes: Bytes::copy_from_slice(raw),
+                bytes: Bytes::from(raw),
                 content_type: mime.to_owned(),
                 etag,
             })
         }
         PdfStreamFilter::FlateThenDct => {
-            let inflated = zlib_decompress_bounded(raw, MAX_PAYLOAD_BYTES)?;
+            let inflated = zlib_decompress_bounded(&raw, MAX_PAYLOAD_BYTES)?;
             let mime = detect_image_mime(&inflated)?;
             let etag = compute_etag(&inflated);
             Ok(MediaPayload {
@@ -680,7 +711,7 @@ fn decode_pdf_image_stream(pdf: &[u8], spec: &PdfImageStream) -> DomainResult<Me
             })
         }
         PdfStreamFilter::FlatePixels => {
-            let inflated = zlib_decompress_bounded(raw, MAX_PAYLOAD_BYTES)?;
+            let inflated = zlib_decompress_bounded(&raw, MAX_PAYLOAD_BYTES)?;
             // Some writers compress a ready-made PNG/JPEG inside FlateDecode directly.
             if let Ok(mime) = detect_image_mime(&inflated) {
                 let etag = compute_etag(&inflated);
@@ -1044,11 +1075,25 @@ mod tests {
             assert_eq!(m.genres, vec!["Sci-Fi"]);
         }
 
-        assert_eq!(count_epub_pages(epub_path.clone()).await.ok(), Some(2));
+        let entries = list_epub_page_entries(epub_path.clone()).await.ok();
+        assert_eq!(
+            entries.as_deref(),
+            Some(
+                [
+                    "OEBPS/img/z_first_in_spine.png".to_owned(),
+                    "OEBPS/img/a_second_in_spine.png".to_owned(),
+                ]
+                .as_slice()
+            )
+        );
         // Spine order MUST win over alphabetical filename order!
         let p0 = read_epub_page(epub_path.clone(), 0).await;
         assert_eq!(p0.map(|p| p.bytes.to_vec()).ok(), Some(png1.to_vec()));
-        let p1 = read_epub_page(epub_path, 1).await;
+        let p1 = crate::archive::read_zip_image_entry(
+            epub_path,
+            "OEBPS/img/a_second_in_spine.png".to_owned(),
+        )
+        .await;
         assert_eq!(p1.map(|p| p.bytes.to_vec()).ok(), Some(png2.to_vec()));
     }
 
@@ -1093,7 +1138,34 @@ mod tests {
         // Page 1 (obj 1) referenced XObject 5 (`jpg_a`), Page 2 (obj 2) referenced XObject 4 (`jpg_b`).
         let first = read_pdf_page(pdf_path.clone(), 0).await;
         assert_eq!(first.map(|p| p.bytes.to_vec()).ok(), Some(jpg_a.to_vec()));
-        let second = read_pdf_page(pdf_path, 1).await;
+        let second = read_pdf_page(pdf_path.clone(), 1).await;
         assert_eq!(second.map(|p| p.bytes.to_vec()).ok(), Some(jpg_b.to_vec()));
+
+        // Replacing the PDF on disk must invalidate the `(len, mtime)` stream-offset cache immediately.
+        let jpg_c = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 9, 9, 9,
+        ];
+        let mut updated_pdf = Vec::new();
+        updated_pdf.extend_from_slice(b"%PDF-1.4\n");
+        updated_pdf.extend_from_slice(
+            b"1 0 obj << /Type /Page /Resources << /XObject << /Im0 2 0 R >> >> >> endobj\n",
+        );
+        updated_pdf.extend_from_slice(
+            format!(
+                "2 0 obj << /Type /XObject /Subtype /Image /Width 10 /Height 10 /Filter /DCTDecode /Length {} >>\nstream\n",
+                jpg_c.len()
+            )
+            .as_bytes(),
+        );
+        updated_pdf.extend_from_slice(&jpg_c);
+        updated_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        assert!(tokio::fs::write(&pdf_path, &updated_pdf).await.is_ok());
+
+        assert_eq!(count_pdf_pages(pdf_path.clone()).await.ok(), Some(1));
+        let refreshed = read_pdf_page(pdf_path, 0).await;
+        assert_eq!(
+            refreshed.map(|p| p.bytes.to_vec()).ok(),
+            Some(jpg_c.to_vec())
+        );
     }
 }

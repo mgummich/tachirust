@@ -177,6 +177,46 @@ pub struct MangaPage {
     pub has_next_page: bool,
 }
 
+const fn default_one_u32() -> u32 {
+    1
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalSearchRequest {
+    #[serde(alias = "q")]
+    pub query: String,
+    #[serde(default = "default_one_u32")]
+    pub page: u32,
+    #[serde(default)]
+    pub source_slugs: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub include_nsfw: bool,
+    pub per_source_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceSearchOutcome {
+    pub source: SourceDescriptor,
+    pub entries: Vec<MangaSummary>,
+    pub has_next_page: bool,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalSearchResponse {
+    pub query: String,
+    pub page: u32,
+    pub total_entries: usize,
+    pub succeeded_sources: usize,
+    pub failed_sources: usize,
+    pub results: Vec<SourceSearchOutcome>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MangaDetails {
     pub source_key: String,
@@ -578,4 +618,72 @@ pub struct ServerHealth {
     pub library_mangas: i64,
     pub queued_downloads: usize,
     pub downloads_paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrackerPullReport {
+    pub manga_id: MangaId,
+    pub tracks_checked: usize,
+    pub tracks_updated: usize,
+    pub chapters_marked_read: u64,
+    pub tracks: Vec<MangaTrack>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MaintenanceVerifyOptions {
+    #[serde(default)]
+    pub repair: bool,
+    #[serde(default = "default_true_bool")]
+    pub deep_verify_archives: bool,
+}
+
+impl Default for MaintenanceVerifyOptions {
+    fn default() -> Self {
+        Self {
+            repair: false,
+            deep_verify_archives: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenanceVerifyReport {
+    pub checked_downloaded_chapters: usize,
+    pub valid_downloaded_chapters: usize,
+    pub missing_or_corrupt_chapters: Vec<ChapterId>,
+    pub missing_custom_covers: Vec<MangaId>,
+    pub orphan_archive_files: usize,
+    pub orphan_archive_bytes: u64,
+    pub drifted_manga_rollups: u64,
+    pub repaired: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MaintenanceGcOptions {
+    #[serde(default = "default_true_bool")]
+    pub remove_orphan_archives: bool,
+    #[serde(default)]
+    pub clear_page_cache: bool,
+    #[serde(default = "default_true_bool")]
+    pub prune_expired_sessions: bool,
+}
+
+impl Default for MaintenanceGcOptions {
+    fn default() -> Self {
+        Self {
+            remove_orphan_archives: true,
+            clear_page_cache: false,
+            prune_expired_sessions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenanceGcReport {
+    pub expired_sessions_pruned: u64,
+    pub orphan_archives_removed: usize,
+    pub orphan_archive_bytes_freed: u64,
+    pub cache_files_removed: usize,
+    pub cache_bytes_freed: u64,
+    pub staging_files_removed: usize,
 }

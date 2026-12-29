@@ -10,12 +10,6 @@ use tachirust_domain::{DomainError, DomainResult};
 use crate::cookies::PersistentCookieJar;
 use crate::ssrf::validate_url_target;
 
-#[derive(Debug, Clone)]
-pub(crate) struct ClearanceTokens {
-    pub(crate) cookie_header: String,
-    pub(crate) user_agent: Option<String>,
-}
-
 /// Optional FlareSolverr bridge storing solved Cloudflare clearance cookies per hostname.
 pub(crate) struct FlareSolverrBridge {
     endpoint_url: String,
@@ -57,8 +51,8 @@ impl FlareSolverrBridge {
     }
 
     #[must_use]
-    pub(crate) fn get_clearance(&self, host: &str) -> Option<ClearanceTokens> {
-        self.jar.get_clearance(host)
+    pub(crate) fn get_clearance_user_agent(&self, host: &str) -> Option<String> {
+        self.jar.get_clearance_user_agent(host)
     }
 
     pub(crate) async fn solve_get(
@@ -117,22 +111,9 @@ impl FlareSolverrBridge {
         if let Some(h) = host
             && !sol.cookies.is_empty()
         {
-            let cookie_str = sol
-                .cookies
-                .iter()
-                .map(|c| format!("{}={}", c.name, c.value))
-                .collect::<Vec<_>>()
-                .join("; ");
             let pairs: Vec<(String, String)> =
                 sol.cookies.into_iter().map(|c| (c.name, c.value)).collect();
-            self.jar.set_clearance(
-                h,
-                ClearanceTokens {
-                    cookie_header: cookie_str,
-                    user_agent: sol.user_agent,
-                },
-                &pairs,
-            );
+            self.jar.set_clearance(h, sol.user_agent, &pairs);
             info!(host = %h, "cached & persisted Cloudflare clearance cookies via FlareSolverr");
         }
 

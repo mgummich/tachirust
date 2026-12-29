@@ -25,16 +25,42 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use tachirust_domain::{DomainError, DomainResult, unix_timestamp_secs_u64 as unix_now_secs};
+use tachirust_engine::AppEngine;
 
 use crate::ApiState;
 
 pub(crate) const SESSION_COOKIE_NAME: &str = "tachirust_session";
-const DEFAULT_SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+pub(crate) const DEFAULT_SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+/// Sliding sessions renew only once at least 24 hours have elapsed (`< 6 days` remaining),
+/// avoiding SQLite writes and `Set-Cookie` headers on every page request.
+const SLIDING_RENEW_REMAINING_SECS: u64 = DEFAULT_SESSION_TTL_SECS - 24 * 3600;
 const BASIC_CACHE_TTL: Duration = Duration::from_secs(900);
 const FAILED_LOGIN_DELAY: Duration = Duration::from_millis(500);
 const ARGON2_CONCURRENCY: usize = 4;
 const MAX_CLIENT_BUCKETS: usize = 1024;
 const CLIENT_BUCKET_IDLE_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionVerifyOutcome {
+    Invalid,
+    Valid,
+    ValidAndRenewed,
+}
+
+impl SessionVerifyOutcome {
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        !matches!(self, Self::Invalid)
+    }
+}
+
+#[must_use]
+pub(crate) fn format_session_cookie(value: &str, max_age_secs: u64, is_https: bool) -> String {
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure_attr}"
+    )
+}
 
 /// Normalizes peer addresses so IPv4-mapped IPv6 sockets map to IPv4 and native IPv6 shares a `/64` bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -297,6 +323,72 @@ pub(crate) fn resolve_client_ip(
     Some(peer)
 }
 
+/// Detects whether the client reached TachiRust over HTTPS so session cookies include `; Secure`
+/// behind TLS reverse proxies while remaining usable over plain HTTP on localhost/LAN.
+#[must_use]
+pub(crate) fn request_is_https(
+    uri_scheme: Option<&str>,
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpCidr],
+) -> bool {
+    if uri_scheme.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        return true;
+    }
+    // `reject_foreign_sites` validates `Origin` before routes run; an `https://` Origin proves a secure browser context.
+    if headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|o| o.get(..8))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return true;
+    }
+    if let Some(peer) = peer_ip.map(|ip| ip.to_canonical())
+        && trusted_proxies.iter().any(|cidr| cidr.contains(peer))
+    {
+        if headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit(',').next())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+        {
+            return true;
+        }
+        if headers
+            .get("x-forwarded-ssl")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("on"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extractor indicating whether the incoming request arrived over HTTPS (direct TLS, verified HTTPS `Origin`, or trusted proxy).
+pub(crate) struct IsHttpsRequest(pub bool);
+
+impl FromRequestParts<ApiState> for IsHttpsRequest {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ApiState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        Ok(Self(request_is_https(
+            parts.uri.scheme_str(),
+            peer_ip,
+            &parts.headers,
+            &state.trusted_proxies,
+        )))
+    }
+}
+
 /// Extracts the effective client IP (`ConnectInfo<SocketAddr>`, plus right-to-left `X-Forwarded-For`
 /// strictly when the immediate socket peer is in `ApiState::trusted_proxies`).
 pub(crate) struct ClientIp(pub Option<IpAddr>);
@@ -333,6 +425,8 @@ enum SecretVerifier {
 
 pub struct BasicAuthCredentials {
     user_sha256: [u8; 32],
+    /// Domain-separated SHA-256 fingerprint of `(username, password_or_phc)` so credential changes invalidate persisted sessions.
+    cred_fingerprint_hex: String,
     verifier: SecretVerifier,
     sessions: RwLock<HashMap<[u8; 32], u64>>,
     /// Caps concurrent Argon2id hash computations globally without holding permits during backoff sleep.
@@ -345,6 +439,11 @@ impl BasicAuthCredentials {
     #[must_use]
     pub fn new(username: &str, password_or_phc: &str) -> Self {
         let user_sha256: [u8; 32] = Sha256::digest(username.as_bytes()).into();
+        let mut fp_hasher = Sha256::new();
+        fp_hasher.update((username.len() as u64).to_le_bytes());
+        fp_hasher.update(username.as_bytes());
+        fp_hasher.update(password_or_phc.as_bytes());
+        let cred_fingerprint_hex = hex::encode(fp_hasher.finalize());
 
         let verifier = if password_or_phc.starts_with("$argon2") {
             SecretVerifier::PhcOnly {
@@ -365,11 +464,34 @@ impl BasicAuthCredentials {
 
         Self {
             user_sha256,
+            cred_fingerprint_hex,
             verifier,
             sessions: RwLock::new(HashMap::new()),
             argon2_compute: Semaphore::new(ARGON2_CONCURRENCY),
             client_backoffs: Mutex::new(ClientBackoffTable::new()),
         }
+    }
+
+    fn cache_session_in_memory(
+        &self,
+        token_hash: [u8; 32],
+        expires_at: u64,
+        now: u64,
+    ) -> DomainResult<()> {
+        let mut guard = self
+            .sessions
+            .write()
+            .map_err(|_| DomainError::Internal("session store lock poisoned".to_owned()))?;
+        if guard.len() >= 1024 && !guard.contains_key(&token_hash) {
+            guard.retain(|_, &mut exp| exp > now);
+            if guard.len() >= 1024
+                && let Some(evict_key) = guard.iter().min_by_key(|(_, exp)| **exp).map(|(&k, _)| k)
+            {
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(token_hash, expires_at);
+        Ok(())
     }
 
     /// Verifies interactive login credentials via Argon2id and issues a 256-bit session/bearer token.
@@ -406,16 +528,31 @@ impl BasicAuthCredentials {
 
         let now = unix_now_secs();
         let expires_at = now.saturating_add(DEFAULT_SESSION_TTL_SECS);
+        self.cache_session_in_memory(token_hash, expires_at, now)?;
 
-        let mut guard = self
-            .sessions
-            .write()
-            .map_err(|_| DomainError::Internal("session store lock poisoned".to_owned()))?;
-        if guard.len() >= 1024 {
-            guard.retain(|_, &mut exp| exp > now);
+        Ok((token, expires_at))
+    }
+
+    /// Issues a 256-bit session/bearer token and write-through persists its SHA-256 hash into SQLite.
+    pub async fn login_and_persist_for_client(
+        &self,
+        engine: &AppEngine,
+        username: &str,
+        password: &str,
+        client_ip: Option<IpAddr>,
+    ) -> DomainResult<(String, u64)> {
+        let (token, expires_at) = self
+            .login_and_issue_token_for_client(username, password, client_ip)
+            .await?;
+        let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let token_hash_hex = hex::encode(token_hash);
+        if let Err(err) = engine
+            .store_auth_session(&token_hash_hex, &self.cred_fingerprint_hex, expires_at)
+            .await
+        {
+            self.revoke_token(&token);
+            return Err(err);
         }
-        guard.insert(token_hash, expires_at);
-
         Ok((token, expires_at))
     }
 
@@ -424,6 +561,31 @@ impl BasicAuthCredentials {
         if let Ok(mut guard) = self.sessions.write() {
             guard.remove(&token_hash);
         }
+    }
+
+    pub async fn revoke_token_persisted(&self, engine: &AppEngine, token: &str) {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let token_hash: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+        if let Ok(mut guard) = self.sessions.write() {
+            guard.remove(&token_hash);
+        }
+        let _ = engine.revoke_auth_session(&hex::encode(token_hash)).await;
+    }
+
+    /// Revokes every active Bearer and session-cookie token across memory and SQLite `auth_sessions`.
+    pub async fn revoke_all_tokens_persisted(&self, engine: &AppEngine) -> DomainResult<u64> {
+        let mem_cleared = if let Ok(mut guard) = self.sessions.write() {
+            let count = guard.len() as u64;
+            guard.clear();
+            count
+        } else {
+            0
+        };
+        let db_cleared = engine.revoke_all_auth_sessions().await?;
+        Ok(db_cleared.max(mem_cleared))
     }
 
     #[must_use]
@@ -439,6 +601,106 @@ impl BasicAuthCredentials {
             .ok()
             .and_then(|g| g.get(&token_hash).copied())
             .is_some_and(|exp| exp > now)
+    }
+
+    #[must_use]
+    pub fn credential_fingerprint_hex(&self) -> &str {
+        &self.cred_fingerprint_hex
+    }
+
+    /// Checks the in-memory session cache first, falls back to SQLite `auth_sessions` on cache miss,
+    /// and extends `expires_at` by `DEFAULT_SESSION_TTL_SECS` at most once every 24 hours.
+    pub async fn verify_token_sliding(
+        &self,
+        engine: &AppEngine,
+        token: &str,
+    ) -> SessionVerifyOutcome {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return SessionVerifyOutcome::Invalid;
+        }
+        let token_hash: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+        let now = unix_now_secs();
+        let renew_threshold = now.saturating_add(SLIDING_RENEW_REMAINING_SECS);
+        let renewed_exp = now.saturating_add(DEFAULT_SESSION_TTL_SECS);
+
+        let cached = self
+            .sessions
+            .read()
+            .ok()
+            .and_then(|g| g.get(&token_hash).copied());
+        if let Some(exp) = cached {
+            if exp >= renew_threshold {
+                return SessionVerifyOutcome::Valid;
+            }
+            if exp > now {
+                // Serialize renewal check under write lock so concurrent page requests renew SQLite only once.
+                let should_persist_renewal = if let Ok(mut guard) = self.sessions.write() {
+                    match guard.get_mut(&token_hash) {
+                        Some(cur_exp) if *cur_exp >= renew_threshold => false,
+                        Some(cur_exp) if *cur_exp > now => {
+                            *cur_exp = renewed_exp;
+                            true
+                        }
+                        _ => return SessionVerifyOutcome::Invalid,
+                    }
+                } else {
+                    false
+                };
+
+                if should_persist_renewal {
+                    let _ = engine
+                        .renew_auth_session(
+                            &hex::encode(token_hash),
+                            &self.cred_fingerprint_hex,
+                            renewed_exp,
+                        )
+                        .await;
+                    return SessionVerifyOutcome::ValidAndRenewed;
+                }
+                return SessionVerifyOutcome::Valid;
+            }
+        }
+
+        let token_hash_hex = hex::encode(token_hash);
+        if let Ok(Some(db_exp)) = engine
+            .verify_auth_session(&token_hash_hex, &self.cred_fingerprint_hex)
+            .await
+            && db_exp > now
+        {
+            if db_exp < renew_threshold {
+                let _ = self.cache_session_in_memory(token_hash, renewed_exp, now);
+                let _ = engine
+                    .renew_auth_session(&token_hash_hex, &self.cred_fingerprint_hex, renewed_exp)
+                    .await;
+                return SessionVerifyOutcome::ValidAndRenewed;
+            }
+            let _ = self.cache_session_in_memory(token_hash, db_exp, now);
+            return SessionVerifyOutcome::Valid;
+        }
+
+        if cached.is_some()
+            && let Ok(mut guard) = self.sessions.write()
+        {
+            guard.remove(&token_hash);
+        }
+        SessionVerifyOutcome::Invalid
+    }
+
+    pub async fn verify_token_persisted(&self, engine: &AppEngine, token: &str) -> bool {
+        self.verify_token_sliding(engine, token).await.is_valid()
+    }
+
+    pub async fn verify_header_persisted(
+        &self,
+        engine: &AppEngine,
+        auth_header: &str,
+        client_ip: Option<IpAddr>,
+    ) -> bool {
+        if let Some(bearer) = auth_header.strip_prefix("Bearer ") {
+            return self.verify_token_persisted(engine, bearer).await;
+        }
+        self.verify_header_for_client(auth_header, client_ip).await
     }
 
     pub async fn verify_header_for_client(
@@ -662,20 +924,48 @@ pub(crate) async fn require_basic_auth(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
     let client_ip = resolve_client_ip(peer_ip, req.headers(), &state.trusted_proxies);
+    let is_https = request_is_https(
+        req.uri().scheme_str(),
+        peer_ip,
+        req.headers(),
+        &state.trusted_proxies,
+    );
     let header_ok = match req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        Some(hdr) => expected.verify_header_for_client(hdr, client_ip).await,
+        Some(hdr) => {
+            expected
+                .verify_header_persisted(&state.engine, hdr, client_ip)
+                .await
+        }
         None => false,
     };
 
-    let cookie_ok = !header_ok
-        && extract_session_cookie(req.headers()).is_some_and(|tok| expected.verify_token(tok));
+    let mut renewed_cookie_token: Option<String> = None;
+    let mut cookie_ok = false;
+    if !header_ok && let Some(tok) = extract_session_cookie(req.headers()) {
+        let outcome = expected.verify_token_sliding(&state.engine, tok).await;
+        if outcome == SessionVerifyOutcome::ValidAndRenewed {
+            renewed_cookie_token = Some(tok.to_owned());
+        }
+        cookie_ok = outcome.is_valid();
+    }
 
     if header_ok || cookie_ok {
-        return next.run(req).await;
+        let mut resp = next.run(req).await;
+        if let Some(tok) = renewed_cookie_token
+            && !resp.headers().contains_key(header::SET_COOKIE)
+            && let Ok(hv) = HeaderValue::from_str(&format_session_cookie(
+                &tok,
+                DEFAULT_SESSION_TTL_SECS,
+                is_https,
+            ))
+        {
+            resp.headers_mut().insert(header::SET_COOKIE, hv);
+        }
+        return resp;
     }
 
     let is_webui_xhr = req
@@ -818,6 +1108,44 @@ mod tests {
             resolve_client_ip(Some(proxy_lo), &real_ip_headers, &trusted),
             Some(real_client)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn request_is_https_detects_tls_origin_and_trusted_proxy_proto_only() -> DomainResult<()> {
+        let trusted = [IpCidr::parse("127.0.0.1/32")?];
+        let Ok(proxy_lo) = "127.0.0.1".parse() else {
+            return Ok(());
+        };
+        let Ok(lan_peer) = "192.168.1.50".parse() else {
+            return Ok(());
+        };
+
+        // Plain HTTP on LAN (even with spoofed X-Forwarded-Proto from untrusted peer) stays non-Secure.
+        let mut spoofed_proto = HeaderMap::new();
+        spoofed_proto.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(!request_is_https(
+            Some("http"),
+            Some(lan_peer),
+            &spoofed_proto,
+            &trusted
+        ));
+
+        // Trusted reverse proxy forwarding `X-Forwarded-Proto: https` marks request HTTPS.
+        assert!(request_is_https(
+            None,
+            Some(proxy_lo),
+            &spoofed_proto,
+            &trusted
+        ));
+
+        // Verified `Origin: https://...` browser request marks request HTTPS even without `trusted_proxies`.
+        let mut https_origin = HeaderMap::new();
+        https_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://manga.example.com"),
+        );
+        assert!(request_is_https(None, Some(lan_peer), &https_origin, &[]));
         Ok(())
     }
 }

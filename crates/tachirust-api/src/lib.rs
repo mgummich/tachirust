@@ -30,43 +30,78 @@ pub struct ApiState {
     pub trusted_proxies: Arc<[IpCidr]>,
 }
 
+/// Transport configuration for constructing the HTTP/SSE/OPDS router via [`build_router_with_config`].
+pub struct ApiRouterConfig {
+    pub auth: Option<BasicAuthCredentials>,
+    pub enable_embedded_ui: bool,
+    pub extra_protected_routes: Router,
+    pub allowed_hosts: Vec<String>,
+    pub trusted_proxies: Vec<IpCidr>,
+}
+
+impl Default for ApiRouterConfig {
+    fn default() -> Self {
+        Self {
+            auth: None,
+            enable_embedded_ui: true,
+            extra_protected_routes: Router::new(),
+            allowed_hosts: Vec::new(),
+            trusted_proxies: Vec::new(),
+        }
+    }
+}
+
+impl ApiRouterConfig {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_auth(mut self, auth: Option<BasicAuthCredentials>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    #[must_use]
+    pub fn with_embedded_ui(mut self, enabled: bool) -> Self {
+        self.enable_embedded_ui = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_extra_routes(mut self, routes: Router) -> Self {
+        self.extra_protected_routes = routes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_allowed_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_hosts = hosts;
+        self
+    }
+
+    #[must_use]
+    pub fn with_trusted_proxies(mut self, proxies: Vec<IpCidr>) -> Self {
+        self.trusted_proxies = proxies;
+        self
+    }
+}
+
 pub fn build_router(engine: Arc<AppEngine>, auth: Option<BasicAuthCredentials>) -> Router {
-    build_router_with_extra(engine, auth, true, Router::new(), &[])
+    build_router_with_config(engine, ApiRouterConfig::new().with_auth(auth))
 }
 
-pub fn build_router_with_extra(
-    engine: Arc<AppEngine>,
-    auth: Option<BasicAuthCredentials>,
-    enable_embedded_ui: bool,
-    extra_protected_routes: Router,
-    allowed_hosts: &[String],
-) -> Router {
-    build_router_with_proxies(
-        engine,
-        auth,
-        enable_embedded_ui,
-        extra_protected_routes,
-        allowed_hosts,
-        &[],
-    )
-}
-
-pub fn build_router_with_proxies(
-    engine: Arc<AppEngine>,
-    auth: Option<BasicAuthCredentials>,
-    enable_embedded_ui: bool,
-    extra_protected_routes: Router,
-    allowed_hosts: &[String],
-    trusted_proxies: &[IpCidr],
-) -> Router {
+pub fn build_router_with_config(engine: Arc<AppEngine>, cfg: ApiRouterConfig) -> Router {
     let state = ApiState {
         engine,
-        auth: auth.map(Arc::new),
-        allowed_hosts: allowed_hosts
+        auth: cfg.auth.map(Arc::new),
+        allowed_hosts: cfg
+            .allowed_hosts
             .iter()
             .map(|h| auth::host_name(h.trim()))
             .collect(),
-        trusted_proxies: Arc::from(trusted_proxies),
+        trusted_proxies: Arc::from(cfg.trusted_proxies),
     };
 
     let app = Router::new()
@@ -74,16 +109,16 @@ pub fn build_router_with_proxies(
         .nest("/api/opds/v1.2", opds::router());
 
     #[cfg(feature = "embedded-ui")]
-    let app = if enable_embedded_ui {
+    let app = if cfg.enable_embedded_ui {
         app.merge(webui::router())
     } else {
         app
     };
     #[cfg(not(feature = "embedded-ui"))]
-    let _ = enable_embedded_ui;
+    let _ = cfg.enable_embedded_ui;
 
     app.with_state(state.clone())
-        .merge(extra_protected_routes)
+        .merge(cfg.extra_protected_routes)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_basic_auth,

@@ -55,6 +55,18 @@ Returns typed filter descriptors (`text`, `select`, `multi_select`, `tri_state`,
 ### `GET /api/v1/sources/{slug}/search?q={query}&page=1&filters={json}` | `POST /api/v1/sources/{slug}/search`
 Searches a source catalog by keyword and typed `FilterValue` array (`{ "q": "...", "page": 1, "filters": [{"id": "status", "value": "ongoing"}] }`).
 
+### `GET /api/v1/sources/search-all?q={query}&page=1&include_nsfw=true&sources=a,b` | `POST /api/v1/sources/search-all`
+Fans out a bounded concurrent keyword search across installed sources with per-source timeouts (`per_source_timeout_ms`, default `10000`) and fault isolation so slow or offline sources return an isolated `error` field without failing the combined response.
+```json
+{
+  "query": "Grand Line",
+  "page": 1,
+  "source_slugs": [],
+  "include_nsfw": true,
+  "per_source_timeout_ms": 10000
+}
+```
+
 ### `POST /api/v1/sources/lookup-url`
 Resolves a pasted manga or chapter URL across all installed sources (`{ "url": "https://...", "import": true }`).
 
@@ -185,12 +197,15 @@ Optional query parameters:
 - `max_width` (`64..=4096`) — Semaphore-bounded proportional downscaling
 - `format` (`webp` | `jpeg` | `png`) — On-the-fly pure-Rust image transcoding
 
+### `GET /api/v1/chapters/{id}/cbz`
+Streams the chapter as a standard `.cbz` (`application/vnd.comicbook+zip`) archive containing verified page images and generated `ComicInfo.xml` metadata—streaming directly from disk when already downloaded, or packaging local folder/EPUB/PDF/remote pages on demand via an ephemeral staging file without buffering the archive in RAM.
+
 ---
 
-## 4b. Authentication, Automated Updater, `.tachibk` Backups & Trackers
+## 4b. Authentication, Automated Updater, `.tachibk` Backups, Trackers & Maintenance
 
-### `POST /api/v1/auth/login` | `POST /api/v1/auth/logout`
-Verifies username + password via **Argon2id** (supports `$argon2id$...` PHC hashes in `config.toml`), issuing a 256-bit `Bearer` token and `HttpOnly; SameSite=Lax` `tachirust_session` cookie (or returning `401 Unauthorized` `application/problem+json` on invalid credentials); `/logout` revokes the session token immediately.
+### `POST /api/v1/auth/login` | `POST /api/v1/auth/logout` | `POST /api/v1/auth/logout-all`
+Verifies username + password via **Argon2id** (supports `$argon2id$...` PHC hashes in `config.toml`, with per-client IP / IPv6 `/64` failed-attempt backoff sharding and opt-in `server.trusted_proxies`), issuing a SQLite-persisted 256-bit `Bearer` token and 24-hour debounced sliding `HttpOnly; SameSite=Lax` `tachirust_session` cookie (automatically adding `; Secure` over HTTPS / trusted TLS proxies); `/logout` revokes the caller's token and `/logout-all` revokes all active sessions across every device.
 
 ### `GET /api/v1/updater/status` | `POST /api/v1/updater/run`
 Returns live library refresh progress or triggers a global/category update (`{ "category_id": null }`) applying skip policies and auto-download hooks.
@@ -199,7 +214,10 @@ Returns live library refresh progress or triggers a global/category update (`{ "
 Lists or creates rotated `.tachibk` snapshots on disk, streams a live `.tachibk` download, or monotonically imports a `.tachibk` / `.proto.gz` archive (raw gzip body or `{ "backup_base64": "..." }`) while preserving unmapped source entries.
 
 ### `GET /api/v1/trackers` | `PUT|DELETE /api/v1/trackers/{id}/account` | `POST /api/v1/trackers/{id}/oauth/authorize` | `GET|POST /api/v1/trackers/{id}/oauth/callback` | `GET /api/v1/trackers/{id}/search?q=` | `POST /api/v1/trackers/sync`
-Manages **AniList**, **MyAnimeList**, and **MangaUpdates** accounts (via direct API token or interactive **OAuth2 + PKCE** flow with automatic refresh-token renewal), searches remote titles, and flushes pending tracker outbox entries; `GET|PUT|DELETE /api/v1/mangas/{id}/tracks` manages per-manga bindings.
+Manages **AniList**, **MyAnimeList**, **Kitsu**, **Shikimori**, and **MangaUpdates** accounts (via direct API token or interactive **OAuth2 + PKCE** flow with automatic refresh-token renewal), searches remote titles, and flushes pending tracker outbox entries; `GET|PUT|DELETE /api/v1/mangas/{id}/tracks` manages per-manga bindings, and `POST /api/v1/mangas/{id}/tracks/pull` (`{ "mark_chapters_read": true }`) pulls remote progress, status, and score two-way while monotonically marking matching local chapters read.
+
+### `POST /api/v1/maintenance/verify` | `POST /api/v1/maintenance/gc`
+`/maintenance/verify` (`{ "repair": false, "deep_verify_archives": true }`) audits downloaded `.cbz` archives, custom cover overrides, unreferenced files under `downloads/`, and materialized manga rollup counters, optionally self-healing stale flags and rollups when `repair: true`. `/maintenance/gc` (`{ "remove_orphan_archives": true, "clear_page_cache": false, "prune_expired_sessions": true }`) prunes expired SQLite auth sessions, enforces/clears disk caches, cleans leftover `.staging` artifacts, and deletes orphaned `.cbz` files.
 
 ---
 

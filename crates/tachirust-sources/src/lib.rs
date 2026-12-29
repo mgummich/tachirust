@@ -4,7 +4,7 @@
 //! - `DeclarativeSource` (TOML/CSS site templates including WordPress Madara)
 //! - `WasmNativeSource` & `AidokuAixSource` (Wasmtime sandboxed `.wasm` and `.aix` plugins)
 
-pub mod declarative;
+mod declarative;
 mod html_dom;
 mod local;
 mod mangadex;

@@ -12,8 +12,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use tachirust_domain::{DomainError, DomainResult, MediaPayload};
-use tachirust_net::media::detect_image_mime;
-use tachirust_net::{MAX_PAYLOAD_BYTES, compute_etag};
+use tachirust_net::{MAX_PAYLOAD_BYTES, compute_etag, detect_image_mime};
 
 use crate::comicinfo::ComicInfo;
 
@@ -54,15 +53,34 @@ impl ArchiveManager {
 
     /// Purges leftover temporary download directories after an unclean shutdown.
     pub async fn cleanup_staging(&self) -> DomainResult<()> {
-        if self.staging_dir.exists() {
-            tokio::fs::remove_dir_all(&self.staging_dir)
-                .await
-                .map_err(|e| DomainError::Storage(format!("failed to clean staging dir: {e}")))?;
-        }
+        let _ = self.sweep_staging_entries().await?;
+        Ok(())
+    }
+
+    /// Removes any files or directories inside `.staging/` and returns how many top-level entries were cleaned.
+    pub async fn sweep_staging_entries(&self) -> DomainResult<usize> {
         tokio::fs::create_dir_all(&self.staging_dir)
             .await
-            .map_err(|e| DomainError::Storage(format!("failed to recreate staging dir: {e}")))?;
-        Ok(())
+            .map_err(|e| DomainError::Storage(format!("failed to create staging dir: {e}")))?;
+        let mut rd = tokio::fs::read_dir(&self.staging_dir)
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed reading staging dir: {e}")))?;
+        let mut removed = 0_usize;
+        while let Some(entry) = rd
+            .next_entry()
+            .await
+            .map_err(|e| DomainError::Storage(format!("failed reading staging entry: {e}")))?
+        {
+            let p = entry.path();
+            let ok = match entry.file_type().await {
+                Ok(ft) if ft.is_dir() => tokio::fs::remove_dir_all(&p).await.is_ok(),
+                _ => tokio::fs::remove_file(&p).await.is_ok(),
+            };
+            if ok {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Computes a safe relative `.cbz` path: `<source>/<manga>/<chapter>.cbz`.
@@ -116,60 +134,16 @@ impl ArchiveManager {
         let final_path = self.resolve_download_path(target_rel_path)?;
         let tmp_cbz = self.staging_dir.join(format!("job_{job_id}.cbz.tmp"));
 
-        let size_bytes = tokio::task::spawn_blocking(move || -> DomainResult<u64> {
+        tokio::task::spawn_blocking(move || -> DomainResult<u64> {
             let result = (|| -> DomainResult<u64> {
                 if let Some(parent) = final_path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| {
                         DomainError::Storage(format!("failed to create CBZ parent dir: {e}"))
                     })?;
                 }
-
-                {
-                    let tmp_file = File::create(&tmp_cbz).map_err(|e| {
-                        DomainError::Storage(format!("failed to create temp CBZ file: {e}"))
-                    })?;
-                    let mut zip = ZipWriter::new(tmp_file);
-
-                    // Images are already compressed; Stored avoids CPU burn and generation loss.
-                    let stored_opts =
-                        SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-                    for (pos, page) in pages.iter().enumerate() {
-                        let bytes = std::fs::read(&page.path).map_err(|e| {
-                            DomainError::Storage(format!(
-                                "failed reading staged page {}: {e}",
-                                page.index
-                            ))
-                        })?;
-                        // Re-verify magic bytes right before sealing the archive.
-                        let _ = detect_image_mime(&bytes)?;
-                        let entry_name = format!("{:04}.{}", pos + 1, page.extension);
-                        zip.start_file(entry_name, stored_opts).map_err(|e| {
-                            DomainError::Storage(format!("ZIP start_file error: {e}"))
-                        })?;
-                        zip.write_all(&bytes)
-                            .map_err(|e| DomainError::Storage(format!("ZIP write error: {e}")))?;
-                    }
-
-                    let deflated_opts = SimpleFileOptions::default()
-                        .compression_method(CompressionMethod::Deflated);
-                    let xml = comic_info.to_xml();
-                    zip.start_file("ComicInfo.xml", deflated_opts)
-                        .map_err(|e| DomainError::Storage(format!("ZIP ComicInfo error: {e}")))?;
-                    zip.write_all(xml.as_bytes()).map_err(|e| {
-                        DomainError::Storage(format!("ZIP ComicInfo write error: {e}"))
-                    })?;
-
-                    let underlying = zip
-                        .finish()
-                        .map_err(|e| DomainError::Storage(format!("ZIP finish error: {e}")))?;
-                    underlying
-                        .sync_all()
-                        .map_err(|e| DomainError::Storage(format!("CBZ fsync failed: {e}")))?;
-                }
-
+                write_cbz_file_sync(&tmp_cbz, &comic_info, &pages)?;
                 std::fs::rename(&tmp_cbz, &final_path)
                     .map_err(|e| DomainError::Storage(format!("atomic CBZ rename failed: {e}")))?;
-
                 let meta = std::fs::metadata(&final_path)
                     .map_err(|e| DomainError::Storage(format!("CBZ stat failed: {e}")))?;
                 Ok(meta.len())
@@ -181,9 +155,40 @@ impl ArchiveManager {
             result
         })
         .await
-        .map_err(|e| DomainError::Internal(format!("CBZ blocking task panicked: {e}")))??;
+        .map_err(|e| DomainError::Internal(format!("CBZ blocking task panicked: {e}")))?
+    }
 
-        Ok(size_bytes)
+    /// Packages verified staged pages and `ComicInfo.xml` into a uniquely named ephemeral `.cbz.tmp`
+    /// file inside `.staging/` for streaming export without keeping archive bytes in RAM.
+    pub async fn write_ephemeral_export_cbz(
+        &self,
+        chapter_id: i64,
+        comic_info: ComicInfo,
+        mut pages: Vec<StagedPage>,
+    ) -> DomainResult<(PathBuf, u64)> {
+        if pages.is_empty() {
+            return Err(DomainError::Validation(
+                "cannot export an empty chapter into CBZ".to_owned(),
+            ));
+        }
+        pages.sort_by_key(|p| p.index);
+
+        let seq = NEXT_ATOMIC_TMP_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        let tmp_cbz = self
+            .staging_dir
+            .join(format!("export_{chapter_id}_{seq}.cbz.tmp"));
+
+        tokio::task::spawn_blocking(move || -> DomainResult<(PathBuf, u64)> {
+            match write_cbz_file_sync(&tmp_cbz, &comic_info, &pages) {
+                Ok(size) => Ok((tmp_cbz, size)),
+                Err(err) => {
+                    let _ = std::fs::remove_file(&tmp_cbz);
+                    Err(err)
+                }
+            }
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("CBZ export task panicked: {e}")))?
     }
 
     pub async fn delete_download(&self, rel_path: &str) -> DomainResult<()> {
@@ -196,8 +201,55 @@ impl ArchiveManager {
     }
 }
 
-/// Counts sorted image entries inside any `.cbz` / `.zip` archive on disk.
-pub async fn count_cbz_pages(cbz_path: PathBuf) -> DomainResult<u32> {
+fn write_cbz_file_sync(
+    target_path: &Path,
+    comic_info: &ComicInfo,
+    pages: &[StagedPage],
+) -> DomainResult<u64> {
+    if let Some(parent) = target_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| DomainError::Storage(format!("failed to create CBZ parent dir: {e}")))?;
+    }
+    let tmp_file = File::create(target_path)
+        .map_err(|e| DomainError::Storage(format!("failed to create temp CBZ file: {e}")))?;
+    let mut zip = ZipWriter::new(tmp_file);
+
+    // Images are already compressed; Stored avoids CPU burn and generation loss.
+    let stored_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (pos, page) in pages.iter().enumerate() {
+        let bytes = std::fs::read(&page.path).map_err(|e| {
+            DomainError::Storage(format!("failed reading staged page {}: {e}", page.index))
+        })?;
+        let _ = detect_image_mime(&bytes)?;
+        let entry_name = format!("{:04}.{}", pos + 1, page.extension);
+        zip.start_file(entry_name, stored_opts)
+            .map_err(|e| DomainError::Storage(format!("ZIP start_file error: {e}")))?;
+        zip.write_all(&bytes)
+            .map_err(|e| DomainError::Storage(format!("ZIP write error: {e}")))?;
+    }
+
+    let deflated_opts =
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let xml = comic_info.to_xml();
+    zip.start_file("ComicInfo.xml", deflated_opts)
+        .map_err(|e| DomainError::Storage(format!("ZIP ComicInfo error: {e}")))?;
+    zip.write_all(xml.as_bytes())
+        .map_err(|e| DomainError::Storage(format!("ZIP ComicInfo write error: {e}")))?;
+
+    let underlying = zip
+        .finish()
+        .map_err(|e| DomainError::Storage(format!("ZIP finish error: {e}")))?;
+    underlying
+        .sync_all()
+        .map_err(|e| DomainError::Storage(format!("CBZ fsync failed: {e}")))?;
+
+    let meta = std::fs::metadata(target_path)
+        .map_err(|e| DomainError::Storage(format!("CBZ stat failed: {e}")))?;
+    Ok(meta.len())
+}
+
+/// Lists naturally-sorted image entry names inside any `.cbz` / `.zip` archive on disk.
+pub async fn list_cbz_page_entries(cbz_path: PathBuf) -> DomainResult<Vec<String>> {
     tokio::task::spawn_blocking(move || {
         let file = File::open(&cbz_path).map_err(|e| {
             DomainError::NotFound(format!(
@@ -207,11 +259,15 @@ pub async fn count_cbz_pages(cbz_path: PathBuf) -> DomainResult<u32> {
         })?;
         let mut archive = ZipArchive::new(file)
             .map_err(|e| DomainError::CorruptMedia(format!("invalid CBZ archive: {e}")))?;
-        let names = sorted_image_entries(&mut archive);
-        Ok(names.len() as u32)
+        Ok(sorted_image_entries(&mut archive))
     })
     .await
-    .map_err(|e| DomainError::Internal(format!("CBZ count task failed: {e}")))?
+    .map_err(|e| DomainError::Internal(format!("CBZ list task failed: {e}")))?
+}
+
+/// Counts sorted image entries inside any `.cbz` / `.zip` archive on disk.
+pub async fn count_cbz_pages(cbz_path: PathBuf) -> DomainResult<u32> {
+    Ok(list_cbz_page_entries(cbz_path).await?.len() as u32)
 }
 
 /// Reads `ComicInfo.xml` from a `.cbz` archive if present.
@@ -267,38 +323,65 @@ pub async fn read_cbz_page(cbz_path: PathBuf, page_index: u32) -> DomainResult<M
             )));
         };
 
-        let entry = archive
-            .by_name(target_name)
-            .map_err(|e| DomainError::CorruptMedia(format!("CBZ entry error: {e}")))?;
-
-        if entry.size() > MAX_PAYLOAD_BYTES as u64 {
-            return Err(DomainError::Validation(format!(
-                "CBZ image entry exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
-            )));
-        }
-
-        let mut buf = Vec::with_capacity(entry.size().min(4 * 1024 * 1024) as usize);
-        entry
-            .take((MAX_PAYLOAD_BYTES + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| DomainError::CorruptMedia(format!("CBZ read error: {e}")))?;
-
-        if buf.len() > MAX_PAYLOAD_BYTES {
-            return Err(DomainError::Validation(
-                "CBZ image uncompressed size exceeded limit".to_owned(),
-            ));
-        }
-
-        let mime = detect_image_mime(&buf)?;
-        let etag = compute_etag(&buf);
-        Ok(MediaPayload {
-            bytes: Bytes::from(buf),
-            content_type: mime.to_owned(),
-            etag,
-        })
+        extract_verified_zip_image(&mut archive, target_name)
     })
     .await
     .map_err(|e| DomainError::Internal(format!("CBZ page task failed: {e}")))?
+}
+
+/// Extracts a named image entry directly from a `.cbz` / `.epub` ZIP archive in `O(1)` lookup time.
+pub async fn read_zip_image_entry(
+    zip_path: PathBuf,
+    entry_name: String,
+) -> DomainResult<MediaPayload> {
+    tokio::task::spawn_blocking(move || {
+        let file = File::open(&zip_path).map_err(|e| {
+            DomainError::NotFound(format!(
+                "archive '{}' not accessible: {e}",
+                zip_path.display()
+            ))
+        })?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| DomainError::CorruptMedia(format!("invalid ZIP archive: {e}")))?;
+        extract_verified_zip_image(&mut archive, &entry_name)
+    })
+    .await
+    .map_err(|e| DomainError::Internal(format!("ZIP image read task failed: {e}")))?
+}
+
+pub(crate) fn extract_verified_zip_image(
+    archive: &mut ZipArchive<File>,
+    entry_name: &str,
+) -> DomainResult<MediaPayload> {
+    let entry = archive
+        .by_name(entry_name)
+        .map_err(|e| DomainError::NotFound(format!("archive image entry missing: {e}")))?;
+
+    if entry.size() > MAX_PAYLOAD_BYTES as u64 {
+        return Err(DomainError::Validation(format!(
+            "archive image entry exceeds maximum size ({MAX_PAYLOAD_BYTES} bytes)"
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(entry.size().min(4 * 1024 * 1024) as usize);
+    entry
+        .take((MAX_PAYLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| DomainError::CorruptMedia(format!("archive image read error: {e}")))?;
+
+    if buf.len() > MAX_PAYLOAD_BYTES {
+        return Err(DomainError::Validation(
+            "archive image uncompressed size exceeded limit".to_owned(),
+        ));
+    }
+
+    let mime = detect_image_mime(&buf)?;
+    let etag = compute_etag(&buf);
+    Ok(MediaPayload {
+        bytes: Bytes::from(buf),
+        content_type: mime.to_owned(),
+        etag,
+    })
 }
 
 fn sorted_image_entries(archive: &mut ZipArchive<File>) -> Vec<String> {

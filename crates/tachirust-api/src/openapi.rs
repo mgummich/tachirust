@@ -10,7 +10,11 @@ pub(crate) async fn get_openapi_json() -> Json<Value> {
 #[must_use]
 fn build_openapi_spec() -> Value {
     let mut paths = Map::new();
-    for group in [system_and_source_paths(), library_and_ops_paths()] {
+    for group in [
+        system_and_source_paths(),
+        library_paths(),
+        ops_and_tracker_paths(),
+    ] {
         if let Value::Object(map) = group {
             paths.extend(map);
         }
@@ -68,10 +72,15 @@ fn system_and_source_paths() -> Value {
         "/metrics": { "get": { "summary": "Prometheus / OpenMetrics text exposition" } },
         "/events": { "get": { "summary": "Live Server-Sent Events stream" } },
         "/auth/status": { "get": { "summary": "Authentication mode and session check", "security": [] } },
-        "/auth/login": { "post": { "summary": "Argon2id login issuing Bearer & HttpOnly session cookie", "security": [] } },
+        "/auth/login": { "post": { "summary": "Argon2id login issuing persistent Bearer & sliding HttpOnly session cookie", "security": [] } },
         "/auth/logout": { "post": { "summary": "Revoke active session token" } },
+        "/auth/logout-all": { "post": { "summary": "Revoke all active session tokens across every device" } },
         "/history": { "get": { "summary": "Recent reading history ordered by last_read_at DESC" } },
         "/sources": { "get": { "summary": "List registered Local, Native, Declarative, and WASM/.aix sources" } },
+        "/sources/search-all": {
+            "get": { "summary": "Bounded concurrent cross-source catalog search with per-source fault isolation" },
+            "post": { "summary": "Bounded concurrent cross-source catalog search with source subset and timeout controls" }
+        },
         "/sources/lookup-url": { "post": { "summary": "Resolve pasted manga/chapter URL to source and entry" } },
         "/sources/{slug}/filters": { "get": { "summary": "Typed filter schema descriptors for a source" } },
         "/sources/{slug}/icon": { "get": { "summary": "Source icon image" } },
@@ -89,7 +98,7 @@ fn system_and_source_paths() -> Value {
     })
 }
 
-fn library_and_ops_paths() -> Value {
+fn library_paths() -> Value {
     json!({
         "/mangas": { "get": { "summary": "Query library with FTS5, category, unread/downloaded/status/tracked filters, sorting, and keyset cursor pagination (limit, after_id)" } },
         "/mangas/{id}": {
@@ -109,17 +118,24 @@ fn library_and_ops_paths() -> Value {
             "get": { "summary": "List external tracker bindings for a manga" },
             "put": { "summary": "Bind or update external tracker entry" }
         },
+        "/mangas/{id}/tracks/pull": { "post": { "summary": "Pull remote reading progress, status, and score from bound trackers and optionally mark chapters read" } },
         "/mangas/{id}/tracks/{tracker_id}": { "delete": { "summary": "Unbind external tracker entry" } },
         "/chapters/batch": { "post": { "summary": "Batch mark chapters read/unread or bookmarked" } },
         "/chapters/{id}": {
             "get": { "summary": "Get single chapter metadata" },
             "patch": { "summary": "Update chapter read/page/bookmark progress" }
         },
+        "/chapters/{id}/cbz": { "get": { "summary": "Stream downloaded or on-demand packaged CBZ archive with ComicInfo.xml" } },
         "/chapters/{id}/pages": { "get": { "summary": "Resolve chapter page list" } },
         "/chapters/{id}/pages/{index}": { "get": { "summary": "Stream verified page image with optional resize/WebP transcoding" } },
         "/chapters/{id}/download": { "delete": { "summary": "Delete downloaded CBZ archive from disk" } },
         "/categories": { "get": { "summary": "List categories" }, "post": { "summary": "Create category" } },
-        "/categories/{id}": { "patch": { "summary": "Update category" }, "delete": { "summary": "Delete category" } },
+        "/categories/{id}": { "patch": { "summary": "Update category" }, "delete": { "summary": "Delete category" } }
+    })
+}
+
+fn ops_and_tracker_paths() -> Value {
+    json!({
         "/downloads": {
             "get": { "summary": "List persistent download queue" },
             "post": { "summary": "Enqueue chapter IDs for atomic CBZ download" },
@@ -129,6 +145,8 @@ fn library_and_ops_paths() -> Value {
         "/downloads/resume": { "post": { "summary": "Resume download workers" } },
         "/downloads/{job_id}": { "patch": { "summary": "Reorder download job priority" }, "delete": { "summary": "Cancel download job" } },
         "/downloads/{job_id}/retry": { "post": { "summary": "Retry failed download job" } },
+        "/maintenance/verify": { "post": { "summary": "Audit and optionally repair downloaded CBZ archives, custom covers, orphan files, and manga rollup counters" } },
+        "/maintenance/gc": { "post": { "summary": "Prune expired auth sessions, enforce/clear disk caches, clean staging artifacts, and remove orphan CBZ files" } },
         "/plugins/repos": { "get": { "summary": "List plugin repos" }, "post": { "summary": "Add plugin repo" }, "delete": { "summary": "Remove plugin repo" } },
         "/plugins/catalog": { "get": { "summary": "Fetch merged remote plugin catalog" } },
         "/plugins/install": { "post": { "summary": "Hot-install .wasm, .aix, or .toml plugin" } },

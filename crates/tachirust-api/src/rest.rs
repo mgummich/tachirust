@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -9,21 +9,29 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine;
+use bytes::BytesMut;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use tachirust_domain::{
     BackupFileInfo, BackupImportReport, Category, CategoryId, CategoryPatch, Chapter, ChapterId,
     ChapterPatch, CreateCategory, DeepUrlMatch, DomainError, DownloadJob, DownloadJobId,
-    DriverKind, FilterValue, ImageTransform, ListingKind, Manga, MangaFilter, MangaId, MangaPage,
-    MangaPatch, MangaSortField, MangaTrack, MediaPayload, OAuthAuthorizeRequest,
-    OAuthAuthorizeResponse, OutputImageFormat, PageRef, PluginRepo, PublicationStatus,
-    ReadingHistoryEntry, RemotePluginEntry, ServerHealth, SourceDescriptor, SourceFilterDescriptor,
-    TrackerAccountInfo, TrackerSearchItem, UpdaterStatus, UpsertMangaTrack,
+    DriverKind, FilterValue, GlobalSearchRequest, GlobalSearchResponse, ImageTransform,
+    ListingKind, MaintenanceGcOptions, MaintenanceGcReport, MaintenanceVerifyOptions,
+    MaintenanceVerifyReport, Manga, MangaFilter, MangaId, MangaPage, MangaPatch, MangaSortField,
+    MangaTrack, MediaPayload, OAuthAuthorizeRequest, OAuthAuthorizeResponse, OutputImageFormat,
+    PageRef, PluginRepo, PublicationStatus, ReadingHistoryEntry, RemotePluginEntry, ServerHealth,
+    SourceDescriptor, SourceFilterDescriptor, TrackerAccountInfo, TrackerPullReport,
+    TrackerSearchItem, UpdaterStatus, UpsertMangaTrack,
 };
+use tachirust_engine::ExportedCbzStream;
 
-use crate::auth::{ClientIp, SESSION_COOKIE_NAME, extract_session_cookie};
+use crate::auth::{
+    ClientIp, DEFAULT_SESSION_TTL_SECS, IsHttpsRequest, SessionVerifyOutcome,
+    extract_session_cookie, format_session_cookie,
+};
 use crate::{ApiError, ApiState};
 
 const MIB: usize = 1024 * 1024;
@@ -39,7 +47,12 @@ pub(crate) fn router() -> Router<ApiState> {
         .route("/auth/status", get(auth_status))
         .route("/auth/login", post(auth_login))
         .route("/auth/logout", post(auth_logout))
+        .route("/auth/logout-all", post(auth_logout_all))
         .route("/sources", get(list_sources))
+        .route(
+            "/sources/search-all",
+            get(search_all_sources_get).post(search_all_sources_post),
+        )
         .route("/sources/lookup-url", post(lookup_source_url))
         .route("/sources/{slug}/filters", get(get_source_filters))
         .route("/sources/{slug}/icon", get(get_source_icon))
@@ -91,15 +104,19 @@ pub(crate) fn router() -> Router<ApiState> {
             "/mangas/{id}/tracks",
             get(list_manga_tracks).put(bind_manga_track),
         )
+        .route("/mangas/{id}/tracks/pull", post(pull_manga_tracks))
         .route(
             "/mangas/{id}/tracks/{tracker_id}",
             delete(unbind_manga_track),
         )
         .route("/chapters/batch", post(batch_chapters))
         .route("/chapters/{id}", get(get_chapter).patch(patch_chapter))
+        .route("/chapters/{id}/cbz", get(export_chapter_cbz))
         .route("/chapters/{id}/pages", get(list_chapter_pages))
         .route("/chapters/{id}/pages/{index}", get(stream_chapter_page))
         .route("/chapters/{id}/download", delete(delete_chapter_download))
+        .route("/maintenance/verify", post(run_maintenance_verify))
+        .route("/maintenance/gc", post(run_maintenance_gc))
         .route("/categories", get(list_categories).post(create_category))
         .route(
             "/categories/{id}",
@@ -317,6 +334,50 @@ async fn search_source_post(
             .source_search(&slug, &body.q, &body.filters, body.page)
             .await?,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchAllQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_page")]
+    page: u32,
+    #[serde(default = "default_true")]
+    include_nsfw: bool,
+    sources: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+async fn search_all_sources_get(
+    State(state): State<ApiState>,
+    Query(q): Query<SearchAllQuery>,
+) -> Result<Json<GlobalSearchResponse>, ApiError> {
+    let source_slugs = q
+        .sources
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let req = GlobalSearchRequest {
+        query: q.q,
+        page: q.page,
+        source_slugs,
+        include_nsfw: q.include_nsfw,
+        per_source_timeout_ms: q.timeout_ms,
+    };
+    Ok(Json(state.engine.search_all_sources(&req).await?))
+}
+
+async fn search_all_sources_post(
+    State(state): State<ApiState>,
+    Json(req): Json<GlobalSearchRequest>,
+) -> Result<Json<GlobalSearchResponse>, ApiError> {
+    Ok(Json(state.engine.search_all_sources(&req).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -670,6 +731,54 @@ async fn delete_chapter_download(
     ))
 }
 
+async fn export_chapter_cbz(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let exported = state.engine.export_chapter_cbz(ChapterId(id)).await?;
+    Ok(stream_exported_cbz(exported))
+}
+
+pub(crate) fn stream_exported_cbz(exported: ExportedCbzStream) -> Response {
+    let size = exported.size_bytes;
+    let safe_disp = format!(
+        "attachment; filename=\"{}\"",
+        exported.file_name.replace('"', "_")
+    );
+    let chunks = futures_util::stream::try_unfold(exported, |mut stream| async move {
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let read = stream.file.read_buf(&mut buf).await?;
+        Ok::<_, std::io::Error>((read > 0).then(|| (buf.freeze(), stream)))
+    });
+    let mut resp = Body::from_stream(chunks).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.comicbook+zip"),
+    );
+    if let Ok(hv) = HeaderValue::from_str(&safe_disp) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+    }
+    resp
+}
+
+async fn run_maintenance_verify(
+    State(state): State<ApiState>,
+    body: Option<Json<MaintenanceVerifyOptions>>,
+) -> Result<Json<MaintenanceVerifyReport>, ApiError> {
+    let opts = body.map_or_else(MaintenanceVerifyOptions::default, |Json(b)| b);
+    Ok(Json(state.engine.verify_library_integrity(opts).await?))
+}
+
+async fn run_maintenance_gc(
+    State(state): State<ApiState>,
+    body: Option<Json<MaintenanceGcOptions>>,
+) -> Result<Json<MaintenanceGcReport>, ApiError> {
+    let opts = body.map_or_else(MaintenanceGcOptions::default, |Json(b)| b);
+    Ok(Json(state.engine.run_storage_gc(opts).await?))
+}
+
 async fn list_categories(State(state): State<ApiState>) -> Result<Json<Vec<Category>>, ApiError> {
     Ok(Json(state.engine.list_categories().await?))
 }
@@ -944,41 +1053,15 @@ async fn install_plugin(
                     "invalid package_base64 encoding: {e}"
                 )))
             })?;
-        match body.driver_kind {
-            DriverKind::WasmAix => {
-                state
-                    .engine
-                    .install_aix_bytes(&bytes, body.sha256.as_deref(), body.repo_url.as_deref())
-                    .await?
-            }
-            DriverKind::WasmWit => {
-                state
-                    .engine
-                    .install_wasm_bytes(
-                        &bytes,
-                        None,
-                        body.sha256.as_deref(),
-                        body.repo_url.as_deref(),
-                    )
-                    .await?
-            }
-            DriverKind::Declarative => {
-                let raw = std::str::from_utf8(&bytes).map_err(|e| {
-                    ApiError(DomainError::Validation(format!(
-                        "declarative package is not valid UTF-8: {e}"
-                    )))
-                })?;
-                state
-                    .engine
-                    .install_declarative_toml(raw, body.repo_url.as_deref())
-                    .await?
-            }
-            DriverKind::Local | DriverKind::Native => {
-                return Err(ApiError(DomainError::Validation(
-                    "cannot dynamically install local or native drivers".to_owned(),
-                )));
-            }
-        }
+        state
+            .engine
+            .install_plugin_bytes(
+                body.driver_kind,
+                &bytes,
+                body.sha256.as_deref(),
+                body.repo_url.as_deref(),
+            )
+            .await?
     } else if let Some(ref dl_url) = body.download_url {
         state
             .engine
@@ -1070,32 +1153,58 @@ struct AuthStatusResponse {
 async fn auth_status(
     State(state): State<ApiState>,
     ClientIp(client_ip): ClientIp,
+    IsHttpsRequest(is_https): IsHttpsRequest,
     headers: HeaderMap,
-) -> Json<AuthStatusResponse> {
+) -> Response {
     let Some(ref creds) = state.auth else {
         return Json(AuthStatusResponse {
             auth_enabled: false,
             authenticated: true,
-        });
+        })
+        .into_response();
     };
     let header_ok = match headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        Some(hdr) => creds.verify_header_for_client(hdr, client_ip).await,
+        Some(hdr) => {
+            creds
+                .verify_header_persisted(&state.engine, hdr, client_ip)
+                .await
+        }
         None => false,
     };
-    let cookie_ok =
-        !header_ok && extract_session_cookie(&headers).is_some_and(|tok| creds.verify_token(tok));
-    Json(AuthStatusResponse {
+    let mut renewed_cookie_token: Option<&str> = None;
+    let mut cookie_ok = false;
+    if !header_ok && let Some(tok) = extract_session_cookie(&headers) {
+        let outcome = creds.verify_token_sliding(&state.engine, tok).await;
+        if outcome == SessionVerifyOutcome::ValidAndRenewed {
+            renewed_cookie_token = Some(tok);
+        }
+        cookie_ok = outcome.is_valid();
+    }
+
+    let mut resp = Json(AuthStatusResponse {
         auth_enabled: true,
         authenticated: header_ok || cookie_ok,
     })
+    .into_response();
+    if let Some(tok) = renewed_cookie_token
+        && let Ok(hv) = HeaderValue::from_str(&format_session_cookie(
+            tok,
+            DEFAULT_SESSION_TTL_SECS,
+            is_https,
+        ))
+    {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
 }
 
 async fn auth_login(
     State(state): State<ApiState>,
     ClientIp(client_ip): ClientIp,
+    IsHttpsRequest(is_https): IsHttpsRequest,
     Json(body): Json<LoginBody>,
 ) -> Result<Response, ApiError> {
     let Some(ref creds) = state.auth else {
@@ -1108,7 +1217,7 @@ async fn auth_login(
     };
 
     let Ok((token, expires_at)) = creds
-        .login_and_issue_token_for_client(&body.username, &body.password, client_ip)
+        .login_and_persist_for_client(&state.engine, &body.username, &body.password, client_ip)
         .await
     else {
         return Ok(crate::error::unauthorized_problem(
@@ -1116,8 +1225,7 @@ async fn auth_login(
         ));
     };
 
-    let cookie =
-        format!("{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800");
+    let cookie = format_session_cookie(&token, DEFAULT_SESSION_TTL_SECS, is_https);
     let mut resp = Json(LoginResponse {
         auth_enabled: true,
         token: Some(token),
@@ -1130,26 +1238,53 @@ async fn auth_login(
     Ok(resp)
 }
 
-async fn auth_logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+async fn auth_logout(
+    State(state): State<ApiState>,
+    IsHttpsRequest(is_https): IsHttpsRequest,
+    headers: HeaderMap,
+) -> Response {
     if let Some(ref creds) = state.auth {
         if let Some(bearer) = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer "))
         {
-            creds.revoke_token(bearer);
+            creds.revoke_token_persisted(&state.engine, bearer).await;
         }
         if let Some(cookie_tok) = extract_session_cookie(&headers) {
-            creds.revoke_token(cookie_tok);
+            creds
+                .revoke_token_persisted(&state.engine, cookie_tok)
+                .await;
         }
     }
 
-    let clear = format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    let clear = format_session_cookie("", 0, is_https);
     let mut resp = StatusCode::NO_CONTENT.into_response();
     if let Ok(hv) = HeaderValue::from_str(&clear) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
     resp
+}
+
+#[derive(Debug, Serialize)]
+struct LogoutAllResponse {
+    revoked_sessions: u64,
+}
+
+async fn auth_logout_all(
+    State(state): State<ApiState>,
+    IsHttpsRequest(is_https): IsHttpsRequest,
+) -> Result<Response, ApiError> {
+    let revoked_sessions = match state.auth.as_ref() {
+        Some(creds) => creds.revoke_all_tokens_persisted(&state.engine).await?,
+        None => 0,
+    };
+    let clear = format_session_cookie("", 0, is_https);
+    let mut resp = Json(LogoutAllResponse { revoked_sessions }).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&clear) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    Ok(resp)
 }
 
 async fn get_updater_status(State(state): State<ApiState>) -> Json<UpdaterStatus> {
@@ -1389,6 +1524,26 @@ async fn unbind_manga_track(
         .unbind_manga_track(MangaId(id), &tracker_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct PullTracksBody {
+    #[serde(default = "default_true")]
+    mark_chapters_read: bool,
+}
+
+async fn pull_manga_tracks(
+    State(state): State<ApiState>,
+    Path(id): Path<i64>,
+    body: Option<Json<PullTracksBody>>,
+) -> Result<Json<TrackerPullReport>, ApiError> {
+    let mark_read = body.is_none_or(|Json(b)| b.mark_chapters_read);
+    Ok(Json(
+        state
+            .engine
+            .pull_manga_tracks(MangaId(id), mark_read)
+            .await?,
+    ))
 }
 
 pub fn media_response(payload: MediaPayload, req_headers: &HeaderMap) -> Response {

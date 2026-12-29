@@ -18,7 +18,9 @@ const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase4_trackers.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_phase6_parity.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_manga_rollup_triggers.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_auth_sessions.sql");
 const MAX_DOWNLOAD_ATTEMPTS: i64 = 3;
+const MAX_PERSISTED_AUTH_SESSIONS: i64 = 1024;
 
 pub struct UpsertTrackerToken<'a> {
     pub tracker_id: &'a str,
@@ -178,6 +180,13 @@ impl SqliteStorage {
             backfill_manga_rollups(&writer).await?;
         }
 
+        sqlx::raw_sql(MIGRATION_0005)
+            .execute(&writer)
+            .await
+            .map_err(|e| {
+                DomainError::Storage(format!("failed running SQLite migration 0005: {e}"))
+            })?;
+
         let read_opts = SqliteConnectOptions::new()
             .filename(db_path)
             .read_only(true)
@@ -286,16 +295,6 @@ impl SqliteStorage {
         .map_err(map_sqlx_err)?;
         tx.commit().await.map_err(map_sqlx_err)?;
         Ok(())
-    }
-
-    pub async fn get_source_pkg_path(&self, slug: &str) -> DomainResult<Option<String>> {
-        let row = sqlx::query("SELECT pkg_path FROM sources WHERE slug = ?")
-            .bind(slug)
-            .fetch_optional(&self.reader)
-            .await
-            .map_err(map_sqlx_err)?
-            .ok_or_else(|| DomainError::NotFound(format!("source '{slug}' not found")))?;
-        Ok(row.get::<Option<String>, _>("pkg_path"))
     }
 
     /// Removes or disables an uninstalled plugin without breaking foreign-key integrity on saved library mangas.
@@ -1260,11 +1259,25 @@ impl SqliteStorage {
         if created_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let all = self.list_download_jobs_with_pool(&self.writer).await?;
-        Ok(all
-            .into_iter()
-            .filter(|j| created_ids.contains(&j.id))
-            .collect())
+        let mut out = Vec::with_capacity(created_ids.len());
+        for chunk in created_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT dj.*, c.manga_id, c.title AS chapter_title, m.title AS manga_title
+                 FROM download_jobs dj
+                 JOIN chapters c ON c.id = dj.chapter_id
+                 JOIN mangas m ON m.id = c.manga_id
+                 WHERE dj.id IN ({placeholders})
+                 ORDER BY dj.priority ASC, dj.id ASC"
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql));
+            for &jid in chunk {
+                q = q.bind(jid.get());
+            }
+            let rows = q.fetch_all(&self.writer).await.map_err(map_sqlx_err)?;
+            out.extend(rows.iter().map(decode_download_job_row));
+        }
+        Ok(out)
     }
 
     pub async fn list_download_jobs(&self) -> DomainResult<Vec<DownloadJob>> {
@@ -1732,6 +1745,292 @@ impl SqliteStorage {
         .await
         .map_err(map_sqlx_err)?;
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Persistent Authentication Sessions (SHA-256 Hashed Tokens)
+    // -------------------------------------------------------------------------
+
+    /// Persists a SHA-256 session token hash bound to `cred_fingerprint`, purging expired or
+    /// credential-rotated rows and capping total active sessions at `MAX_PERSISTED_AUTH_SESSIONS`.
+    pub async fn store_auth_session(
+        &self,
+        token_hash_hex: &str,
+        cred_fingerprint_hex: &str,
+        expires_at: u64,
+    ) -> DomainResult<()> {
+        let now = unix_now();
+        let exp_i64 = i64::try_from(expires_at).unwrap_or(i64::MAX);
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+
+        sqlx::query("DELETE FROM auth_sessions WHERE expires_at <= ? OR cred_fingerprint != ?")
+            .bind(now)
+            .bind(cred_fingerprint_hex)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "INSERT INTO auth_sessions (token_hash, cred_fingerprint, expires_at, created_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(token_hash) DO UPDATE SET
+                cred_fingerprint = excluded.cred_fingerprint,
+                expires_at = excluded.expires_at",
+        )
+        .bind(token_hash_hex)
+        .bind(cred_fingerprint_hex)
+        .bind(exp_i64)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "DELETE FROM auth_sessions
+             WHERE token_hash IN (
+                 SELECT token_hash FROM auth_sessions
+                 ORDER BY expires_at DESC
+                 LIMIT -1 OFFSET ?
+             )",
+        )
+        .bind(MAX_PERSISTED_AUTH_SESSIONS)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    pub async fn verify_auth_session(
+        &self,
+        token_hash_hex: &str,
+        cred_fingerprint_hex: &str,
+    ) -> DomainResult<Option<u64>> {
+        let now = unix_now();
+        let exp: Option<i64> = sqlx::query_scalar(
+            "SELECT expires_at FROM auth_sessions
+             WHERE token_hash = ? AND cred_fingerprint = ? AND expires_at > ?",
+        )
+        .bind(token_hash_hex)
+        .bind(cred_fingerprint_hex)
+        .bind(now)
+        .fetch_optional(&self.reader)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(exp.and_then(|v| u64::try_from(v).ok()))
+    }
+
+    /// Monotonically extends `expires_at` for an active, matching session without resurrecting expired rows.
+    pub async fn renew_auth_session(
+        &self,
+        token_hash_hex: &str,
+        cred_fingerprint_hex: &str,
+        new_expires_at: u64,
+    ) -> DomainResult<bool> {
+        let now = unix_now();
+        let exp_i64 = i64::try_from(new_expires_at).unwrap_or(i64::MAX);
+        let res = sqlx::query(
+            "UPDATE auth_sessions
+             SET expires_at = ?
+             WHERE token_hash = ? AND cred_fingerprint = ? AND expires_at > ? AND expires_at < ?",
+        )
+        .bind(exp_i64)
+        .bind(token_hash_hex)
+        .bind(cred_fingerprint_hex)
+        .bind(now)
+        .bind(exp_i64)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn delete_auth_session(&self, token_hash_hex: &str) -> DomainResult<()> {
+        sqlx::query("DELETE FROM auth_sessions WHERE token_hash = ?")
+            .bind(token_hash_hex)
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    /// Revokes every persisted session token across all devices and returns the deleted row count.
+    pub async fn delete_all_auth_sessions(&self) -> DomainResult<u64> {
+        let res = sqlx::query("DELETE FROM auth_sessions")
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+
+    /// Purges expired session token hashes from `auth_sessions`.
+    pub async fn prune_expired_auth_sessions(&self) -> DomainResult<u64> {
+        let now = unix_now();
+        let res = sqlx::query("DELETE FROM auth_sessions WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+
+    /// Monotonically applies remote tracker state pulled from an external provider.
+    pub async fn apply_pulled_track_state(
+        &self,
+        track_row_id: i64,
+        remote_chapter: f64,
+        remote_status: i32,
+        remote_score: f64,
+        remote_total_chapters: i32,
+    ) -> DomainResult<MangaTrack> {
+        sqlx::query(
+            "UPDATE manga_tracks
+             SET last_chapter_read = MAX(last_chapter_read, ?),
+                 status = CASE WHEN ? > 0 THEN ? ELSE status END,
+                 score = CASE WHEN ? > 0.0 THEN ? ELSE score END,
+                 total_chapters = CASE WHEN ? > 0 THEN ? ELSE total_chapters END,
+                 sync_pending = CASE WHEN last_chapter_read > ? THEN 1 ELSE 0 END
+             WHERE id = ?",
+        )
+        .bind(remote_chapter)
+        .bind(i64::from(remote_status))
+        .bind(i64::from(remote_status))
+        .bind(remote_score)
+        .bind(remote_score)
+        .bind(i64::from(remote_total_chapters))
+        .bind(i64::from(remote_total_chapters))
+        .bind(remote_chapter)
+        .bind(track_row_id)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let row = sqlx::query("SELECT * FROM manga_tracks WHERE id = ?")
+            .bind(track_row_id)
+            .fetch_optional(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("manga_tracks row {track_row_id} not found"))
+            })?;
+        Ok(decode_manga_track_row(&row))
+    }
+
+    /// Marks all unread chapters of `manga_id` with `0 < chapter_number <= max_chapter_number` as read.
+    pub async fn mark_chapters_read_up_to_number(
+        &self,
+        manga_id: MangaId,
+        max_chapter_number: f64,
+    ) -> DomainResult<u64> {
+        if max_chapter_number <= 0.0 {
+            return Ok(0);
+        }
+        let now = unix_now();
+        let res = sqlx::query(
+            "UPDATE chapters
+             SET is_read = 1, last_read_at = COALESCE(last_read_at, ?)
+             WHERE manga_id = ? AND is_read = 0
+               AND chapter_number IS NOT NULL AND chapter_number > 0.0 AND chapter_number <= ?",
+        )
+        .bind(now)
+        .bind(manga_id.get())
+        .bind(max_chapter_number)
+        .execute(&self.writer)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn list_downloaded_chapter_refs(
+        &self,
+    ) -> DomainResult<Vec<(ChapterId, Option<String>)>> {
+        let rows = sqlx::query(
+            "SELECT id, archive_rel_path FROM chapters WHERE is_downloaded != 0 ORDER BY id ASC",
+        )
+        .fetch_all(&self.reader)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (ChapterId(r.get("id")), r.get("archive_rel_path")))
+            .collect())
+    }
+
+    pub async fn list_all_referenced_archive_paths(
+        &self,
+    ) -> DomainResult<std::collections::HashSet<String>> {
+        let rows = sqlx::query(
+            "SELECT archive_rel_path FROM chapters
+             WHERE archive_rel_path IS NOT NULL AND archive_rel_path != ''",
+        )
+        .fetch_all(&self.reader)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("archive_rel_path"))
+            .collect())
+    }
+
+    pub async fn list_custom_cover_refs(&self) -> DomainResult<Vec<(MangaId, String)>> {
+        let rows = sqlx::query(
+            "SELECT id, custom_cover_path FROM mangas
+             WHERE custom_cover_path IS NOT NULL AND custom_cover_path != ''
+             ORDER BY id ASC",
+        )
+        .fetch_all(&self.reader)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (MangaId(r.get("id")), r.get("custom_cover_path")))
+            .collect())
+    }
+
+    pub async fn has_active_download_workers(&self) -> DomainResult<bool> {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM download_jobs WHERE state IN ('downloading', 'packaging'))",
+        )
+        .fetch_one(&self.reader)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(active != 0)
+    }
+
+    /// Counts (and optionally repairs) any `mangas` rows whose materialized chapter rollup columns
+    /// disagree with live `chapters` aggregates.
+    pub async fn count_and_repair_drifted_manga_rollups(&self, repair: bool) -> DomainResult<u64> {
+        const DRIFT_WHERE_SQL: &str = "
+            mangas.chapter_count != (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id)
+            OR mangas.unread_count != (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id AND c.is_read = 0)
+            OR mangas.downloaded_count != (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id AND c.is_downloaded != 0)
+            OR mangas.last_read_at != (SELECT COALESCE(MAX(c.last_read_at), 0) FROM chapters c WHERE c.manga_id = mangas.id)
+            OR mangas.latest_upload_at != (SELECT COALESCE(MAX(COALESCE(c.uploaded_at, c.fetched_at)), 0) FROM chapters c WHERE c.manga_id = mangas.id)";
+
+        if !repair {
+            let count_sql = format!("SELECT COUNT(*) FROM mangas WHERE {DRIFT_WHERE_SQL}");
+            let drifted: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
+                .fetch_one(&self.reader)
+                .await
+                .map_err(map_sqlx_err)?;
+            return Ok(u64::try_from(drifted).unwrap_or(0));
+        }
+
+        let update_sql = format!(
+            "UPDATE mangas
+             SET chapter_count = (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id),
+                 unread_count = (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id AND c.is_read = 0),
+                 downloaded_count = (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id AND c.is_downloaded != 0),
+                 last_read_at = (SELECT COALESCE(MAX(c.last_read_at), 0) FROM chapters c WHERE c.manga_id = mangas.id),
+                 latest_upload_at = (SELECT COALESCE(MAX(COALESCE(c.uploaded_at, c.fetched_at)), 0) FROM chapters c WHERE c.manga_id = mangas.id)
+             WHERE {DRIFT_WHERE_SQL}"
+        );
+        let res = sqlx::query(AssertSqlSafe(update_sql))
+            .execute(&self.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected())
     }
 
     pub async fn upsert_manga_track(
@@ -2540,8 +2839,21 @@ async fn ensure_column(
     Ok(false)
 }
 
-/// One-time migration backfill when upgrading an existing SQLite DB that predates `0004_manga_rollup_triggers.sql`.
+/// One-time migration upgrade when opening an existing SQLite DB that predates `0004_manga_rollup_triggers.sql`.
 async fn backfill_manga_rollups(pool: &SqlitePool) -> DomainResult<()> {
+    sqlx::raw_sql(
+        "DROP TRIGGER IF EXISTS mangas_au;
+         CREATE TRIGGER mangas_au AFTER UPDATE OF title, author, artist, description, genres_json ON mangas BEGIN
+             INSERT INTO mangas_fts(mangas_fts, rowid, title, author, artist, description, genres_json)
+             VALUES ('delete', old.id, old.title, COALESCE(old.author, ''), COALESCE(old.artist, ''), COALESCE(old.description, ''), old.genres_json);
+             INSERT INTO mangas_fts(rowid, title, author, artist, description, genres_json)
+             VALUES (new.id, new.title, COALESCE(new.author, ''), COALESCE(new.artist, ''), COALESCE(new.description, ''), new.genres_json);
+         END;",
+    )
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
+
     let has_chapters: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chapters)")
         .fetch_one(pool)
         .await

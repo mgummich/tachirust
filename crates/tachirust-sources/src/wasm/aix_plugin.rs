@@ -21,8 +21,7 @@ use tachirust_domain::{
     MediaPayload, PageRef, PublicationStatus, RemoteChapter, SourceDescriptor,
     SourceFilterDescriptor, SourceSlug,
 };
-use tachirust_net::media::detect_image_mime;
-use tachirust_net::{HardenedHttpClient, MAX_PAYLOAD_BYTES, compute_etag};
+use tachirust_net::{HardenedHttpClient, MAX_PAYLOAD_BYTES, compute_etag, detect_image_mime};
 
 use crate::html_dom::select_from_document;
 use crate::wasm::arena::{HostObject, PendingNetRequest};
@@ -206,6 +205,10 @@ impl MangaSource for AidokuAixSource {
 
     fn settings_schema(&self) -> serde_json::Value {
         self.settings_schema.clone()
+    }
+
+    fn update_settings(&self, settings: serde_json::Value) -> DomainResult<()> {
+        Self::update_settings(self, settings)
     }
 
     fn icon(&self) -> Option<MediaPayload> {

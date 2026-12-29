@@ -1,12 +1,3 @@
--- Narrow FTS5 update trigger strictly to text columns so chapter rollup updates never re-tokenize FTS5.
-DROP TRIGGER IF EXISTS mangas_au;
-CREATE TRIGGER mangas_au AFTER UPDATE OF title, author, artist, description, genres_json ON mangas BEGIN
-    INSERT INTO mangas_fts(mangas_fts, rowid, title, author, artist, description, genres_json)
-    VALUES ('delete', old.id, old.title, COALESCE(old.author, ''), COALESCE(old.artist, ''), COALESCE(old.description, ''), old.genres_json);
-    INSERT INTO mangas_fts(rowid, title, author, artist, description, genres_json)
-    VALUES (new.id, new.title, COALESCE(new.author, ''), COALESCE(new.artist, ''), COALESCE(new.description, ''), new.genres_json);
-END;
-
 -- Maintain materialized manga chapter counters and sort timestamps automatically on chapter mutations.
 CREATE TRIGGER IF NOT EXISTS chapters_rollup_ai AFTER INSERT ON chapters BEGIN
     UPDATE mangas

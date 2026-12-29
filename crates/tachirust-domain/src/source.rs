@@ -21,6 +21,11 @@ pub trait MangaSource: Send + Sync {
         serde_json::Value::Array(Vec::new())
     }
 
+    /// Hot-applies updated per-source JSON settings in memory without reloading or recompiling the driver.
+    fn update_settings(&self, _settings: serde_json::Value) -> DomainResult<()> {
+        Ok(())
+    }
+
     /// Optional packaged source icon (e.g. `Payload/icon.png` inside `.aix`).
     fn icon(&self) -> Option<MediaPayload> {
         None

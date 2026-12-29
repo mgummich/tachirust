@@ -5,8 +5,7 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use tachirust_domain::{DomainError, DomainResult, MediaPayload};
-use tachirust_net::compute_etag;
-use tachirust_net::media::detect_image_mime;
+use tachirust_net::{compute_etag, detect_image_mime};
 
 use crate::archive::write_bytes_atomic;
 
@@ -63,13 +62,24 @@ impl DiskPageCache {
     }
 
     pub async fn enforce_quota(&self) -> DomainResult<()> {
+        let _ = self.sweep_and_enforce(false).await?;
+        Ok(())
+    }
+
+    /// Removes orphaned `.img.tmp.*` staging files and either clears all cached `.img` files
+    /// (`clear_all_cached = true`) or evicts oldest `.img` entries down to 85% of quota.
+    /// Never touches `custom_*` cover files.
+    pub async fn sweep_and_enforce(
+        &self,
+        clear_all_cached: bool,
+    ) -> DomainResult<(usize, u64, usize)> {
         let mut entries = Vec::new();
         let mut total_size = 0_u64;
+        let mut staging_removed = 0_usize;
         let mut dir = tokio::fs::read_dir(&self.root)
             .await
             .map_err(|e| DomainError::Storage(format!("cache read_dir failed: {e}")))?;
 
-        // Only evict `.img` entries written by `put`; clean orphaned `.img.tmp.*` staging files too.
         while let Some(entry) = dir
             .next_entry()
             .await
@@ -77,8 +87,10 @@ impl DiskPageCache {
         {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str.contains(".img.tmp.") {
-                let _ = tokio::fs::remove_file(entry.path()).await;
+            if name_str.contains(".tmp.") {
+                if tokio::fs::remove_file(entry.path()).await.is_ok() {
+                    staging_removed += 1;
+                }
                 continue;
             }
             if !name_str.ends_with(".img") {
@@ -97,8 +109,21 @@ impl DiskPageCache {
             }
         }
 
+        let mut files_removed = 0_usize;
+        let mut bytes_freed = 0_u64;
+
+        if clear_all_cached {
+            for (_, len, path) in entries {
+                if tokio::fs::remove_file(&path).await.is_ok() {
+                    files_removed += 1;
+                    bytes_freed = bytes_freed.saturating_add(len);
+                }
+            }
+            return Ok((files_removed, bytes_freed, staging_removed));
+        }
+
         if total_size <= self.max_bytes {
-            return Ok(());
+            return Ok((0, 0, staging_removed));
         }
 
         // Evict oldest files first until below 85% of quota.
@@ -110,9 +135,11 @@ impl DiskPageCache {
             }
             if tokio::fs::remove_file(&path).await.is_ok() {
                 total_size = total_size.saturating_sub(len);
+                files_removed += 1;
+                bytes_freed = bytes_freed.saturating_add(len);
             }
         }
-        Ok(())
+        Ok((files_removed, bytes_freed, staging_removed))
     }
 }
 

@@ -2,11 +2,11 @@
 //!
 //! This crate performs zero network or filesystem I/O.
 
-pub mod error;
-pub mod events;
-pub mod ids;
-pub mod models;
-pub mod source;
+mod error;
+mod events;
+mod ids;
+mod models;
+mod source;
 
 pub use error::{DomainError, DomainResult};
 pub use events::DomainEvent;
