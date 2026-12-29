@@ -1,6 +1,6 @@
 [Unit]
 Description=TachiRust — Safe-Rust Manga Library, Downloader & OPDS-PSE Server
-Documentation=https://github.com/moreno/tachirust
+Documentation=https://github.com/mgummich/tachirust
 After=network-online.target
 Wants=network-online.target
 

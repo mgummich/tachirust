@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: ghcr.io/moreno/tachirust:latest
+    image: ghcr.io/mgummich/tachirust:latest
     container_name: tachirust
     restart: unless-stopped
     ports:

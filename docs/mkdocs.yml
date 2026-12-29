@@ -2,9 +2,9 @@ site_name: TachiRust
 site_description: >-
   100% safe-Rust, JVM-free, clean-room self-hosted manga library,
   crash-atomic CBZ downloader, and OPDS-PSE streaming server.
-site_url: https://moreno.github.io/tachirust/
-repo_url: https://github.com/moreno/tachirust
-repo_name: moreno/tachirust
+site_url: https://mgummich.github.io/tachirust/
+repo_url: https://github.com/mgummich/tachirust
+repo_name: mgummich/tachirust
 edit_uri: edit/main/docs/
 
 docs_dir: .

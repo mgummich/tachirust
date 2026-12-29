@@ -20,7 +20,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 authors = ["Moreno Gummich <github@tacolove.de>"]
-repository = "https://github.com/moreno/tachirust"
+repository = "https://github.com/mgummich/tachirust"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

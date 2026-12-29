@@ -26,7 +26,7 @@ impl QueryRoot {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             build_type: "Stable".to_owned(),
             build_time: LongString("0".to_owned()),
-            github: "https://github.com/moreno/tachirust".to_owned(),
+            github: "https://github.com/mgummich/tachirust".to_owned(),
             discord: String::new(),
         }
     }

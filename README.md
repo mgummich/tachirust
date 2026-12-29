@@ -9,7 +9,7 @@
 <p><strong>Replace 1+ GB JVM manga servers with a <code>&lt; 25 MB</code> idle-RAM, 100% safe-Rust (<code>#![forbid(unsafe_code)]</code>) clean-room manga library, crash-atomic <code>.cbz</code> downloader, and OPDS-PSE streaming server.</strong></p>
 
 <p>
-  <a href=".github/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/moreno/tachirust/ci.yml?branch=main&amp;style=flat-square&amp;label=ci" /></a>
+  <a href=".github/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/mgummich/tachirust/ci.yml?branch=main&amp;style=flat-square&amp;label=ci" /></a>
   <a href="Cargo.toml"><img alt="Rust 1.100+" src="https://img.shields.io/badge/rust-1.100%2B%20(2024)-d95f2b?style=flat-square" /></a>
   <a href="Cargo.toml"><img alt="Unsafe Forbidden" src="https://img.shields.io/badge/unsafe-forbidden-2ea043?style=flat-square" /></a>
   <a href="LICENSE"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0969da?style=flat-square" /></a>

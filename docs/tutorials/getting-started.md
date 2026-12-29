@@ -13,7 +13,7 @@ In this tutorial you will build **TachiRust**, start the server locally, import 
 ## 2. Build & Start the Server
 
 ```sh
-git clone https://github.com/moreno/tachirust.git
+git clone https://github.com/mgummich/tachirust.git
 cd tachirust
 cargo build --release -p tachirust-server
 ./target/release/tachirust
@@ -50,7 +50,7 @@ In **Browse Sources**, select **`MangaDex [en]`** to search and import directly,
 
 ## 4. Customize Configuration & Enable Authentication
 
-Copy the sample configuration from [`examples/config.toml`](https://github.com/moreno/tachirust/blob/main/examples/config.toml):
+Copy the sample configuration from [`examples/config.toml`](https://github.com/mgummich/tachirust/blob/main/examples/config.toml):
 
 ```sh
 cp examples/config.toml config.toml

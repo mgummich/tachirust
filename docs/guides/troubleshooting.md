@@ -35,7 +35,7 @@ Standard OPDS readers and CLI tools expect `WWW-Authenticate: Basic` on `401 Una
 TachiRust verifies magic bytes (`JPEG`, `PNG`, `WebP`, `GIF`, `AVIF`, `BMP`) on every fetched image and rejects HTML challenge pages instead of saving corrupt `001.jpg` entries.
 
 ### Fix
-1. Start the optional FlareSolverr sidecar ([`examples/docker-compose.yml`](https://github.com/moreno/tachirust/blob/main/examples/docker-compose.yml)):
+1. Start the optional FlareSolverr sidecar ([`examples/docker-compose.yml`](https://github.com/mgummich/tachirust/blob/main/examples/docker-compose.yml)):
    ```sh
    TACHIRUST_FLARESOLVERR_URL="http://flaresolverr:8191/v1" \
    docker compose -f examples/docker-compose.yml --profile flaresolverr up -d
