@@ -36,7 +36,7 @@ jobs:
         run: mkdocs build -f docs/mkdocs.yml --strict
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
