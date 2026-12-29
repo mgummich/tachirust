@@ -36,7 +36,7 @@ jobs:
           STAGE="tachirust-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/tachirust" "$STAGE/"
-          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          cp README.md LICENSE "$STAGE/"
           cp examples/config.toml "$STAGE/config.example.toml"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
           shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"

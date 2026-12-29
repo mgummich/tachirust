@@ -31,13 +31,13 @@ Every crate in the workspace enforces strict compile-time guarantees:
 ## 3. Quick Setup & Development Workflow (<= 3 Commands)
 
 ### Prerequisites
-- Rust `1.100+` (2024 edition) and `make`
+- Rust `1.100+` (2024 edition) and [`just`](https://github.com/casey/just)
 
 ### Setup & Full Local CI Gate
 ```sh
-make setup
-make check
-make docs-check
+just setup
+just check
+just docs-check
 ```
 
 ### Commit Style

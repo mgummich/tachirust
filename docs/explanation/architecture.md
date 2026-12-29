@@ -17,10 +17,13 @@
 ```text
 tachirust/
 ├── Cargo.toml                        # Workspace lints (#![forbid(unsafe_code)], deny unwrap/expect)
-├── Makefile                          # Standardized developer verbs (setup/dev/fmt/lint/test/check/build/docs-check)
+├── justfile                          # Standardized developer verbs (setup/dev/fmt/lint/test/check/build/docs-check)
 ├── AGENTS.md                         # AI agent & contributor context map
-├── .github/                          # CI/release workflows, CONTRIBUTING, SECURITY, CODE_OF_CONDUCT, deny.toml
-├── docs/                             # Diátaxis documentation tree + ADRs + llms.txt
+├── LICENSE                           # Dual MIT OR Apache-2.0 license texts
+├── .github/                          # CI/docs/release workflows, CONTRIBUTING, SECURITY, CODE_OF_CONDUCT, deny.toml
+├── docs/                             # Diátaxis documentation tree + MkDocs config + ADRs + llms.txt
+│   ├── mkdocs.yml
+│   ├── assets/
 │   ├── index.md
 │   ├── llms.txt
 │   ├── tutorials/
@@ -33,12 +36,12 @@ tachirust/
     ├── tachirust-plugin-sdk/         # Safe Rust guest SDK for wasm32-unknown-unknown source plugins (standalone workspace)
     ├── tachirust-domain/             # Entities, newtypes, error taxonomy, core traits (zero IO deps)
     ├── tachirust-net/                # reqwest+rustls client, SSRF filter, per-host rate limiter, FlareSolverr
-    ├── tachirust-storage/            # SQLite WAL 1W/NR pools, SQL migrations, FS Cover/Cache/CBZ manager
+    ├── tachirust-storage/            # SQLite WAL 1W/NR pools (src/db/), SQL migrations, FS Cover/Cache/CBZ manager
     ├── tachirust-sources/            # SourceRegistry + Local driver + Native (MangaDex/Declarative) + Wasmtime (.wasm/.aix)
     ├── tachirust-backup/             # .tachibk / .proto.gz streaming prost encode/decode + scheduled rotation
-    ├── tachirust-trackers/           # AniList, MyAnimeList, MangaUpdates OAuth2 + async sync queue
-    ├── tachirust-engine/             # DownloadEngine, UpdaterScheduler, LibraryService, PagePipeline, EventBus
-    ├── tachirust-api/                # Axum /api/v1/* (REST + SSE), /api/opds/v1.2/*, optional embedded static WebUI
+    ├── tachirust-trackers/           # AniList, MyAnimeList, Kitsu, Shikimori, MangaUpdates OAuth2 + two-way sync
+    ├── tachirust-engine/             # AppEngine, global search, maintenance/CBZ export, download workers, EventBus
+    ├── tachirust-api/                # Axum /api/v1/* (src/rest/, SSE, OpenAPI 3.1), /api/opds/v1.2/*, embedded WebUI
     ├── tachirust-compat-suwayomi/    # Optional feature `compat-suwayomi`: /api/graphql + WS subscriptions + legacy image routes
     └── tachirust-server/             # CLI/TOML/ENV config loader, tracing, signal handling, router assembly
 ```

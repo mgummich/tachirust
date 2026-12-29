@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 232" width="880" height="232" role="img" aria-label="TachiRust Memory Footprint and Clean-Room Pipeline">
+  <style>
+    .bg { fill: #0d1117; stroke: #30363d; }
+    .card { fill: #161b22; stroke: #30363d; }
+    .title { fill: #f0f6fc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 700; font-size: 13px; }
+    .label { fill: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; font-weight: 600; font-size: 12px; }
+    .muted { fill: #8b949e; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+    .jvm-bar { fill: #30363d; }
+    .rust-bar { fill: #e06c3b; }
+    .arrow { stroke: #e06c3b; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .pill { fill: #21262d; stroke: #30363d; }
+    .accent-pill { fill: #2b1810; stroke: #e06c3b; }
+    .accent-txt { fill: #f07e4e; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; font-size: 11px; }
+    @media (prefers-color-scheme: light) {
+      .bg { fill: #f6f8fa; stroke: #d0d7de; }
+      .card { fill: #ffffff; stroke: #d0d7de; }
+      .title { fill: #1f2328; }
+      .label { fill: #24292f; }
+      .muted { fill: #57606a; }
+      .jvm-bar { fill: #d8dee4; }
+      .rust-bar { fill: #d95f2b; }
+      .pill { fill: #f6f8fa; stroke: #d0d7de; }
+      .accent-pill { fill: #fff1eb; stroke: #d95f2b; }
+      .accent-txt { fill: #c94e1f; }
+    }
+  </style>
+
+  <rect class="bg" x="1" y="1" width="878" height="230" rx="12" stroke-width="1.5" />
+
+  <!-- Left Card: Resource Efficiency -->
+  <rect class="card" x="18" y="18" width="320" height="196" rx="9" />
+  <text class="title" x="34" y="43">IDLE MEMORY FOOTPRINT (RSS)</text>
+
+  <text class="label" x="34" y="76">JVM Manga Server</text>
+  <text class="muted" x="242" y="76">~1,050 MB</text>
+  <rect class="jvm-bar" x="34" y="85" width="286" height="18" rx="5" />
+
+  <text class="label" x="34" y="130">TachiRust (Safe Rust)</text>
+  <text class="accent-txt" x="255" y="130">&lt; 25 MB</text>
+  <rect class="rust-bar" x="34" y="139" width="14" height="18" rx="4" />
+
+  <rect class="accent-pill" x="34" y="174" width="286" height="26" rx="6" />
+  <text class="accent-txt" x="48" y="191">40x lower idle RAM  •  #![forbid(unsafe_code)]</text>
+
+  <!-- Right Card: 5-Layer Clean-Room Data Flow -->
+  <rect class="card" x="354" y="18" width="508" height="196" rx="9" />
+  <text class="title" x="372" y="43">CLEAN-ROOM STREAMING &amp; SANDBOX ARCHITECTURE</text>
+
+  <!-- Stage 1: Sources -->
+  <rect class="pill" x="372" y="62" width="142" height="134" rx="8" />
+  <text class="label" x="386" y="84">1. Content Sources</text>
+  <text class="muted" x="386" y="106">• Local CBZ/EPUB/PDF</text>
+  <text class="muted" x="386" y="126">• Native MangaDex</text>
+  <text class="muted" x="386" y="146">• TOML / Madara</text>
+  <text class="muted" x="386" y="166">• Wasmtime .wasm/.aix</text>
+  <text class="accent-txt" x="386" y="186">32 MiB + SSRF Guard</text>
+
+  <path class="arrow" d="M520 129 H540 M534 123 L541 129 L534 135" />
+
+  <!-- Stage 2: Engine & Storage -->
+  <rect class="accent-pill" x="546" y="62" width="148" height="134" rx="8" />
+  <text class="label" x="560" y="84">2. Engine &amp; WAL</text>
+  <text class="muted" x="560" y="106">• 1W / NR SQLite WAL</text>
+  <text class="muted" x="560" y="126">• FTS5 + Keyset Cursor</text>
+  <text class="muted" x="560" y="146">• Magic-Byte Verifier</text>
+  <text class="muted" x="560" y="166">• Atomic fsync .cbz</text>
+  <text class="accent-txt" x="560" y="186">Zero SQLITE_BUSY</text>
+
+  <path class="arrow" d="M700 129 H720 M714 123 L721 129 L714 135" />
+
+  <!-- Stage 3: Transports -->
+  <rect class="pill" x="726" y="62" width="120" height="134" rx="8" />
+  <text class="label" x="738" y="84">3. Transports</text>
+  <text class="muted" x="738" y="106">• REST v1 + SSE</text>
+  <text class="muted" x="738" y="126">• OPDS-PSE v1.2</text>
+  <text class="muted" x="738" y="146">• Embedded SPA</text>
+  <text class="muted" x="738" y="166">• .tachibk + Sync</text>
+  <text class="accent-txt" x="738" y="186">Argon2id Auth</text>
+</svg>

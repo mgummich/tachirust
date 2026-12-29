@@ -4,24 +4,24 @@
 
 ```sh
 # Install rustfmt/clippy components and fetch locked dependencies
-make setup
+just setup
 
 # Full local CI gate (fmt --check + clippy minimal/all-features/SDK + all unit/integration tests)
-make check
+just check
 
 # Run a single integration or unit test by name
 cargo test -p tachirust-api --test regressions rest_and_opds_keyset_pagination
 cargo test -p tachirust-storage --lib keyset_cursor_pagination
 
-# Verify doctests, runnable examples, Markdown links, and MkDocs strict build
-make docs-check
+# Verify doctests, runnable examples, Markdown/HTML links, and MkDocs strict build
+just docs-check
 
-# Build or live-preview the Material for MkDocs static site (mkdocs.yml -> site/)
-make docs-build
-make docs-serve
+# Build or live-preview the Material for MkDocs static site (docs/mkdocs.yml -> site/)
+just docs-build
+just docs-serve
 
 # Build stripped release server binary (target/release/tachirust)
-make build
+just build
 ```
 
 ## 2. Tech Stack & Key Dependency Versions
@@ -40,17 +40,17 @@ Full architecture & Mermaid data-flow: [docs/explanation/architecture.md](docs/e
 - **Layer 0 (Pure Domain)**: `crates/tachirust-domain` — Strongly-typed IDs (`MangaId`, `ChapterId`, `SourceSlug`), entities, `DomainError`, `MangaSource` trait (zero I/O)
 - **Layer 1 (I/O Primitives)**:
   - `crates/tachirust-net` — `HardenedHttpClient`, DNS/IP SSRF guard, per-host rate limiter, `0600` persistent cookie jar, FlareSolverr bridge, image magic-byte verifier
-  - `crates/tachirust-storage` — `SqliteStorage` (1 writer + `N` read-only WAL pools), FTS5 + keyset pagination, `ArchiveManager` (`.cbz`), `.epub`/`.pdf` readers, `DiskPageCache`, `write_bytes_atomic`
+  - `crates/tachirust-storage` — `SqliteStorage` (`src/db/`, 1 writer + `N` read-only WAL pools), FTS5 + keyset pagination, `ArchiveManager` (`.cbz`), `.epub`/`.pdf` readers, `DiskPageCache`, `write_bytes_atomic`
 - **Layer 2 (Subsystems)**:
   - `crates/tachirust-sources` — `SourceRegistry`, `LocalSource`, `MangaDexSource`, `DeclarativeSource` (TOML/Madara), Wasmtime `WasmNativeSource` & `AidokuAixSource`
   - `crates/tachirust-backup` — Streaming `.tachibk` / `.proto.gz` exporter, bounded monotonic importer, snapshot rotation
-  - `crates/tachirust-trackers` — `TrackerHub` (AniList, MyAnimeList, MangaUpdates OAuth2 + PKCE + outbox retries)
-- **Layer 3 (Orchestration)**: `crates/tachirust-engine` — `AppEngine`, unified page/WebP transcoding pipeline, persistent download workers, library updater, `EventBus`
+  - `crates/tachirust-trackers` — `TrackerHub` (`AniList`, `MyAnimeList`, `Kitsu`, `Shikimori`, `MangaUpdates`, OAuth2 + PKCE, two-way pull sync, SQLite outbox retries)
+- **Layer 3 (Orchestration)**: `crates/tachirust-engine` — `AppEngine`, cross-source `search_all_sources`, unified page/WebP transcoding pipeline, streaming CBZ export & storage maintenance (`src/maintenance.rs`), persistent download workers, library updater, `EventBus`
 - **Layer 4 (HTTP / UI)**:
-  - `crates/tachirust-api` — `/api/v1/*` REST + SSE + OpenAPI 3.1, `/api/opds/v1.2/*` OPDS-PSE, sharded Argon2id auth, embedded vanilla SPA (`assets/`)
+  - `crates/tachirust-api` — `/api/v1/*` REST (`src/rest/`) + SSE + OpenAPI 3.1, `/api/opds/v1.2/*` OPDS-PSE, persistent sliding Argon2id auth (`logout-all`, `trusted_proxies`), embedded vanilla SPA (`assets/`)
   - `crates/tachirust-compat-suwayomi` — Optional `/api/graphql` + WebSocket subscriptions + legacy `/api/v1/manga/*` routes
 - **Standalone Guest SDK**: `crates/tachirust-plugin-sdk` — Excluded from host workspace (`[workspace].exclude`); zero-WASI `wasm32-unknown-unknown` plugin SDK
-- **Internal Boundary Rule**: Each library crate exposes a narrow `pub use` API in `src/lib.rs`; internal domain modules (`ssrf`, `cookies`, `flaresolverr`, `ratelimit`, `proto`, `wasm`, `plugins`, `rest`, `opds`, etc.) remain private (`mod` / `pub(crate)`).
+- **Internal Boundary Rule**: Each library crate exposes a narrow `pub use` API in `src/lib.rs`; internal domain modules (`ssrf`, `cookies`, `flaresolverr`, `ratelimit`, `db`, `proto`, `wasm`, `maintenance`, `plugins`, `rest`, `opds`, etc.) remain private (`mod` / `pub(crate)`).
 
 ## 4. Operational Guardrails
 
@@ -58,7 +58,7 @@ Full architecture & Mermaid data-flow: [docs/explanation/architecture.md](docs/e
 - Keep every workspace crate 100% compliant with `#![forbid(unsafe_code)]`, `clippy::unwrap_used = "deny"`, and `clippy::expect_used = "deny"`.
 - Stream or size-bound all network payloads, archives, and decompressions (`MAX_PAYLOAD_BYTES` / bounded `take()`), and use `write_bytes_atomic` or staging + `fsync` + `rename()` for disk mutations.
 - Validate image magic bytes (`detect_image_mime`) before caching or packaging pages into `.cbz` archives.
-- Run `make check` and `make docs-check` across both `--no-default-features` and `--all-features` before finishing changes.
+- Run `just check` and `just docs-check` across both `--no-default-features` and `--all-features` before finishing changes.
 
 ### ASK FIRST
 - Adding new external crate dependencies to `Cargo.toml` or changing MSRV (`rust-version`).

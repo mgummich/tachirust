@@ -26,9 +26,9 @@
 - `crates/tachirust-storage`: Split SQLite WAL pools, FTS5 search, keyset pagination, `ComicInfo.xml`, crash-atomic `.cbz` & `.epub`/`.pdf` readers, bounded LRU page cache.
 - `crates/tachirust-sources`: `SourceRegistry`, `LocalSource`, `MangaDexSource`, `DeclarativeSource` (TOML/Madara), and Wasmtime `.wasm` / Aidoku `.aix` drivers.
 - `crates/tachirust-backup`: Streaming Mihon `.tachibk` / `.proto.gz` exporter, 64 MiB-bounded monotonic importer, and snapshot rotation.
-- `crates/tachirust-trackers`: AniList, MyAnimeList, and MangaUpdates OAuth2 + PKCE connectors with resilient SQLite outbox sync.
-- `crates/tachirust-engine`: `AppEngine` orchestrating library, page/WebP transcoding pipeline, persistent download workers, scheduled updater, and `EventBus`.
-- `crates/tachirust-api`: Axum REST v1, SSE, OPDS 1.2 + OPDS-PSE, per-client sharded Argon2id auth, and embedded lightweight WebUI.
+- `crates/tachirust-trackers`: AniList, MyAnimeList, Kitsu, Shikimori, and MangaUpdates connectors (OAuth2 + PKCE, two-way pull sync, and resilient SQLite outbox retries).
+- `crates/tachirust-engine`: `AppEngine` orchestrating library, cross-source catalog search, page/WebP transcoding pipeline, streaming CBZ export & storage maintenance, persistent download workers, scheduled updater, and `EventBus`.
+- `crates/tachirust-api`: Axum REST v1 (`/api/v1/*`), SSE, OPDS 1.2 + OPDS-PSE, persistent sliding Argon2id auth, and embedded lightweight WebUI.
 - `crates/tachirust-compat-suwayomi`: Optional `/api/graphql` + WebSocket subscription + legacy media route compatibility adapter.
 - `crates/tachirust-server`: CLI/TOML/ENV config loader, tracing bootstrap, graceful shutdown, and `--healthcheck` probe.
 - `crates/tachirust-plugin-sdk`: Standalone zero-WASI guest SDK for compiling `wasm32-unknown-unknown` source plugins.

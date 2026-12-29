@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="TachiRust Icon">
+  <defs>
+    <linearGradient id="tr-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f07e4e" />
+      <stop offset="100%" stop-color="#c94e1f" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#tr-grad)" />
+  <path d="M15 19c6 0 12 1.8 17 5.2V47c-5-3.2-11-4.8-17-4.8V19zm34 0c-6 0-12 1.8-17 5.2V47c5-3.2 11-4.8 17-4.8V19z" fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linejoin="round" />
+  <line x1="32" y1="24" x2="32" y2="47" stroke="#ffffff" stroke-width="3" stroke-linecap="round" />
+</svg>

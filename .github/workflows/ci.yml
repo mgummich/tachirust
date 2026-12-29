@@ -25,11 +25,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: extractions/setup-just@v3
       - uses: Swatinem/rust-cache@v2
       - name: Full format, clippy, and test gate (workspace + plugin SDK)
-        run: make check
+        run: just check
       - name: Verify doctests, runnable examples, and Markdown links
-        run: make docs-check
+        run: just docs-check
 
   docs-site:
     name: MkDocs Strict Build
@@ -44,7 +45,7 @@ jobs:
       - name: Build MkDocs site (--strict)
         env:
           NO_MKDOCS_2_WARNING: "1"
-        run: mkdocs build --strict -d site
+        run: mkdocs build -f docs/mkdocs.yml --strict
 
   security-and-licenses:
     name: Cargo Deny (Advisories & Licenses)
