@@ -16,10 +16,8 @@ default = ["embedded-ui"]
 embedded-ui = []
 
 [dependencies]
-tachirust-backup.workspace = true
 tachirust-domain.workspace = true
 tachirust-engine.workspace = true
-tachirust-trackers.workspace = true
 
 argon2.workspace = true
 axum.workspace = true
@@ -36,7 +34,6 @@ subtle.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tower-http.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

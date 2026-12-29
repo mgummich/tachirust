@@ -31,6 +31,11 @@ enable_suwayomi_compat = true
 # 403, because a hostile website could point its own domain at this server.
 allowed_hosts = []
 
+# Reverse-proxy IPs or CIDRs trusted for right-to-left `X-Forwarded-For` / `X-Real-IP` client IP
+# extraction (used to isolate per-client failed-login backoff buckets behind Caddy/Nginx/Traefik).
+# Forwarding headers from peers outside this list are always ignored.
+trusted_proxies = []
+
 [auth]
 # Optional HTTP Basic authentication protecting both /api/v1/* and /api/opds/v1.2/*.
 # Leave omitted or empty to disable authentication on localhost.
@@ -119,6 +124,7 @@ max_retained = 7
 | `TACHIRUST_ENABLE_EMBEDDED_UI` | `server.enable_embedded_ui` | `true` |
 | `TACHIRUST_ENABLE_SUWAYOMI_COMPAT` | `server.enable_suwayomi_compat` | `true` |
 | `TACHIRUST_ALLOWED_HOSTS` | `server.allowed_hosts` (comma-separated) | `manga.example.com` |
+| `TACHIRUST_TRUSTED_PROXIES` | `server.trusted_proxies` (comma-separated CIDRs/IPs) | `127.0.0.1/32,::1/128` |
 
 ---
 

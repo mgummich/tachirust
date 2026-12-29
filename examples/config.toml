@@ -9,6 +9,8 @@ enable_embedded_ui = true
 enable_suwayomi_compat = true
 # Public host names allowed when [auth] is off, e.g. behind a reverse proxy with its own login:
 # allowed_hosts = ["manga.example.com"]
+# Trusted reverse-proxy IPs/CIDRs allowed to supply right-to-left X-Forwarded-For client IPs:
+# trusted_proxies = ["127.0.0.1/32", "::1/128"]
 
 [auth]
 # Uncomment to require HTTP Basic Auth across REST, SSE, and OPDS endpoints:

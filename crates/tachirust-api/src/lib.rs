@@ -18,7 +18,7 @@ use tower_http::trace::TraceLayer;
 
 use tachirust_engine::AppEngine;
 
-pub use auth::BasicAuthCredentials;
+pub use auth::{BasicAuthCredentials, IpCidr};
 pub use error::ApiError;
 pub use rest::media_response;
 
@@ -27,6 +27,7 @@ pub struct ApiState {
     pub engine: Arc<AppEngine>,
     pub auth: Option<Arc<BasicAuthCredentials>>,
     pub allowed_hosts: Arc<[String]>,
+    pub trusted_proxies: Arc<[IpCidr]>,
 }
 
 pub fn build_router(engine: Arc<AppEngine>, auth: Option<BasicAuthCredentials>) -> Router {
@@ -40,6 +41,24 @@ pub fn build_router_with_extra(
     extra_protected_routes: Router,
     allowed_hosts: &[String],
 ) -> Router {
+    build_router_with_proxies(
+        engine,
+        auth,
+        enable_embedded_ui,
+        extra_protected_routes,
+        allowed_hosts,
+        &[],
+    )
+}
+
+pub fn build_router_with_proxies(
+    engine: Arc<AppEngine>,
+    auth: Option<BasicAuthCredentials>,
+    enable_embedded_ui: bool,
+    extra_protected_routes: Router,
+    allowed_hosts: &[String],
+    trusted_proxies: &[IpCidr],
+) -> Router {
     let state = ApiState {
         engine,
         auth: auth.map(Arc::new),
@@ -47,6 +66,7 @@ pub fn build_router_with_extra(
             .iter()
             .map(|h| auth::host_name(h.trim()))
             .collect(),
+        trusted_proxies: Arc::from(trusted_proxies),
     };
 
     let app = Router::new()

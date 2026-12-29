@@ -78,7 +78,9 @@ impl FlareSolverrBridge {
             .json(&req_body)
             .send()
             .await
-            .map_err(|e| DomainError::Network(format!("FlareSolverr request failed: {e}")))?;
+            .map_err(|e| {
+                DomainError::Network(format!("FlareSolverr request failed: {}", e.without_url()))
+            })?;
 
         if !resp.status().is_success() {
             return Err(DomainError::Network(format!(

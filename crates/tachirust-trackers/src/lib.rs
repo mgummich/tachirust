@@ -168,6 +168,7 @@ impl TrackerHub {
                     qp.append_pair("response_type", "code");
                     qp.append_pair("client_id", client_id);
                     qp.append_pair("code_challenge", &code_verifier);
+                    // MyAnimeList's OAuth2 server only supports PKCE "plain" and rejects "S256".
                     qp.append_pair("code_challenge_method", "plain");
                     qp.append_pair("state", &state);
                     if let Some(ref redir) = redirect_clean {

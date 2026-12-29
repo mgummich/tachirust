@@ -3490,19 +3490,16 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "subtle",
- "tachirust-backup",
  "tachirust-domain",
  "tachirust-engine",
  "tachirust-net",
  "tachirust-sources",
  "tachirust-storage",
- "tachirust-trackers",
  "tempfile",
  "tokio",
  "tokio-stream",
  "tower",
  "tower-http 0.7.1",
- "tracing",
  "wat",
 ]
 
@@ -3513,12 +3510,10 @@ dependencies = [
  "bytes",
  "flate2",
  "prost",
- "serde",
  "tachirust-domain",
  "tachirust-storage",
  "tempfile",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -3543,7 +3538,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tower",
- "tracing",
 ]
 
 [[package]]
@@ -3562,7 +3556,6 @@ dependencies = [
 name = "tachirust-engine"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "bytes",
  "hex",
  "image",
@@ -3579,7 +3572,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "wat",
 ]
 
 [[package]]
@@ -3628,7 +3620,6 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "slab",
  "tachirust-domain",
  "tachirust-net",
@@ -3660,7 +3651,6 @@ dependencies = [
  "tachirust-net",
  "tempfile",
  "tokio",
- "tracing",
  "zip",
 ]
 

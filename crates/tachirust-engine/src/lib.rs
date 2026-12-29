@@ -283,13 +283,13 @@ impl AppEngine {
 
     pub async fn health(&self) -> DomainResult<ServerHealth> {
         let library_mangas = self.db.count_library_mangas().await?;
-        let jobs = self.db.list_download_jobs().await?;
+        let queued_downloads = self.db.count_download_jobs().await?;
         Ok(ServerHealth {
             status: "ok",
             version: env!("CARGO_PKG_VERSION"),
             registered_sources: self.sources.len(),
             library_mangas,
-            queued_downloads: jobs.len(),
+            queued_downloads,
             downloads_paused: self.downloads_paused.load(Ordering::Relaxed),
         })
     }
@@ -538,7 +538,7 @@ impl AppEngine {
         id: MangaId,
         image_bytes: &[u8],
     ) -> DomainResult<Manga> {
-        let _ = self.db.get_manga(id).await?;
+        self.db.ensure_manga_exists(id).await?;
         let mime = detect_image_mime(image_bytes)?;
         let ext = extension_for_mime(mime);
         let final_path = self
@@ -613,12 +613,19 @@ impl AppEngine {
     // -------------------------------------------------------------------------
 
     pub async fn list_chapters(&self, manga_id: MangaId) -> DomainResult<Vec<Chapter>> {
-        let _ = self.db.get_manga(manga_id).await?;
+        self.db.ensure_manga_exists(manga_id).await?;
         self.db.list_chapters(manga_id).await
     }
 
     pub async fn get_chapter(&self, chapter_id: ChapterId) -> DomainResult<Chapter> {
         self.db.get_chapter(chapter_id).await
+    }
+
+    pub async fn get_chapters_by_ids(
+        &self,
+        chapter_ids: &[ChapterId],
+    ) -> DomainResult<Vec<Chapter>> {
+        self.db.get_chapters_by_ids(chapter_ids).await
     }
 
     pub async fn patch_chapter(
@@ -654,6 +661,56 @@ impl AppEngine {
         }
     }
 
+    /// Batched post-read side effects: advances external tracker progress once per affected manga
+    /// (`MAX(chapter_number)`) inside a single transaction and runs `delete_after_read` when enabled.
+    async fn after_chapters_marked_read(&self, chapter_ids: &[ChapterId]) {
+        if chapter_ids.is_empty() {
+            return;
+        }
+        let Ok(chapters) = self.db.get_chapters_by_ids(chapter_ids).await else {
+            return;
+        };
+
+        let mut max_chapter_by_manga: HashMap<MangaId, f64> = HashMap::new();
+        for ch in &chapters {
+            if let Some(num) = ch.chapter_number
+                && num > 0.0
+            {
+                max_chapter_by_manga
+                    .entry(ch.manga_id)
+                    .and_modify(|cur| {
+                        if num > *cur {
+                            *cur = num;
+                        }
+                    })
+                    .or_insert(num);
+            }
+        }
+
+        if !max_chapter_by_manga.is_empty() {
+            let updates: Vec<(MangaId, f64)> = max_chapter_by_manga.into_iter().collect();
+            if self
+                .db
+                .advance_tracks_for_mangas(&updates)
+                .await
+                .unwrap_or(0)
+                > 0
+            {
+                self.tracker_wake.notify_one();
+            }
+        }
+
+        if self.delete_after_read {
+            for ch in &chapters {
+                if ch.is_downloaded
+                    && let Err(err) = self.delete_chapter_download(ch.id).await
+                {
+                    warn!(chapter_id = ch.id.get(), error = %err, "delete_after_read failed");
+                }
+            }
+        }
+    }
+
     pub async fn batch_update_chapters(
         &self,
         chapter_ids: &[ChapterId],
@@ -665,11 +722,7 @@ impl AppEngine {
             .batch_update_chapters(chapter_ids, is_read, is_bookmarked)
             .await?;
         if is_read == Some(true) {
-            for &cid in chapter_ids {
-                if let Ok(ch) = self.db.get_chapter(cid).await {
-                    self.after_chapter_read(&ch).await;
-                }
-            }
+            self.after_chapters_marked_read(chapter_ids).await;
         }
         Ok(updated)
     }
@@ -686,11 +739,7 @@ impl AppEngine {
             .await?;
         let count = cids.len() as u64;
         if is_read {
-            for cid in cids {
-                if let Ok(ch) = self.db.get_chapter(cid).await {
-                    self.after_chapter_read(&ch).await;
-                }
-            }
+            self.after_chapters_marked_read(&cids).await;
         }
         Ok(count)
     }
@@ -1009,7 +1058,7 @@ impl AppEngine {
     }
 
     pub async fn list_manga_tracks(&self, manga_id: MangaId) -> DomainResult<Vec<MangaTrack>> {
-        let _ = self.db.get_manga(manga_id).await?;
+        self.db.ensure_manga_exists(manga_id).await?;
         self.db.list_manga_tracks(manga_id).await
     }
 
@@ -1335,5 +1384,222 @@ impl AppEngine {
         });
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tachirust_domain::{
+        ContentRating, DriverKind, MangaDetails, PublicationStatus, RemoteChapter, SourceSlug,
+    };
+    use tachirust_net::NetworkConfig;
+
+    #[tokio::test]
+    #[ignore = "manual performance micro-benchmark"]
+    async fn benchmark_library_batch_and_backup_hot_paths() {
+        let Ok(temp_src) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(paths_src) = DataPaths::initialize(temp_src.path()).await else {
+            return;
+        };
+        let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
+            return;
+        };
+        let Ok(engine) = AppEngine::start(
+            paths_src,
+            EngineConfig::default(),
+            SourceRegistry::new(),
+            http.clone(),
+        )
+        .await
+        else {
+            return;
+        };
+        engine.pause_downloads();
+
+        let Ok(slug) = SourceSlug::parse("wasm.benchsrc") else {
+            return;
+        };
+        let src = SourceDescriptor {
+            numeric_id: slug.deterministic_numeric_id(),
+            slug,
+            driver_kind: DriverKind::WasmWit,
+            name: "Benchmark Source".to_owned(),
+            lang: "en".to_owned(),
+            version: 1,
+            base_url: None,
+            content_rating: ContentRating::Safe,
+            supports_latest: true,
+        };
+        assert!(engine.db.upsert_source(&src).await.is_ok());
+
+        let Ok(cat_a) = engine
+            .create_category(&CreateCategory {
+                name: "Action".to_owned(),
+                is_default: false,
+                include_update: true,
+                auto_download: false,
+            })
+            .await
+        else {
+            return;
+        };
+
+        let mut all_chapter_ids = Vec::with_capacity(3_000);
+        for m_idx in 0..150 {
+            let Ok(manga) = engine
+                .db
+                .upsert_manga(
+                    &src,
+                    &MangaDetails {
+                        source_key: format!("/series/{m_idx}"),
+                        title: format!("Benchmark Manga {m_idx:03}"),
+                        author: Some("Author".to_owned()),
+                        artist: None,
+                        description: Some("Benchmark entry".to_owned()),
+                        genres: vec!["Action".to_owned(), "Sci-Fi".to_owned()],
+                        status: PublicationStatus::Ongoing,
+                        cover_url: None,
+                    },
+                    true,
+                )
+                .await
+            else {
+                return;
+            };
+            assert!(
+                engine
+                    .db
+                    .set_manga_categories(manga.id, &[cat_a.id])
+                    .await
+                    .is_ok()
+            );
+            let remote_chs: Vec<RemoteChapter> = (1..=20)
+                .map(|c_idx| RemoteChapter {
+                    source_key: format!("/series/{m_idx}/ch/{c_idx}"),
+                    url: None,
+                    title: format!("Chapter {c_idx}"),
+                    chapter_number: Some(f64::from(c_idx)),
+                    volume_number: None,
+                    scanlator: None,
+                    uploaded_at: Some(1_700_000_000 + i64::from(c_idx)),
+                })
+                .collect();
+            let Ok(synced) = engine.db.sync_chapters(manga.id, &remote_chs).await else {
+                return;
+            };
+            for ch in &synced {
+                all_chapter_ids.push(ch.id);
+            }
+            assert!(
+                engine
+                    .db
+                    .upsert_manga_track(
+                        manga.id,
+                        &UpsertMangaTrack {
+                            tracker_id: "anilist".to_owned(),
+                            remote_id: format!("{}", 10_000 + m_idx),
+                            remote_url: None,
+                            title: manga.title.clone(),
+                            last_chapter_read: 0.0,
+                            total_chapters: 20,
+                            status: 1,
+                            score: 8.0,
+                        },
+                        false,
+                    )
+                    .await
+                    .is_ok()
+            );
+        }
+
+        assert!(
+            engine
+                .enqueue_downloads(&all_chapter_ids[..500])
+                .await
+                .is_ok()
+        );
+
+        let t_health = Instant::now();
+        for _ in 0..100 {
+            let Ok(h) = engine.health().await else { return };
+            assert_eq!(h.queued_downloads, 500);
+        }
+        let health_ms = t_health.elapsed().as_secs_f64() * 1000.0;
+
+        let t_batch = Instant::now();
+        let Ok(updated) = engine
+            .batch_update_chapters(&all_chapter_ids, Some(true), Some(true))
+            .await
+        else {
+            return;
+        };
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(updated, 3_000);
+
+        let t_export = Instant::now();
+        let Ok(backup_bytes) = engine.export_backup_bytes().await else {
+            return;
+        };
+        let export_ms = t_export.elapsed().as_secs_f64() * 1000.0;
+
+        let Ok(temp_dst) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(paths_dst) = DataPaths::initialize(temp_dst.path()).await else {
+            return;
+        };
+        let Ok(dst_engine) = AppEngine::start(
+            paths_dst,
+            EngineConfig::default(),
+            SourceRegistry::new(),
+            http,
+        )
+        .await
+        else {
+            return;
+        };
+
+        let t_import = Instant::now();
+        let Ok(report) = dst_engine.import_backup_bytes(&backup_bytes).await else {
+            return;
+        };
+        let import_ms = t_import.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(report.mangas_restored, 150);
+        assert_eq!(report.chapters_merged, 3_000);
+        assert_eq!(report.tracks_restored, 150);
+
+        let t_sort = Instant::now();
+        for sort_by in [
+            tachirust_domain::MangaSortField::UnreadCount,
+            tachirust_domain::MangaSortField::LastRead,
+            tachirust_domain::MangaSortField::LatestUpload,
+        ] {
+            for _ in 0..20 {
+                let Ok(page) = engine
+                    .list_mangas(&MangaFilter {
+                        in_library: Some(true),
+                        sort_by: Some(sort_by),
+                        sort_desc: true,
+                        limit: Some(25),
+                        ..MangaFilter::default()
+                    })
+                    .await
+                else {
+                    return;
+                };
+                assert_eq!(page.len(), 25);
+            }
+        }
+        let sort_60x_ms = t_sort.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "BENCH_METRICS health_100x_ms={health_ms:.2} sort_60x_ms={sort_60x_ms:.2} batch_mark_3000_ms={batch_ms:.2} export_150m_3000c_ms={export_ms:.2} import_150m_3000c_ms={import_ms:.2}"
+        );
+
+        engine.shutdown().await;
+        dst_engine.shutdown().await;
     }
 }

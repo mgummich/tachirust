@@ -18,9 +18,7 @@ tachirust-storage.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 prost.workspace = true
-serde.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

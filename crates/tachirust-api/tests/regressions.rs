@@ -483,6 +483,64 @@ async fn wrong_passwords_are_sharded_per_client_subnet_without_blocking_other_cl
 }
 
 #[tokio::test]
+async fn trusted_proxy_extracts_rightmost_untrusted_xff_and_rejects_spoofing() -> TestResult {
+    use axum::extract::connect_info::ConnectInfo;
+    use std::net::SocketAddr;
+    use tachirust_api::{IpCidr, build_router_with_proxies};
+
+    let fx = Fixture::new(EngineConfig::default()).await?;
+    let trusted = [IpCidr::parse("127.0.0.1/32")?];
+    let app = build_router_with_proxies(
+        fx.engine.clone(),
+        Some(BasicAuthCredentials::new("reader", "secret")),
+        false,
+        axum::Router::new(),
+        &[],
+        &trusted,
+    );
+    let proxy_peer: SocketAddr = "127.0.0.1:44300".parse()?;
+
+    let mk_proxied_login = |xff: &str, pass: &str| {
+        Request::post("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", xff)
+            .extension(ConnectInfo(proxy_peer))
+            .body(Body::from(format!(
+                r#"{{"username":"reader","password":"{pass}"}}"#
+            )))
+    };
+
+    // Attacker (`198.51.100.10`) rotates spoofed leftmost X-Forwarded-For values on each attempt;
+    // right-to-left hop resolution pins all 3 requests to `198.51.100.10`'s backoff bucket.
+    let att1 = mk_proxied_login("10.0.0.1, 198.51.100.10", "bad-1")?;
+    let att2 = mk_proxied_login("10.0.0.2, 198.51.100.10", "bad-2")?;
+    let att3 = mk_proxied_login("203.0.113.99, 198.51.100.10", "bad-3")?;
+    let legit = mk_proxied_login("203.0.113.99", "secret")?;
+
+    let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
+    let attacker_flood = tokio::spawn(async move {
+        let (Ok(r1), Ok(r2), Ok(r3)) =
+            tokio::join!(a1.oneshot(att1), a2.oneshot(att2), a3.oneshot(att3));
+        (r1.status(), r2.status(), r3.status())
+    });
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let Ok(legit_resp) = app.oneshot(legit).await;
+    assert_eq!(legit_resp.status(), StatusCode::OK);
+    assert!(
+        !attacker_flood.is_finished(),
+        "legitimate proxied client must succeed immediately despite attacker rotating leftmost XFF"
+    );
+
+    let (s1, s2, s3) = attacker_flood.await?;
+    assert_eq!(s1, StatusCode::UNAUTHORIZED);
+    assert_eq!(s2, StatusCode::UNAUTHORIZED);
+    assert_eq!(s3, StatusCode::UNAUTHORIZED);
+    fx.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rest_and_opds_keyset_pagination_walk_library_without_duplicates_or_gaps() -> TestResult {
     let fx = Fixture::new(EngineConfig::default()).await?;
     for title in ["Series C", "Series A", "Series E", "Series B", "Series D"] {

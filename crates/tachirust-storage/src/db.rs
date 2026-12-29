@@ -17,6 +17,7 @@ use tachirust_domain::{
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_phase4_trackers.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_phase6_parity.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_manga_rollup_triggers.sql");
 const MAX_DOWNLOAD_ATTEMPTS: i64 = 3;
 
 pub struct UpsertTrackerToken<'a> {
@@ -148,11 +149,34 @@ impl SqliteStorage {
                 DomainError::Storage(format!("failed running SQLite migration 0003: {e}"))
             })?;
 
-        ensure_column(&writer, "mangas", "scanlator_filter", "TEXT").await?;
-        ensure_column(&writer, "tracker_accounts", "refresh_token", "TEXT").await?;
-        ensure_column(&writer, "tracker_accounts", "expires_at", "INTEGER").await?;
-        ensure_column(&writer, "tracker_accounts", "client_id", "TEXT").await?;
-        ensure_column(&writer, "tracker_accounts", "client_secret", "TEXT").await?;
+        let _ = ensure_column(&writer, "mangas", "scanlator_filter", "TEXT").await?;
+        let _ = ensure_column(&writer, "tracker_accounts", "refresh_token", "TEXT").await?;
+        let _ = ensure_column(&writer, "tracker_accounts", "expires_at", "INTEGER").await?;
+        let _ = ensure_column(&writer, "tracker_accounts", "client_id", "TEXT").await?;
+        let _ = ensure_column(&writer, "tracker_accounts", "client_secret", "TEXT").await?;
+
+        let mut added_manga_rollups = false;
+        for col in [
+            "chapter_count",
+            "unread_count",
+            "downloaded_count",
+            "last_read_at",
+            "latest_upload_at",
+        ] {
+            added_manga_rollups |=
+                ensure_column(&writer, "mangas", col, "INTEGER NOT NULL DEFAULT 0").await?;
+        }
+
+        sqlx::raw_sql(MIGRATION_0004)
+            .execute(&writer)
+            .await
+            .map_err(|e| {
+                DomainError::Storage(format!("failed running SQLite migration 0004: {e}"))
+            })?;
+
+        if added_manga_rollups {
+            backfill_manga_rollups(&writer).await?;
+        }
 
         let read_opts = SqliteConnectOptions::new()
             .filename(db_path)
@@ -454,7 +478,7 @@ impl SqliteStorage {
         let mut ids = Vec::with_capacity(entries.len());
 
         for item in entries {
-            sqlx::query(
+            let id: i64 = sqlx::query_scalar(
                 "INSERT INTO mangas (
                     source_slug, source_numeric_id, source_key, title, cover_url,
                     in_library, details_initialized, updated_at
@@ -463,7 +487,8 @@ impl SqliteStorage {
                  ON CONFLICT(source_numeric_id, source_key) DO UPDATE SET
                     source_slug = excluded.source_slug,
                     title = CASE WHEN mangas.details_initialized = 1 THEN mangas.title ELSE excluded.title END,
-                    cover_url = COALESCE(mangas.cover_url, excluded.cover_url)",
+                    cover_url = COALESCE(mangas.cover_url, excluded.cover_url)
+                 RETURNING id",
             )
             .bind(source.slug.as_str())
             .bind(source.numeric_id.get())
@@ -471,18 +496,11 @@ impl SqliteStorage {
             .bind(&item.title)
             .bind(&item.cover_url)
             .bind(now)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_err)?;
 
-            let r =
-                sqlx::query("SELECT id FROM mangas WHERE source_numeric_id = ? AND source_key = ?")
-                    .bind(source.numeric_id.get())
-                    .bind(&item.source_key)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(map_sqlx_err)?;
-            ids.push(MangaId(r.get("id")));
+            ids.push(MangaId(id));
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
@@ -496,6 +514,12 @@ impl SqliteStorage {
 
     pub async fn get_manga(&self, id: MangaId) -> DomainResult<Manga> {
         self.get_manga_with_pool(&self.reader, id).await
+    }
+
+    /// Lightweight `O(1)` primary-key existence check that avoids chapter rollup subqueries.
+    pub async fn ensure_manga_exists(&self, id: MangaId) -> DomainResult<()> {
+        let mut conn = self.reader.acquire().await.map_err(map_sqlx_err)?;
+        ensure_manga_exists_conn(&mut conn, id).await
     }
 
     pub async fn find_manga_by_source_key(
@@ -535,13 +559,7 @@ impl SqliteStorage {
         };
         let fts_match = filter.query.as_deref().and_then(build_safe_fts_query);
 
-        let mut sql = String::from(
-            "SELECT m.*,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id) AS chapter_count,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0) AS unread_count,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_downloaded = 1) AS downloaded_count
-             FROM mangas m WHERE 1 = 1",
-        );
+        let mut sql = String::from("SELECT m.* FROM mangas m WHERE 1 = 1");
 
         if filter.in_library.is_some() {
             sql.push_str(" AND m.in_library = ?");
@@ -561,14 +579,10 @@ impl SqliteStorage {
             }
         }
         if filter.unread_only {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0)",
-            );
+            sql.push_str(" AND m.unread_count > 0");
         }
         if filter.downloaded_only {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM chapters c WHERE c.manga_id = m.id AND c.is_downloaded = 1)",
-            );
+            sql.push_str(" AND m.downloaded_count > 0");
         }
         if filter.status.is_some() {
             sql.push_str(" AND m.status = ?");
@@ -592,21 +606,14 @@ impl SqliteStorage {
         }
 
         let dir = if filter.sort_desc { "DESC" } else { "ASC" };
-        match sort_field {
-            MangaSortField::Title => {
-                sql.push_str(&format!(" ORDER BY m.title COLLATE NOCASE {dir}, m.id ASC"));
-            }
-            MangaSortField::UnreadCount => {
+        match numeric_sort_metric_sql(sort_field) {
+            Some(metric_expr) => {
                 sql.push_str(&format!(
-                    " ORDER BY unread_count {dir}, m.title COLLATE NOCASE ASC, m.id ASC"
+                    " ORDER BY {metric_expr} {dir}, m.title COLLATE NOCASE ASC, m.id ASC"
                 ));
             }
-            MangaSortField::LastRead | MangaSortField::LatestUpload | MangaSortField::DateAdded => {
-                if let Some(metric_expr) = numeric_sort_metric_sql(sort_field) {
-                    sql.push_str(&format!(
-                        " ORDER BY {metric_expr} {dir}, m.title COLLATE NOCASE ASC, m.id ASC"
-                    ));
-                }
+            None => {
+                sql.push_str(&format!(" ORDER BY m.title COLLATE NOCASE {dir}, m.id ASC"));
             }
         }
         if filter.limit.is_some() {
@@ -654,9 +661,7 @@ impl SqliteStorage {
         let manga_ids: Vec<i64> = rows.iter().map(|r| r.get::<i64, _>("id")).collect();
         let mut cat_map: HashMap<i64, Vec<CategoryId>> = HashMap::with_capacity(manga_ids.len());
         for chunk in manga_ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let placeholders = sql_placeholders(chunk.len());
             let cat_sql = format!(
                 "SELECT manga_id, category_id FROM manga_categories \
                  WHERE manga_id IN ({placeholders}) ORDER BY category_id"
@@ -804,16 +809,15 @@ impl SqliteStorage {
         let now = unix_now();
         let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
 
-        for (idx, ch) in remote.iter().enumerate() {
-            // Preserve source order: first element in descending source list gets highest order,
-            // or ascending gets natural index. Remote drivers return oldest->newest (0..N).
-            let source_order = (idx as i64) + 1;
-            sqlx::query(
+        for (chunk_idx, chunk) in remote.chunks(90).enumerate() {
+            let base_idx = chunk_idx * 90;
+            let values_sql = repeat_sql("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", chunk.len());
+            let sql = format!(
                 "INSERT INTO chapters (
                     manga_id, source_key, url, title, chapter_number, volume_number,
                     source_order, scanlator, uploaded_at, fetched_at
                  )
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 VALUES {values_sql}
                  ON CONFLICT(manga_id, source_key) DO UPDATE SET
                     url = COALESCE(excluded.url, chapters.url),
                     title = excluded.title,
@@ -821,21 +825,25 @@ impl SqliteStorage {
                     volume_number = COALESCE(excluded.volume_number, chapters.volume_number),
                     source_order = excluded.source_order,
                     scanlator = COALESCE(excluded.scanlator, chapters.scanlator),
-                    uploaded_at = COALESCE(excluded.uploaded_at, chapters.uploaded_at)",
-            )
-            .bind(manga_id.get())
-            .bind(&ch.source_key)
-            .bind(&ch.url)
-            .bind(&ch.title)
-            .bind(ch.chapter_number)
-            .bind(ch.volume_number)
-            .bind(source_order)
-            .bind(&ch.scanlator)
-            .bind(ch.uploaded_at)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_err)?;
+                    uploaded_at = COALESCE(excluded.uploaded_at, chapters.uploaded_at)"
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql));
+            for (offset, ch) in chunk.iter().enumerate() {
+                // Remote drivers return oldest->newest (0..N).
+                let source_order = ((base_idx + offset) as i64) + 1;
+                q = q
+                    .bind(manga_id.get())
+                    .bind(&ch.source_key)
+                    .bind(&ch.url)
+                    .bind(&ch.title)
+                    .bind(ch.chapter_number)
+                    .bind(ch.volume_number)
+                    .bind(source_order)
+                    .bind(&ch.scanlator)
+                    .bind(ch.uploaded_at)
+                    .bind(now);
+            }
+            q.execute(&mut *tx).await.map_err(map_sqlx_err)?;
         }
 
         sqlx::query("UPDATE mangas SET chapters_last_fetched_at = ?, updated_at = ? WHERE id = ?")
@@ -852,6 +860,63 @@ impl SqliteStorage {
 
     pub async fn list_chapters(&self, manga_id: MangaId) -> DomainResult<Vec<Chapter>> {
         self.list_chapters_with_pool(&self.reader, manga_id).await
+    }
+
+    /// Batch-loads chapters for multiple mangas in bounded `IN (...)` chunks, preserving
+    /// `source_order DESC, id DESC` order per manga.
+    pub async fn list_chapters_for_mangas(
+        &self,
+        manga_ids: &[MangaId],
+    ) -> DomainResult<HashMap<MangaId, Vec<Chapter>>> {
+        if manga_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut grouped: HashMap<MangaId, Vec<Chapter>> = HashMap::with_capacity(manga_ids.len());
+        for chunk in manga_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT * FROM chapters WHERE manga_id IN ({placeholders}) \
+                 ORDER BY manga_id ASC, source_order DESC, id DESC"
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql));
+            for &mid in chunk {
+                q = q.bind(mid.get());
+            }
+            let rows = q.fetch_all(&self.reader).await.map_err(map_sqlx_err)?;
+            for row in &rows {
+                let ch = decode_chapter_row(row)?;
+                grouped.entry(ch.manga_id).or_default().push(ch);
+            }
+        }
+        Ok(grouped)
+    }
+
+    /// Batch-loads chapters by ID in bounded `IN (...)` chunks, preserving input order and skipping missing IDs.
+    pub async fn get_chapters_by_ids(
+        &self,
+        chapter_ids: &[ChapterId],
+    ) -> DomainResult<Vec<Chapter>> {
+        if chapter_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_id: HashMap<ChapterId, Chapter> = HashMap::with_capacity(chapter_ids.len());
+        for chunk in chapter_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!("SELECT * FROM chapters WHERE id IN ({placeholders})");
+            let mut q = sqlx::query(AssertSqlSafe(sql));
+            for &cid in chunk {
+                q = q.bind(cid.get());
+            }
+            let rows = q.fetch_all(&self.reader).await.map_err(map_sqlx_err)?;
+            for row in &rows {
+                let ch = decode_chapter_row(row)?;
+                by_id.insert(ch.id, ch);
+            }
+        }
+        Ok(chapter_ids
+            .iter()
+            .filter_map(|cid| by_id.get(cid).cloned())
+            .collect())
     }
 
     async fn list_chapters_with_pool(
@@ -928,36 +993,51 @@ impl SqliteStorage {
         is_read: Option<bool>,
         is_bookmarked: Option<bool>,
     ) -> DomainResult<u64> {
+        enum Mode {
+            Both(bool, bool),
+            Read(bool),
+            Bookmarked(bool),
+        }
+
         if chapter_ids.is_empty() {
             return Ok(0);
         }
+        let mode = match (is_read, is_bookmarked) {
+            (Some(read), Some(bm)) => Mode::Both(read, bm),
+            (Some(read), None) => Mode::Read(read),
+            (None, Some(bm)) => Mode::Bookmarked(bm),
+            (None, None) => return Ok(0),
+        };
         let now = unix_now();
         let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
         let mut updated = 0_u64;
 
-        for cid in chapter_ids {
-            if let Some(read) = is_read {
-                let res =
-                    sqlx::query("UPDATE chapters SET is_read = ?, last_read_at = ? WHERE id = ?")
-                        .bind(i64::from(read))
-                        .bind(now)
-                        .bind(cid.get())
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(map_sqlx_err)?;
-                updated = updated.saturating_add(res.rows_affected());
+        for chunk in chapter_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let mut q = match mode {
+                Mode::Both(read, bm) => sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE chapters SET is_read = ?, last_read_at = ?, is_bookmarked = ? \
+                     WHERE id IN ({placeholders})"
+                )))
+                .bind(i64::from(read))
+                .bind(now)
+                .bind(i64::from(bm)),
+                Mode::Read(read) => sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE chapters SET is_read = ?, last_read_at = ? \
+                     WHERE id IN ({placeholders})"
+                )))
+                .bind(i64::from(read))
+                .bind(now),
+                Mode::Bookmarked(bm) => sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE chapters SET is_bookmarked = ? WHERE id IN ({placeholders})"
+                )))
+                .bind(i64::from(bm)),
+            };
+            for &cid in chunk {
+                q = q.bind(cid.get());
             }
-            if let Some(bm) = is_bookmarked {
-                let res = sqlx::query("UPDATE chapters SET is_bookmarked = ? WHERE id = ?")
-                    .bind(i64::from(bm))
-                    .bind(cid.get())
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(map_sqlx_err)?;
-                if is_read.is_none() {
-                    updated = updated.saturating_add(res.rows_affected());
-                }
-            }
+            let res = q.execute(&mut *tx).await.map_err(map_sqlx_err)?;
+            updated = updated.saturating_add(res.rows_affected());
         }
 
         tx.commit().await.map_err(map_sqlx_err)?;
@@ -1189,6 +1269,14 @@ impl SqliteStorage {
 
     pub async fn list_download_jobs(&self) -> DomainResult<Vec<DownloadJob>> {
         self.list_download_jobs_with_pool(&self.reader).await
+    }
+
+    pub async fn count_download_jobs(&self) -> DomainResult<usize> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM download_jobs")
+            .fetch_one(&self.reader)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     async fn list_download_jobs_with_pool(
@@ -1668,6 +1756,36 @@ impl SqliteStorage {
         Ok(rows.iter().map(decode_manga_track_row).collect())
     }
 
+    /// Batch-loads tracker bindings for multiple mangas in bounded `IN (...)` chunks,
+    /// preserving `tracker_id ASC` order per manga.
+    pub async fn list_tracks_for_mangas(
+        &self,
+        manga_ids: &[MangaId],
+    ) -> DomainResult<HashMap<MangaId, Vec<MangaTrack>>> {
+        if manga_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut grouped: HashMap<MangaId, Vec<MangaTrack>> =
+            HashMap::with_capacity(manga_ids.len());
+        for chunk in manga_ids.chunks(500) {
+            let placeholders = sql_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT * FROM manga_tracks WHERE manga_id IN ({placeholders}) \
+                 ORDER BY manga_id ASC, tracker_id ASC"
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql));
+            for &mid in chunk {
+                q = q.bind(mid.get());
+            }
+            let rows = q.fetch_all(&self.reader).await.map_err(map_sqlx_err)?;
+            for row in &rows {
+                let track = decode_manga_track_row(row);
+                grouped.entry(track.manga_id).or_default().push(track);
+            }
+        }
+        Ok(grouped)
+    }
+
     pub async fn delete_manga_track(
         &self,
         manga_id: MangaId,
@@ -1693,21 +1811,39 @@ impl SqliteStorage {
         manga_id: MangaId,
         chapter_number: f64,
     ) -> DomainResult<u64> {
-        if chapter_number <= 0.0 {
+        self.advance_tracks_for_mangas(&[(manga_id, chapter_number)])
+            .await
+    }
+
+    /// Advances tracker progress across multiple `(manga_id, max_chapter_number)` pairs in a single write transaction.
+    pub async fn advance_tracks_for_mangas(
+        &self,
+        progress: &[(MangaId, f64)],
+    ) -> DomainResult<u64> {
+        if !progress.iter().any(|&(_, num)| num > 0.0) {
             return Ok(0);
         }
-        let res = sqlx::query(
-            "UPDATE manga_tracks
-             SET last_chapter_read = ?, sync_pending = 1
-             WHERE manga_id = ? AND last_chapter_read < ?",
-        )
-        .bind(chapter_number)
-        .bind(manga_id.get())
-        .bind(chapter_number)
-        .execute(&self.writer)
-        .await
-        .map_err(map_sqlx_err)?;
-        Ok(res.rows_affected())
+        let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
+        let mut total_affected = 0_u64;
+        for &(manga_id, chapter_number) in progress {
+            if chapter_number <= 0.0 {
+                continue;
+            }
+            let res = sqlx::query(
+                "UPDATE manga_tracks
+                 SET last_chapter_read = ?, sync_pending = 1
+                 WHERE manga_id = ? AND last_chapter_read < ?",
+            )
+            .bind(chapter_number)
+            .bind(manga_id.get())
+            .bind(chapter_number)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+            total_affected = total_affected.saturating_add(res.rows_affected());
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(total_affected)
     }
 
     pub async fn list_pending_tracks(&self) -> DomainResult<Vec<MangaTrack>> {
@@ -1773,7 +1909,7 @@ impl WriteTx {
         .map_err(map_sqlx_err)?
         .is_some();
 
-        sqlx::query(
+        let raw_id: i64 = sqlx::query_scalar(
             "INSERT INTO mangas (
                 source_slug, source_numeric_id, source_key, title, author, artist,
                 description, genres_json, status, cover_url, in_library, in_library_at,
@@ -1792,7 +1928,8 @@ impl WriteTx {
                 in_library = CASE WHEN excluded.in_library = 1 THEN 1 ELSE mangas.in_library END,
                 in_library_at = COALESCE(mangas.in_library_at, excluded.in_library_at),
                 details_initialized = 1,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             RETURNING id",
         )
         .bind(source.slug.as_str())
         .bind(source.numeric_id.get())
@@ -1807,19 +1944,11 @@ impl WriteTx {
         .bind(in_lib_flag)
         .bind(in_lib_at)
         .bind(now)
-        .execute(&mut *self.0)
+        .fetch_one(&mut *self.0)
         .await
         .map_err(map_sqlx_err)?;
 
-        let row =
-            sqlx::query("SELECT id FROM mangas WHERE source_numeric_id = ? AND source_key = ?")
-                .bind(source.numeric_id.get())
-                .bind(&details.source_key)
-                .fetch_one(&mut *self.0)
-                .await
-                .map_err(map_sqlx_err)?;
-
-        let id = MangaId(row.get::<i64, _>("id"));
+        let id = MangaId(raw_id);
 
         // Assign default categories when newly added to library and uncategorized.
         if add_to_library && !was_in_library {
@@ -1839,21 +1968,38 @@ impl WriteTx {
     }
 
     pub async fn patch_manga(&mut self, id: MangaId, patch: &MangaPatch) -> DomainResult<Manga> {
-        let existing = load_manga(&mut self.0, id).await?;
+        let existing = sqlx::query(
+            "SELECT in_library, in_library_at, update_strategy, reader_flags, chapter_flags, scanlator_filter
+             FROM mangas WHERE id = ?",
+        )
+        .bind(id.get())
+        .fetch_optional(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?
+        .ok_or_else(|| DomainError::NotFound(format!("manga {id} not found")))?;
+
+        let existing_in_lib = existing.get::<i64, _>("in_library") != 0;
+        let existing_in_lib_at: Option<i64> = existing.get("in_library_at");
         let now = unix_now();
-        let in_lib = patch.in_library.unwrap_or(existing.in_library);
-        let in_lib_at = match (existing.in_library, in_lib) {
+        let in_lib = patch.in_library.unwrap_or(existing_in_lib);
+        let in_lib_at = match (existing_in_lib, in_lib) {
             (false, true) => Some(now),
             (_, false) => None,
-            (true, true) => existing.in_library_at.or(Some(now)),
+            (true, true) => existing_in_lib_at.or(Some(now)),
         };
-        let strategy = patch.update_strategy.unwrap_or(existing.update_strategy);
-        let r_flags = patch.reader_flags.unwrap_or(existing.reader_flags);
-        let c_flags = patch.chapter_flags.unwrap_or(existing.chapter_flags);
+        let strategy = patch
+            .update_strategy
+            .unwrap_or_else(|| UpdateStrategy::from_i64(existing.get("update_strategy")));
+        let r_flags = patch
+            .reader_flags
+            .unwrap_or_else(|| existing.get("reader_flags"));
+        let c_flags = patch
+            .chapter_flags
+            .unwrap_or_else(|| existing.get("chapter_flags"));
         let scan_filter = match patch.scanlator_filter.as_deref() {
             Some(s) if s.trim().is_empty() => None,
             Some(s) => Some(s.trim().to_owned()),
-            None => existing.scanlator_filter,
+            None => existing.get("scanlator_filter"),
         };
 
         sqlx::query(
@@ -1875,6 +2021,36 @@ impl WriteTx {
         .map_err(map_sqlx_err)?;
 
         load_manga(&mut self.0, id).await
+    }
+
+    /// Updates optional backup flags (`update_strategy`, `reader_flags`, `chapter_flags`) in place without reloading rollups.
+    pub async fn update_manga_flags(
+        &mut self,
+        id: MangaId,
+        update_strategy: Option<UpdateStrategy>,
+        reader_flags: Option<i64>,
+        chapter_flags: Option<i64>,
+    ) -> DomainResult<()> {
+        let res = sqlx::query(
+            "UPDATE mangas
+             SET update_strategy = COALESCE(?, update_strategy),
+                 reader_flags = COALESCE(?, reader_flags),
+                 chapter_flags = COALESCE(?, chapter_flags),
+                 updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(update_strategy.map(|u| u as i64))
+        .bind(reader_flags)
+        .bind(chapter_flags)
+        .bind(unix_now())
+        .bind(id.get())
+        .execute(&mut *self.0)
+        .await
+        .map_err(map_sqlx_err)?;
+        if res.rows_affected() == 0 {
+            return Err(DomainError::NotFound(format!("manga {id} not found")));
+        }
+        Ok(())
     }
 
     pub async fn create_category(&mut self, input: &CreateCategory) -> DomainResult<Category> {
@@ -1954,7 +2130,7 @@ impl WriteTx {
         manga_id: MangaId,
         category_ids: &[CategoryId],
     ) -> DomainResult<()> {
-        let _ = load_manga(&mut self.0, manga_id).await?;
+        ensure_manga_exists_conn(&mut self.0, manga_id).await?;
         sqlx::query("DELETE FROM manga_categories WHERE manga_id = ?")
             .bind(manga_id.get())
             .execute(&mut *self.0)
@@ -2021,40 +2197,56 @@ impl WriteTx {
 
     /// Monotonically merges a chapter from a `.tachibk` backup (OR-merging `is_read`/`is_bookmarked` and `MAX(last_page_read)`).
     pub async fn merge_backup_chapter(&mut self, ch: &BackupChapterMerge<'_>) -> DomainResult<()> {
+        self.merge_backup_chapters(std::slice::from_ref(ch)).await
+    }
+
+    /// Monotonically merges multiple chapters from a `.tachibk` backup in multi-row chunks (`<= 80` rows / `960` binds).
+    pub async fn merge_backup_chapters(
+        &mut self,
+        chapters: &[BackupChapterMerge<'_>],
+    ) -> DomainResult<()> {
+        if chapters.is_empty() {
+            return Ok(());
+        }
         let now = unix_now();
-        sqlx::query(
-            "INSERT INTO chapters (
-                manga_id, source_key, title, chapter_number, source_order, scanlator,
-                uploaded_at, fetched_at, is_read, last_page_read, is_bookmarked, last_read_at
-             )
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(manga_id, source_key) DO UPDATE SET
-                title = CASE WHEN chapters.title = '' THEN excluded.title ELSE chapters.title END,
-                chapter_number = COALESCE(chapters.chapter_number, excluded.chapter_number),
-                scanlator = COALESCE(chapters.scanlator, excluded.scanlator),
-                uploaded_at = COALESCE(chapters.uploaded_at, excluded.uploaded_at),
-                is_read = MAX(chapters.is_read, excluded.is_read),
-                last_page_read = MAX(chapters.last_page_read, excluded.last_page_read),
-                is_bookmarked = MAX(chapters.is_bookmarked, excluded.is_bookmarked),
-                last_read_at = COALESCE(
-                    MAX(chapters.last_read_at, excluded.last_read_at),
-                    chapters.last_read_at, excluded.last_read_at)",
-        )
-        .bind(ch.manga_id.get())
-        .bind(ch.source_key)
-        .bind(ch.title)
-        .bind(ch.chapter_number)
-        .bind(ch.source_order)
-        .bind(ch.scanlator)
-        .bind(ch.uploaded_at)
-        .bind(now)
-        .bind(i64::from(ch.is_read))
-        .bind(i64::from(ch.last_page_read))
-        .bind(i64::from(ch.is_bookmarked))
-        .bind(ch.last_read_at)
-        .execute(&mut *self.0)
-        .await
-        .map_err(map_sqlx_err)?;
+        for chunk in chapters.chunks(80) {
+            let values_sql = repeat_sql("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", chunk.len());
+            let sql = format!(
+                "INSERT INTO chapters (
+                    manga_id, source_key, title, chapter_number, source_order, scanlator,
+                    uploaded_at, fetched_at, is_read, last_page_read, is_bookmarked, last_read_at
+                 )
+                 VALUES {values_sql}
+                 ON CONFLICT(manga_id, source_key) DO UPDATE SET
+                    title = CASE WHEN chapters.title = '' THEN excluded.title ELSE chapters.title END,
+                    chapter_number = COALESCE(chapters.chapter_number, excluded.chapter_number),
+                    scanlator = COALESCE(chapters.scanlator, excluded.scanlator),
+                    uploaded_at = COALESCE(chapters.uploaded_at, excluded.uploaded_at),
+                    is_read = MAX(chapters.is_read, excluded.is_read),
+                    last_page_read = MAX(chapters.last_page_read, excluded.last_page_read),
+                    is_bookmarked = MAX(chapters.is_bookmarked, excluded.is_bookmarked),
+                    last_read_at = COALESCE(
+                        MAX(chapters.last_read_at, excluded.last_read_at),
+                        chapters.last_read_at, excluded.last_read_at)"
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql));
+            for ch in chunk {
+                q = q
+                    .bind(ch.manga_id.get())
+                    .bind(ch.source_key)
+                    .bind(ch.title)
+                    .bind(ch.chapter_number)
+                    .bind(ch.source_order)
+                    .bind(ch.scanlator)
+                    .bind(ch.uploaded_at)
+                    .bind(now)
+                    .bind(i64::from(ch.is_read))
+                    .bind(i64::from(ch.last_page_read))
+                    .bind(i64::from(ch.is_bookmarked))
+                    .bind(ch.last_read_at);
+            }
+            q.execute(&mut *self.0).await.map_err(map_sqlx_err)?;
+        }
         Ok(())
     }
 
@@ -2064,7 +2256,7 @@ impl WriteTx {
         input: &UpsertMangaTrack,
         mark_pending: bool,
     ) -> DomainResult<MangaTrack> {
-        let _ = load_manga(&mut self.0, manga_id).await?;
+        ensure_manga_exists_conn(&mut self.0, manga_id).await?;
         sqlx::query(
             "INSERT INTO manga_tracks (
                 manga_id, tracker_id, remote_id, remote_url, title,
@@ -2105,15 +2297,30 @@ impl WriteTx {
     }
 }
 
+async fn ensure_manga_exists_conn(conn: &mut SqliteConnection, id: MangaId) -> DomainResult<()> {
+    let found = sqlx::query("SELECT 1 FROM mangas WHERE id = ?")
+        .bind(id.get())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx_err)?;
+    if found.is_none() {
+        return Err(DomainError::NotFound(format!("manga {id} not found")));
+    }
+    Ok(())
+}
+
+fn repeat_sql(token: &str, count: usize) -> String {
+    std::iter::repeat_n(token, count)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn sql_placeholders(count: usize) -> String {
+    repeat_sql("?", count)
+}
+
 async fn load_manga(conn: &mut SqliteConnection, id: MangaId) -> DomainResult<Manga> {
-    let row = sqlx::query(
-            "SELECT m.*,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id) AS chapter_count,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0) AS unread_count,
-                (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_downloaded = 1) AS downloaded_count
-             FROM mangas m
-             WHERE m.id = ?",
-        )
+    let row = sqlx::query("SELECT m.* FROM mangas m WHERE m.id = ?")
         .bind(id.get())
         .fetch_optional(&mut *conn)
         .await
@@ -2285,15 +2492,9 @@ struct MangaCursorAnchor {
 const fn numeric_sort_metric_sql(sort_field: MangaSortField) -> Option<&'static str> {
     match sort_field {
         MangaSortField::Title => None,
-        MangaSortField::UnreadCount => {
-            Some("(SELECT COUNT(*) FROM chapters c WHERE c.manga_id = m.id AND c.is_read = 0)")
-        }
-        MangaSortField::LastRead => Some(
-            "(SELECT COALESCE(MAX(c.last_read_at), 0) FROM chapters c WHERE c.manga_id = m.id)",
-        ),
-        MangaSortField::LatestUpload => Some(
-            "(SELECT COALESCE(MAX(COALESCE(c.uploaded_at, c.fetched_at)), 0) FROM chapters c WHERE c.manga_id = m.id)",
-        ),
+        MangaSortField::UnreadCount => Some("m.unread_count"),
+        MangaSortField::LastRead => Some("m.last_read_at"),
+        MangaSortField::LatestUpload => Some("m.latest_upload_at"),
         MangaSortField::DateAdded => Some("COALESCE(m.in_library_at, 0)"),
     }
 }
@@ -2319,7 +2520,7 @@ async fn ensure_column(
     table: &'static str,
     column: &'static str,
     col_type: &'static str,
-) -> DomainResult<()> {
+) -> DomainResult<bool> {
     let info_sql = format!("PRAGMA table_info({table})");
     let rows = sqlx::query(AssertSqlSafe(info_sql))
         .fetch_all(pool)
@@ -2334,7 +2535,31 @@ async fn ensure_column(
             .execute(pool)
             .await
             .map_err(map_sqlx_err)?;
+        return Ok(true);
     }
+    Ok(false)
+}
+
+/// One-time migration backfill when upgrading an existing SQLite DB that predates `0004_manga_rollup_triggers.sql`.
+async fn backfill_manga_rollups(pool: &SqlitePool) -> DomainResult<()> {
+    let has_chapters: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chapters)")
+        .fetch_one(pool)
+        .await
+        .map_err(map_sqlx_err)?;
+    if has_chapters == 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE mangas
+         SET chapter_count = (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id),
+             unread_count = (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id AND c.is_read = 0),
+             downloaded_count = (SELECT COUNT(*) FROM chapters c WHERE c.manga_id = mangas.id AND c.is_downloaded = 1),
+             last_read_at = (SELECT COALESCE(MAX(c.last_read_at), 0) FROM chapters c WHERE c.manga_id = mangas.id),
+             latest_upload_at = (SELECT COALESCE(MAX(COALESCE(c.uploaded_at, c.fetched_at)), 0) FROM chapters c WHERE c.manga_id = mangas.id)",
+    )
+    .execute(pool)
+    .await
+    .map_err(map_sqlx_err)?;
     Ok(())
 }
 
@@ -2745,6 +2970,301 @@ mod tests {
             .await
             .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_queries_preserve_ordering_chunk_boundaries_and_monotonic_tracks()
+    -> DomainResult<()> {
+        let dir = tempfile::tempdir().map_err(|e| DomainError::Storage(e.to_string()))?;
+        let db = SqliteStorage::open(&dir.path().join("batch.sqlite"), 2).await?;
+
+        let slug = SourceSlug::parse("local")?;
+        let src = SourceDescriptor {
+            numeric_id: slug.deterministic_numeric_id(),
+            slug,
+            driver_kind: DriverKind::Local,
+            name: "Local".to_owned(),
+            lang: "multi".to_owned(),
+            version: 1,
+            base_url: None,
+            content_rating: ContentRating::Safe,
+            supports_latest: true,
+        };
+        db.upsert_source(&src).await?;
+
+        let m1 = db
+            .upsert_manga(
+                &src,
+                &MangaDetails {
+                    source_key: "m1".to_owned(),
+                    title: "Series One".to_owned(),
+                    author: None,
+                    artist: None,
+                    description: None,
+                    genres: vec![],
+                    status: PublicationStatus::Ongoing,
+                    cover_url: None,
+                },
+                true,
+            )
+            .await?;
+        let m2 = db
+            .upsert_manga(
+                &src,
+                &MangaDetails {
+                    source_key: "m2".to_owned(),
+                    title: "Series Two".to_owned(),
+                    author: None,
+                    artist: None,
+                    description: None,
+                    genres: vec![],
+                    status: PublicationStatus::Ongoing,
+                    cover_url: None,
+                },
+                true,
+            )
+            .await?;
+
+        db.ensure_manga_exists(m1.id).await?;
+        assert!(matches!(
+            db.ensure_manga_exists(MangaId(999_999)).await,
+            Err(DomainError::NotFound(_))
+        ));
+
+        // Exceed both 90-row `sync_chapters` chunks and 500-bind `IN (...)` chunks (520 chapters).
+        let remote: Vec<RemoteChapter> = (1..=520)
+            .map(|n| RemoteChapter {
+                source_key: format!("ch-{n}"),
+                url: None,
+                title: format!("Chapter {n}"),
+                chapter_number: Some(f64::from(n)),
+                volume_number: None,
+                scanlator: None,
+                uploaded_at: None,
+            })
+            .collect();
+        let chs_m1 = db.sync_chapters(m1.id, &remote).await?;
+        assert_eq!(chs_m1.len(), 520);
+        assert_eq!(chs_m1[0].source_order, 520);
+        assert_eq!(chs_m1[519].source_order, 1);
+
+        let chs_m2 = db.sync_chapters(m2.id, &remote[..3]).await?;
+        assert_eq!(chs_m2.len(), 3);
+
+        let cids: Vec<ChapterId> = chs_m1.iter().map(|c| c.id).collect();
+        assert_eq!(db.batch_update_chapters(&cids, None, None).await?, 0);
+        assert_eq!(
+            db.batch_update_chapters(&cids, Some(true), Some(true))
+                .await?,
+            520
+        );
+
+        // `get_chapters_by_ids` must preserve exact caller order across >500 binds and skip unknown IDs.
+        let mut requested = vec![cids[519], ChapterId(999_999), cids[0]];
+        requested.extend_from_slice(&cids[1..510]);
+        let loaded = db.get_chapters_by_ids(&requested).await?;
+        assert_eq!(loaded.len(), 511);
+        assert_eq!(loaded[0].id, cids[519]);
+        assert_eq!(loaded[1].id, cids[0]);
+        assert!(loaded.iter().all(|c| c.is_read && c.is_bookmarked));
+
+        let grouped_chs = db.list_chapters_for_mangas(&[m1.id, m2.id]).await?;
+        assert_eq!(grouped_chs.get(&m1.id).map(Vec::len), Some(520));
+        assert_eq!(grouped_chs.get(&m2.id).map(Vec::len), Some(3));
+
+        db.upsert_manga_track(
+            m1.id,
+            &UpsertMangaTrack {
+                tracker_id: "anilist".to_owned(),
+                remote_id: "101".to_owned(),
+                remote_url: None,
+                title: "Series One".to_owned(),
+                last_chapter_read: 5.0,
+                total_chapters: 520,
+                status: 1,
+                score: 0.0,
+            },
+            false,
+        )
+        .await?;
+        db.upsert_manga_track(
+            m2.id,
+            &UpsertMangaTrack {
+                tracker_id: "myanimelist".to_owned(),
+                remote_id: "202".to_owned(),
+                remote_url: None,
+                title: "Series Two".to_owned(),
+                last_chapter_read: 10.0,
+                total_chapters: 20,
+                status: 1,
+                score: 0.0,
+            },
+            false,
+        )
+        .await?;
+
+        // m1 advances 5 -> 520; m2 stays at 10 (since 3 <= 10).
+        let advanced = db
+            .advance_tracks_for_mangas(&[(m1.id, 520.0), (m2.id, 3.0)])
+            .await?;
+        assert_eq!(advanced, 1);
+
+        let grouped_tracks = db.list_tracks_for_mangas(&[m1.id, m2.id]).await?;
+        assert_eq!(grouped_tracks[&m1.id][0].last_chapter_read, 520.0);
+        assert!(grouped_tracks[&m1.id][0].sync_pending);
+        assert_eq!(grouped_tracks[&m2.id][0].last_chapter_read, 10.0);
+        assert!(!grouped_tracks[&m2.id][0].sync_pending);
+
+        db.enqueue_downloads(&cids[..4]).await?;
+        assert_eq!(db.count_download_jobs().await?, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rollup_triggers_and_pre0004_backfill_stay_exact_across_mutations_and_sorts()
+    -> DomainResult<()> {
+        let dir = tempfile::tempdir().map_err(|e| DomainError::Storage(e.to_string()))?;
+        let legacy_path = dir.path().join("legacy_upgrade.sqlite");
+
+        // 1. Simulate a pre-0004 SQLite database populated before rollup columns/triggers existed.
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&legacy_path)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let raw_pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .map_err(map_sqlx_err)?;
+            sqlx::raw_sql(MIGRATION_0001)
+                .execute(&raw_pool)
+                .await
+                .map_err(map_sqlx_err)?;
+            sqlx::raw_sql(MIGRATION_0002)
+                .execute(&raw_pool)
+                .await
+                .map_err(map_sqlx_err)?;
+            sqlx::raw_sql(MIGRATION_0003)
+                .execute(&raw_pool)
+                .await
+                .map_err(map_sqlx_err)?;
+            sqlx::query(
+                "INSERT INTO sources (slug, numeric_id, driver_kind, name, installed_at)
+                 VALUES ('local', 0, 'local', 'Local', 1000)",
+            )
+            .execute(&raw_pool)
+            .await
+            .map_err(map_sqlx_err)?;
+            sqlx::query(
+                "INSERT INTO mangas (id, source_slug, source_numeric_id, source_key, title, in_library, in_library_at, updated_at)
+                 VALUES (1, 'local', 0, 's1', 'Legacy One', 1, 1000, 1000),
+                        (2, 'local', 0, 's2', 'Legacy Two', 1, 1100, 1100)",
+            )
+            .execute(&raw_pool)
+            .await
+            .map_err(map_sqlx_err)?;
+            sqlx::query(
+                "INSERT INTO chapters (manga_id, source_key, title, source_order, uploaded_at, fetched_at, is_read, last_read_at, is_downloaded)
+                 VALUES (1, 'c1', 'Ch 1', 1, 2000, 2000, 1, 5000, 1),
+                        (1, 'c2', 'Ch 2', 2, 3000, 3000, 0, NULL, 0),
+                        (2, 'c1', 'Ch 1', 1, NULL, 4000, 1, 4500, 0)",
+            )
+            .execute(&raw_pool)
+            .await
+            .map_err(map_sqlx_err)?;
+            raw_pool.close().await;
+        }
+
+        // 2. Opening via `SqliteStorage::open` must add rollup columns, install triggers, and backfill once.
+        let db = SqliteStorage::open(&legacy_path, 2).await?;
+        let m1 = db.get_manga(MangaId(1)).await?;
+        assert_eq!(m1.chapter_count, 2);
+        assert_eq!(m1.unread_count, 1);
+        assert_eq!(m1.downloaded_count, 1);
+
+        let m2 = db.get_manga(MangaId(2)).await?;
+        assert_eq!(m2.chapter_count, 1);
+        assert_eq!(m2.unread_count, 0);
+        assert_eq!(m2.downloaded_count, 0);
+
+        // Verify LastRead (m1=5000 > m2=4500) and LatestUpload (m2=4000 > m1=3000) keyset sorts & cursors.
+        let by_last_read = db
+            .list_mangas(&MangaFilter {
+                in_library: Some(true),
+                sort_by: Some(MangaSortField::LastRead),
+                sort_desc: true,
+                ..MangaFilter::default()
+            })
+            .await?;
+        assert_eq!(
+            by_last_read.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![MangaId(1), MangaId(2)]
+        );
+
+        let by_latest_upload_page2 = db
+            .list_mangas(&MangaFilter {
+                in_library: Some(true),
+                sort_by: Some(MangaSortField::LatestUpload),
+                sort_desc: true,
+                after_id: Some(MangaId(2)),
+                limit: Some(5),
+                ..MangaFilter::default()
+            })
+            .await?;
+        assert_eq!(
+            by_latest_upload_page2
+                .iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>(),
+            vec![MangaId(1)]
+        );
+
+        // 3. Verify INSERT / UPDATE / DELETE triggers and FTS5 integrity after mutations.
+        let m1_chs = db.list_chapters(MangaId(1)).await?;
+        let unread_cid = m1_chs[0].id; // c2 (source_order 2)
+        let downloaded_cid = m1_chs[1].id; // c1 (source_order 1)
+
+        db.patch_chapter(
+            unread_cid,
+            &ChapterPatch {
+                is_read: Some(true),
+                last_page_read: Some(10),
+                is_bookmarked: None,
+            },
+        )
+        .await?;
+        db.clear_chapter_download(downloaded_cid).await?;
+
+        let m1_after = db.get_manga(MangaId(1)).await?;
+        assert_eq!(m1_after.chapter_count, 2);
+        assert_eq!(m1_after.unread_count, 0);
+        assert_eq!(m1_after.downloaded_count, 0);
+
+        // FTS5 lookup must remain intact after rollup counter updates.
+        let fts_hits = db
+            .list_mangas(&MangaFilter {
+                query: Some("Legacy One".to_owned()),
+                ..MangaFilter::default()
+            })
+            .await?;
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].id, MangaId(1));
+
+        // Direct chapter deletion decrements `chapter_count` via `chapters_rollup_ad`.
+        sqlx::query("DELETE FROM chapters WHERE id = ?")
+            .bind(unread_cid.get())
+            .execute(&db.writer)
+            .await
+            .map_err(map_sqlx_err)?;
+        assert_eq!(db.get_manga(MangaId(1)).await?.chapter_count, 1);
+
+        // Second `SqliteStorage::open` on already-migrated DB must succeed idempotently.
+        db.close().await;
+        let db_reopened = SqliteStorage::open(&legacy_path, 2).await?;
+        assert_eq!(db_reopened.get_manga(MangaId(1)).await?.chapter_count, 1);
+        db_reopened.close().await;
         Ok(())
     }
 }

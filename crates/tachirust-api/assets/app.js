@@ -15,6 +15,8 @@
     downloadsPaused: false,
     authEnabled: false,
     sseStarted: false,
+    libraryReqSeq: 0,
+    searchTimer: null,
     reader: {
       chapter: null,
       pages: [],
@@ -109,7 +111,7 @@
     for (const name of ["library", "history", "browse", "detail", "downloads", "plugins"]) {
       $(`view-${name}`).classList.toggle("hidden", name !== tab);
     }
-    if (tab === "library") loadLibrary();
+    if (tab === "library") loadLibrary({ refreshCats: true });
     if (tab === "history") loadHistory();
     if (tab === "browse") loadSourcesAndBrowse();
     if (tab === "downloads") loadDownloads();
@@ -127,8 +129,7 @@
   }
 
   // ---------------- LIBRARY ----------------
-  async function loadCategories() {
-    state.categories = await api("/api/v1/categories");
+  function renderCategoryBar() {
     const bar = $("cat-bar");
     bar.replaceChildren();
     const mkChip = (id, label) =>
@@ -138,7 +139,7 @@
         text: label,
         onClick: () => {
           state.selectedCat = id;
-          loadCategories();
+          renderCategoryBar();
           loadLibrary();
         },
       });
@@ -150,8 +151,13 @@
     bar.appendChild(mkChip(0, "Uncategorized"));
   }
 
-  async function loadLibrary() {
-    await loadCategories();
+  async function refreshCategories() {
+    state.categories = await api("/api/v1/categories");
+    renderCategoryBar();
+  }
+
+  async function loadLibrary({ refreshCats = false } = {}) {
+    const reqSeq = ++state.libraryReqSeq;
     const params = new URLSearchParams({ in_library: "true" });
     const q = $("lib-search").value.trim();
     if (q) params.set("q", q);
@@ -165,7 +171,12 @@
     params.set("sort_by", sortBy);
     params.set("sort_desc", sortDesc);
 
-    const mangas = await api(`/api/v1/mangas?${params}`);
+    const [mangas] = await Promise.all([
+      api(`/api/v1/mangas?${params}`),
+      refreshCats || state.categories.length === 0 ? refreshCategories() : Promise.resolve(),
+    ]);
+    if (reqSeq !== state.libraryReqSeq) return;
+
     const grid = $("library-grid");
     grid.replaceChildren();
     if (mangas.length === 0) {
@@ -916,7 +927,10 @@
   document.querySelectorAll(".nav-btn").forEach((b) => {
     b.addEventListener("click", () => switchTab(b.dataset.tab));
   });
-  $("lib-search").addEventListener("input", () => loadLibrary());
+  $("lib-search").addEventListener("input", () => {
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(() => loadLibrary(), 180);
+  });
   $("lib-sort").addEventListener("change", () => loadLibrary());
   $("lib-status").addEventListener("change", () => loadLibrary());
   $("lib-unread").addEventListener("change", () => loadLibrary());
@@ -929,7 +943,7 @@
       method: "POST",
       json: { name: name.trim(), is_default: false, include_update: true, auto_download: false },
     });
-    loadLibrary();
+    loadLibrary({ refreshCats: true });
   });
 
   $("browse-source").addEventListener("change", async () => {
@@ -1174,7 +1188,7 @@
 
   function bootAuthenticated() {
     refreshHealth();
-    loadLibrary();
+    loadLibrary({ refreshCats: true });
     startSseStream();
   }
 

@@ -67,13 +67,11 @@ impl LocalSource {
     }
 
     async fn scan_all_series(&self) -> DomainResult<Vec<(u64, MangaSummary)>> {
-        if !self.root.exists() {
-            return Ok(Vec::new());
-        }
-
-        let mut dir = tokio::fs::read_dir(&self.root)
-            .await
-            .map_err(|e| DomainError::Storage(format!("local scan failed: {e}")))?;
+        let mut dir = match tokio::fs::read_dir(&self.root).await {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(DomainError::Storage(format!("local scan failed: {e}"))),
+        };
 
         let mut items = Vec::new();
         while let Some(entry) = dir
@@ -212,14 +210,10 @@ impl MangaSource for LocalSource {
 
         // Check for ComicInfo.xml inside the series folder or inside its first .cbz archive.
         let xml_path = target.join("ComicInfo.xml");
-        let mut comic_info = if xml_path.exists() {
-            tokio::fs::read_to_string(&xml_path)
-                .await
-                .ok()
-                .and_then(|s| ComicInfo::parse_xml(&s))
-        } else {
-            None
-        };
+        let mut comic_info = tokio::fs::read_to_string(&xml_path)
+            .await
+            .ok()
+            .and_then(|s| ComicInfo::parse_xml(&s));
 
         if comic_info.is_none()
             && let Some(first_cbz) = find_first_cbz_in_dir(&target).await

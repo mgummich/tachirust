@@ -11,9 +11,9 @@ use async_graphql::{
 use serde::{Deserialize, Serialize};
 
 use tachirust_domain::{
-    Category, Chapter, ContentRating, DownloadJob, DownloadState, DriverKind, FilterFieldKind,
-    Manga, MangaFilter, MangaId, PublicationStatus, RemotePluginEntry, SourceDescriptor,
-    SourceFilterDescriptor,
+    Category, CategoryId, Chapter, ContentRating, DownloadJob, DownloadState, DriverKind,
+    FilterFieldKind, Manga, MangaFilter, MangaId, PublicationStatus, RemotePluginEntry,
+    SourceDescriptor, SourceFilterDescriptor,
 };
 use tachirust_engine::AppEngine;
 
@@ -147,6 +147,8 @@ pub struct MangaType {
     pub unread_count: i64,
     pub download_count: i64,
     pub chapter_count: i64,
+    #[graphql(skip)]
+    pub category_ids: Vec<CategoryId>,
 }
 
 impl From<Manga> for MangaType {
@@ -174,6 +176,7 @@ impl From<Manga> for MangaType {
             unread_count: m.unread_count,
             download_count: m.downloaded_count,
             chapter_count: m.chapter_count,
+            category_ids: m.category_ids,
         }
     }
 }
@@ -198,18 +201,17 @@ impl MangaType {
     }
 
     async fn categories(&self, ctx: &Context<'_>) -> GqlResult<CategoryNodeList> {
+        if self.category_ids.is_empty() {
+            return Ok(CategoryNodeList::from_vec(Vec::new()));
+        }
         let engine = ctx.data::<Arc<AppEngine>>()?;
-        let manga = engine
-            .get_manga(MangaId(i64::from(self.id)))
-            .await
-            .map_err(|e| async_graphql::Error::new(e.to_string()))?;
         let all_cats = engine
             .list_categories()
             .await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
         let matched: Vec<Category> = all_cats
             .into_iter()
-            .filter(|c| manga.category_ids.contains(&c.id))
+            .filter(|c| self.category_ids.contains(&c.id))
             .collect();
         Ok(CategoryNodeList::from_vec(matched))
     }

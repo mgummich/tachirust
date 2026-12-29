@@ -3,6 +3,7 @@
 
 mod proto;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,8 +16,8 @@ use prost::Message;
 
 use tachirust_domain::{
     BackupFileInfo, BackupImportReport, CategoryId, CategoryPatch, ContentRating, CreateCategory,
-    DomainError, DomainResult, DriverKind, MangaDetails, MangaFilter, MangaPatch,
-    PublicationStatus, SourceDescriptor, SourceNumericId, UnmappedBackupSource, UpdateStrategy,
+    DomainError, DomainResult, DriverKind, MangaDetails, MangaFilter, MangaId, PublicationStatus,
+    SourceDescriptor, SourceNumericId, SourceSlug, UnmappedBackupSource, UpdateStrategy,
     UpsertMangaTrack,
 };
 use tachirust_storage::{BackupChapterMerge, SqliteStorage, sanitize_filename, write_bytes_atomic};
@@ -85,10 +86,14 @@ impl BackupManager {
             })
             .collect();
 
+        let manga_ids: Vec<MangaId> = mangas.iter().map(|m| m.id).collect();
+        let mut chapters_by_manga = db.list_chapters_for_mangas(&manga_ids).await?;
+        let mut tracks_by_manga = db.list_tracks_for_mangas(&manga_ids).await?;
+
         let mut backup_manga = Vec::with_capacity(mangas.len());
         for m in mangas {
-            let chapters = db.list_chapters(m.id).await?;
-            let tracks = db.list_manga_tracks(m.id).await?;
+            let chapters = chapters_by_manga.remove(&m.id).unwrap_or_default();
+            let tracks = tracks_by_manga.remove(&m.id).unwrap_or_default();
 
             let history: Vec<ProtoBackupHistory> = chapters
                 .iter()
@@ -335,6 +340,7 @@ impl BackupManager {
         let mut chapters_merged = 0_usize;
         let mut tracks_restored = 0_usize;
         let mut unmapped_counts: BTreeMap<i64, (String, usize)> = BTreeMap::new();
+        let mut resolved_sources: HashMap<i64, (SourceSlug, bool)> = HashMap::new();
 
         for bm in decoded.backup_manga {
             let num_id = SourceNumericId(bm.source);
@@ -342,9 +348,15 @@ impl BackupManager {
                 .get(&bm.source)
                 .cloned()
                 .unwrap_or_else(|| format!("Source {}", bm.source));
-            let (slug, is_mapped) = tx
-                .resolve_or_create_backup_source(num_id, &src_name)
-                .await?;
+            let (slug, is_mapped) = if let Some(cached) = resolved_sources.get(&bm.source) {
+                cached.clone()
+            } else {
+                let resolved = tx
+                    .resolve_or_create_backup_source(num_id, &src_name)
+                    .await?;
+                resolved_sources.insert(bm.source, resolved.clone());
+                resolved
+            };
             if !is_mapped {
                 let entry = unmapped_counts
                     .entry(bm.source)
@@ -383,17 +395,12 @@ impl BackupManager {
                 || bm.viewer_flags.is_some()
                 || bm.chapter_flags.is_some()
             {
-                tx.patch_manga(
+                tx.update_manga_flags(
                     manga.id,
-                    &MangaPatch {
-                        in_library: None,
-                        update_strategy: bm
-                            .update_strategy
-                            .map(|u| UpdateStrategy::from_i64(i64::from(u))),
-                        reader_flags: bm.viewer_flags.map(i64::from),
-                        chapter_flags: bm.chapter_flags.map(i64::from),
-                        scanlator_filter: None,
-                    },
+                    bm.update_strategy
+                        .map(|u| UpdateStrategy::from_i64(i64::from(u))),
+                    bm.viewer_flags.map(i64::from),
+                    bm.chapter_flags.map(i64::from),
                 )
                 .await?;
             }
@@ -417,25 +424,30 @@ impl BackupManager {
                 .filter(|h| h.last_read > 0)
                 .map(|h| (h.url.as_str(), to_secs(h.last_read)))
                 .collect();
-            for (idx, bch) in bm.chapters.iter().enumerate() {
-                let last_page = u32::try_from(bch.last_page_read.unwrap_or(0).max(0)).unwrap_or(0);
-                let uploaded_secs = bch.date_upload.map(to_secs);
-                tx.merge_backup_chapter(&BackupChapterMerge {
-                    manga_id: manga.id,
-                    source_key: &bch.url,
-                    title: &bch.name,
-                    scanlator: bch.scanlator.as_deref(),
-                    chapter_number: bch.chapter_number.filter(|&n| n >= 0.0).map(f64::from),
-                    source_order: bch.source_order.unwrap_or((idx + 1) as i64),
-                    uploaded_at: uploaded_secs,
-                    is_read: bch.read.unwrap_or(false),
-                    is_bookmarked: bch.bookmark.unwrap_or(false),
-                    last_page_read: last_page,
-                    last_read_at: last_read.get(bch.url.as_str()).copied(),
+            let chapter_merges: Vec<BackupChapterMerge<'_>> = bm
+                .chapters
+                .iter()
+                .enumerate()
+                .map(|(idx, bch)| {
+                    let last_page =
+                        u32::try_from(bch.last_page_read.unwrap_or(0).max(0)).unwrap_or(0);
+                    BackupChapterMerge {
+                        manga_id: manga.id,
+                        source_key: &bch.url,
+                        title: &bch.name,
+                        scanlator: bch.scanlator.as_deref(),
+                        chapter_number: bch.chapter_number.filter(|&n| n >= 0.0).map(f64::from),
+                        source_order: bch.source_order.unwrap_or((idx + 1) as i64),
+                        uploaded_at: bch.date_upload.map(to_secs),
+                        is_read: bch.read.unwrap_or(false),
+                        is_bookmarked: bch.bookmark.unwrap_or(false),
+                        last_page_read: last_page,
+                        last_read_at: last_read.get(bch.url.as_str()).copied(),
+                    }
                 })
-                .await?;
-                chapters_merged += 1;
-            }
+                .collect();
+            tx.merge_backup_chapters(&chapter_merges).await?;
+            chapters_merged += chapter_merges.len();
 
             for bt in bm.tracking {
                 let Some(tracker_id) = sync_id_to_tracker_id(bt.sync_id) else {
@@ -509,7 +521,7 @@ fn decode_backup_payload(bytes: &[u8]) -> DomainResult<ProtoBackup> {
     }
 
     // Gzip magic bytes: 0x1F 0x8B
-    let raw_proto = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+    let raw_proto: Cow<'_, [u8]> = if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
         let decoder = GzDecoder::new(bytes);
         let mut out = Vec::new();
         decoder
@@ -521,17 +533,17 @@ fn decode_backup_payload(bytes: &[u8]) -> DomainResult<ProtoBackup> {
                 "uncompressed backup exceeded 64 MiB safety limit".to_owned(),
             ));
         }
-        out
+        Cow::Owned(out)
     } else {
         if bytes.len() > MAX_UNCOMPRESSED_BACKUP_BYTES {
             return Err(DomainError::Validation(
                 "backup payload exceeded 64 MiB safety limit".to_owned(),
             ));
         }
-        bytes.to_vec()
+        Cow::Borrowed(bytes)
     };
 
-    ProtoBackup::decode(&raw_proto[..])
+    ProtoBackup::decode(raw_proto.as_ref())
         .map_err(|e| DomainError::Validation(format!("invalid .tachibk protobuf payload: {e}")))
 }
 
@@ -558,7 +570,7 @@ pub fn sync_id_to_tracker_id(sync_id: i32) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tachirust_domain::{ChapterPatch, RemoteChapter, SourceSlug};
+    use tachirust_domain::{ChapterPatch, RemoteChapter};
 
     #[tokio::test]
     async fn tachibk_export_import_monotonic_merge_unmapped_source_and_rotation() {

@@ -128,13 +128,48 @@ impl HardenedHttpClient {
     }
 
     async fn prepare_url(&self, raw_url: &str) -> DomainResult<url::Url> {
-        let parsed = url::Url::parse(raw_url)
-            .map_err(|e| DomainError::Validation(format!("invalid URL '{raw_url}': {e}")))?;
+        let parsed = url::Url::parse(raw_url).map_err(|e| {
+            DomainError::Validation(format!(
+                "invalid URL '{}': {e}",
+                redact_url_for_log(raw_url)
+            ))
+        })?;
         validate_url_target(&parsed, self.allow_private_ips)?;
         if let Some(host) = parsed.host_str() {
             self.limiter.acquire(host).await;
         }
         Ok(parsed)
+    }
+
+    fn build_request_headers(
+        &self,
+        host: Option<&str>,
+        headers: &BTreeMap<String, String>,
+    ) -> DomainResult<HeaderMap> {
+        let mut header_map = to_header_map(headers)?;
+        if let (Some(fs), Some(h)) = (&self.flaresolverr, host)
+            && let Some(clearance) = fs.get_clearance(h)
+        {
+            if !header_map.contains_key(reqwest::header::COOKIE) {
+                let cookie_val = HeaderValue::from_str(&clearance.cookie_header).map_err(|e| {
+                    DomainError::Validation(format!(
+                        "invalid FlareSolverr Cookie header value: {e}"
+                    ))
+                })?;
+                header_map.insert(reqwest::header::COOKIE, cookie_val);
+            }
+            if let Some(ua) = clearance.user_agent
+                && !header_map.contains_key(reqwest::header::USER_AGENT)
+            {
+                let ua_val = HeaderValue::from_str(&ua).map_err(|e| {
+                    DomainError::Validation(format!(
+                        "invalid FlareSolverr User-Agent header value: {e}"
+                    ))
+                })?;
+                header_map.insert(reqwest::header::USER_AGENT, ua_val);
+            }
+        }
+        Ok(header_map)
     }
 
     pub async fn get_json<T: DeserializeOwned>(
@@ -145,8 +180,12 @@ impl HardenedHttpClient {
         let bytes = self
             .get_bytes_bounded(raw_url, headers, MAX_PAYLOAD_BYTES)
             .await?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| DomainError::Network(format!("JSON decode error from '{raw_url}': {e}")))
+        serde_json::from_slice(&bytes).map_err(|e| {
+            DomainError::Network(format!(
+                "JSON decode error from '{}': {e}",
+                redact_url_for_log(raw_url)
+            ))
+        })
     }
 
     pub async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -165,7 +204,7 @@ impl HardenedHttpClient {
             .json(payload)
             .send()
             .await
-            .map_err(|e| map_reqwest_err(raw_url, &e))?;
+            .map_err(|e| map_reqwest_err(raw_url, e))?;
 
         let status = resp.status();
         let bytes = read_bounded_body(raw_url, resp, MAX_PAYLOAD_BYTES).await?;
@@ -174,12 +213,16 @@ impl HardenedHttpClient {
             return Err(DomainError::Network(format!(
                 "HTTP {} from '{}': {preview}",
                 status.as_u16(),
-                raw_url
+                redact_url_for_log(raw_url)
             )));
         }
 
-        serde_json::from_slice(&bytes)
-            .map_err(|e| DomainError::Network(format!("JSON decode error from '{raw_url}': {e}")))
+        serde_json::from_slice(&bytes).map_err(|e| {
+            DomainError::Network(format!(
+                "JSON decode error from '{}': {e}",
+                redact_url_for_log(raw_url)
+            ))
+        })
     }
 
     pub async fn post_form<Resp: DeserializeOwned>(
@@ -231,7 +274,7 @@ impl HardenedHttpClient {
             .body(encoded_body)
             .send()
             .await
-            .map_err(|e| map_reqwest_err(raw_url, &e))?;
+            .map_err(|e| map_reqwest_err(raw_url, e))?;
 
         let status = resp.status();
         let bytes = read_bounded_body(raw_url, resp, MAX_PAYLOAD_BYTES).await?;
@@ -240,12 +283,16 @@ impl HardenedHttpClient {
             return Err(DomainError::Network(format!(
                 "HTTP {} from '{}': {preview}",
                 status.as_u16(),
-                raw_url
+                redact_url_for_log(raw_url)
             )));
         }
 
-        serde_json::from_slice(&bytes)
-            .map_err(|e| DomainError::Network(format!("JSON decode error from '{raw_url}': {e}")))
+        serde_json::from_slice(&bytes).map_err(|e| {
+            DomainError::Network(format!(
+                "JSON decode error from '{}': {e}",
+                redact_url_for_log(raw_url)
+            ))
+        })
     }
 
     pub async fn send_raw_bounded(
@@ -264,27 +311,13 @@ impl HardenedHttpClient {
         }
 
         let url = self.prepare_url(raw_url).await?;
-        let host = url.host_str().map(ToOwned::to_owned);
-        let mut merged_headers = headers.clone();
-
-        if let (Some(fs), Some(h)) = (&self.flaresolverr, host.as_deref())
-            && let Some(clearance) = fs.get_clearance(h)
-        {
-            merged_headers
-                .entry("Cookie".to_owned())
-                .or_insert(clearance.cookie_header);
-            if let Some(ua) = clearance.user_agent {
-                merged_headers.entry("User-Agent".to_owned()).or_insert(ua);
-            }
-        }
-
-        let header_map = to_header_map(&merged_headers)?;
+        let header_map = self.build_request_headers(url.host_str(), headers)?;
         let mut req = self.client.request(method, url).headers(header_map);
         if let Some(payload) = body {
             req = req.body(payload);
         }
 
-        let resp = req.send().await.map_err(|e| map_reqwest_err(raw_url, &e))?;
+        let resp = req.send().await.map_err(|e| map_reqwest_err(raw_url, e))?;
         let status = resp.status();
         let bytes = read_bounded_body(raw_url, resp, max_bytes).await?;
         if !status.is_success() {
@@ -292,7 +325,7 @@ impl HardenedHttpClient {
             return Err(DomainError::Network(format!(
                 "HTTP {} from '{}': {preview}",
                 status.as_u16(),
-                raw_url
+                redact_url_for_log(raw_url)
             )));
         }
         Ok(bytes)
@@ -306,27 +339,14 @@ impl HardenedHttpClient {
     ) -> DomainResult<Bytes> {
         let url = self.prepare_url(raw_url).await?;
         let host = url.host_str().map(ToOwned::to_owned);
-        let mut merged_headers = headers.clone();
-
-        if let (Some(fs), Some(h)) = (&self.flaresolverr, host.as_deref())
-            && let Some(clearance) = fs.get_clearance(h)
-        {
-            merged_headers
-                .entry("Cookie".to_owned())
-                .or_insert(clearance.cookie_header);
-            if let Some(ua) = clearance.user_agent {
-                merged_headers.entry("User-Agent".to_owned()).or_insert(ua);
-            }
-        }
-
-        let header_map = to_header_map(&merged_headers)?;
+        let header_map = self.build_request_headers(host.as_deref(), headers)?;
         let resp = self
             .client
             .get(url)
             .headers(header_map)
             .send()
             .await
-            .map_err(|e| map_reqwest_err(raw_url, &e))?;
+            .map_err(|e| map_reqwest_err(raw_url, e))?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -351,7 +371,7 @@ impl HardenedHttpClient {
             return Err(DomainError::Network(format!(
                 "HTTP {} from '{}'",
                 status.as_u16(),
-                raw_url
+                redact_url_for_log(raw_url)
             )));
         }
 
@@ -382,7 +402,8 @@ async fn read_bounded_body(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> DomainResult<Bytes> {
-    if let Some(len) = resp.content_length()
+    let content_len = resp.content_length();
+    if let Some(len) = content_len
         && len > max_bytes as u64
     {
         return Err(DomainError::Validation(format!(
@@ -390,10 +411,13 @@ async fn read_bounded_body(
         )));
     }
 
-    let mut buf = Vec::new();
+    let initial_cap = content_len.map_or(0, |len| {
+        usize::try_from(len.min(4 * 1024 * 1024)).unwrap_or(0)
+    });
+    let mut buf = Vec::with_capacity(initial_cap.min(max_bytes));
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| map_reqwest_err(raw_url, &e))?;
+        let chunk = chunk_res.map_err(|e| map_reqwest_err(raw_url, e))?;
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(DomainError::Validation(format!(
                 "streaming body exceeded maximum allowed size ({max_bytes} bytes)"
@@ -424,11 +448,119 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> DomainResult<HeaderMap> 
     Ok(map)
 }
 
-fn map_reqwest_err(url: &str, err: &reqwest::Error) -> DomainError {
-    let msg = err.to_string();
-    if msg.contains("SSRF policy blocked") {
-        DomainError::SsrfBlocked(format!("{url}: {msg}"))
+fn is_sensitive_query_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "pass"
+            | "auth"
+            | "authorization"
+            | "code"
+            | "sig"
+            | "signature"
+            | "session"
+            | "cookie"
+    )
+}
+
+/// Strips URL userinfo (`user:pass@`) and masks sensitive query parameter values before logging or returning errors.
+pub(crate) fn redact_url_for_log(raw_url: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw_url) {
+        if !parsed.username().is_empty() {
+            let _ = parsed.set_username("");
+        }
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(None);
+        }
+        if parsed.query().is_some() {
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| {
+                    if is_sensitive_query_key(&k) {
+                        (k.into_owned(), "REDACTED".to_owned())
+                    } else {
+                        (k.into_owned(), v.into_owned())
+                    }
+                })
+                .collect();
+            if pairs.is_empty() {
+                parsed.set_query(None);
+            } else {
+                let mut qp = parsed.query_pairs_mut();
+                qp.clear();
+                for (k, v) in &pairs {
+                    qp.append_pair(k, v);
+                }
+            }
+        }
+        return parsed.into();
+    }
+
+    // Fallback for malformed URLs: strip any `scheme://userinfo@` prefix and mask `?query`.
+    let base = raw_url.split('?').next().unwrap_or(raw_url);
+    let scrubbed_base = if let Some((scheme, rest)) = base.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at_pos) = rest[..authority_end].rfind('@') {
+            format!("{scheme}://{}", &rest[at_pos + 1..])
+        } else {
+            base.to_owned()
+        }
     } else {
-        DomainError::Network(format!("{url}: {msg}"))
+        base.to_owned()
+    };
+    if raw_url.contains('?') {
+        format!("{scrubbed_base}?REDACTED")
+    } else {
+        scrubbed_base
+    }
+}
+
+fn map_reqwest_err(raw_url: &str, err: reqwest::Error) -> DomainError {
+    let safe_url = redact_url_for_log(raw_url);
+    let msg = err.without_url().to_string();
+    if msg.contains("SSRF policy blocked") {
+        DomainError::SsrfBlocked(format!("{safe_url}: {msg}"))
+    } else {
+        DomainError::Network(format!("{safe_url}: {msg}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_url_for_log;
+
+    #[test]
+    fn redact_url_strips_userinfo_and_masks_sensitive_query_params() {
+        let redacted = redact_url_for_log(
+            "https://admin:s3cr3t@example.org/api/chapters?page=2&access_token=abc123&ApiKey=xyz&sort=asc",
+        );
+        assert!(!redacted.contains("admin"));
+        assert!(!redacted.contains("s3cr3t"));
+        assert!(!redacted.contains("abc123"));
+        assert!(!redacted.contains("xyz"));
+        assert!(redacted.contains("https://example.org/api/chapters?"));
+        assert!(redacted.contains("page=2"));
+        assert!(redacted.contains("access_token=REDACTED"));
+        assert!(redacted.contains("ApiKey=REDACTED"));
+        assert!(redacted.contains("sort=asc"));
+    }
+
+    #[test]
+    fn redact_url_fallback_scrubs_malformed_urls() {
+        let redacted = redact_url_for_log("https://user:pass@[::1:bad/path?token=leaked");
+        assert!(!redacted.contains("user"));
+        assert!(!redacted.contains("pass"));
+        assert!(!redacted.contains("leaked"));
+        assert_eq!(redacted, "https://[::1:bad/path?REDACTED");
     }
 }

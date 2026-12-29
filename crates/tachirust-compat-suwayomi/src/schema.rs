@@ -393,12 +393,13 @@ impl MutationRoot {
             .await
             .map_err(gql_err)?;
 
-        let mut chapters = Vec::with_capacity(cids.len());
-        for cid in cids {
-            if let Ok(ch) = engine.get_chapter(cid).await {
-                chapters.push(ChapterType::from(ch));
-            }
-        }
+        let chapters = engine
+            .get_chapters_by_ids(&cids)
+            .await
+            .map_err(gql_err)?
+            .into_iter()
+            .map(ChapterType::from)
+            .collect();
 
         Ok(UpdateChaptersPayload {
             client_mutation_id: input.client_mutation_id,

@@ -33,6 +33,7 @@ pub(crate) struct ServerSection {
     pub(crate) enable_embedded_ui: bool,
     pub(crate) enable_suwayomi_compat: bool,
     pub(crate) allowed_hosts: Vec<String>,
+    pub(crate) trusted_proxies: Vec<String>,
 }
 
 impl Default for ServerSection {
@@ -44,6 +45,7 @@ impl Default for ServerSection {
             enable_embedded_ui: true,
             enable_suwayomi_compat: true,
             allowed_hosts: Vec::new(),
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -302,7 +304,20 @@ where
         cfg.server.enable_suwayomi_compat = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes");
     }
     if let Some(v) = lookup("TACHIRUST_ALLOWED_HOSTS").filter(|v| !v.trim().is_empty()) {
-        cfg.server.allowed_hosts = v.split(',').map(|h| h.trim().to_owned()).collect();
+        cfg.server.allowed_hosts = v
+            .split(',')
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    if let Some(v) = lookup("TACHIRUST_TRUSTED_PROXIES") {
+        cfg.server.trusted_proxies = v
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
     }
     if let Some(v) = lookup("TACHIRUST_FLARESOLVERR_URL") {
         cfg.network.flaresolverr_url = (!v.trim().is_empty()).then_some(v);
@@ -357,6 +372,10 @@ mod tests {
                 "TACHIRUST_ALLOWED_HOSTS",
                 "manga.example.com, read.example.org".to_owned(),
             ),
+            (
+                "TACHIRUST_TRUSTED_PROXIES",
+                "127.0.0.1/32, ::1/128, 172.16.0.0/12".to_owned(),
+            ),
             ("TACHIRUST_MAX_DOWNLOADS_PER_SOURCE", "2".to_owned()),
             ("TACHIRUST_PROXY_URL", "socks5://127.0.0.1:1080".to_owned()),
         ]);
@@ -367,6 +386,10 @@ mod tests {
         assert_eq!(
             cfg.server.allowed_hosts,
             vec!["manga.example.com", "read.example.org"]
+        );
+        assert_eq!(
+            cfg.server.trusted_proxies,
+            vec!["127.0.0.1/32", "::1/128", "172.16.0.0/12"]
         );
         assert_eq!(
             cfg.network.proxy_url.as_deref(),

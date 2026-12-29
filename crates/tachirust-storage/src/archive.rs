@@ -117,59 +117,68 @@ impl ArchiveManager {
         let tmp_cbz = self.staging_dir.join(format!("job_{job_id}.cbz.tmp"));
 
         let size_bytes = tokio::task::spawn_blocking(move || -> DomainResult<u64> {
-            if let Some(parent) = final_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    DomainError::Storage(format!("failed to create CBZ parent dir: {e}"))
-                })?;
-            }
-
-            {
-                let tmp_file = File::create(&tmp_cbz).map_err(|e| {
-                    DomainError::Storage(format!("failed to create temp CBZ file: {e}"))
-                })?;
-                let mut zip = ZipWriter::new(tmp_file);
-
-                // Images are already compressed; Stored avoids CPU burn and generation loss.
-                let stored_opts =
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-                for (pos, page) in pages.iter().enumerate() {
-                    let bytes = std::fs::read(&page.path).map_err(|e| {
-                        DomainError::Storage(format!(
-                            "failed reading staged page {}: {e}",
-                            page.index
-                        ))
+            let result = (|| -> DomainResult<u64> {
+                if let Some(parent) = final_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        DomainError::Storage(format!("failed to create CBZ parent dir: {e}"))
                     })?;
-                    // Re-verify magic bytes right before sealing the archive.
-                    let _ = detect_image_mime(&bytes)?;
-                    let entry_name = format!("{:04}.{}", pos + 1, page.extension);
-                    zip.start_file(entry_name, stored_opts)
-                        .map_err(|e| DomainError::Storage(format!("ZIP start_file error: {e}")))?;
-                    zip.write_all(&bytes)
-                        .map_err(|e| DomainError::Storage(format!("ZIP write error: {e}")))?;
                 }
 
-                let deflated_opts =
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-                let xml = comic_info.to_xml();
-                zip.start_file("ComicInfo.xml", deflated_opts)
-                    .map_err(|e| DomainError::Storage(format!("ZIP ComicInfo error: {e}")))?;
-                zip.write_all(xml.as_bytes())
-                    .map_err(|e| DomainError::Storage(format!("ZIP ComicInfo write error: {e}")))?;
+                {
+                    let tmp_file = File::create(&tmp_cbz).map_err(|e| {
+                        DomainError::Storage(format!("failed to create temp CBZ file: {e}"))
+                    })?;
+                    let mut zip = ZipWriter::new(tmp_file);
 
-                let underlying = zip
-                    .finish()
-                    .map_err(|e| DomainError::Storage(format!("ZIP finish error: {e}")))?;
-                underlying
-                    .sync_all()
-                    .map_err(|e| DomainError::Storage(format!("CBZ fsync failed: {e}")))?;
+                    // Images are already compressed; Stored avoids CPU burn and generation loss.
+                    let stored_opts =
+                        SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                    for (pos, page) in pages.iter().enumerate() {
+                        let bytes = std::fs::read(&page.path).map_err(|e| {
+                            DomainError::Storage(format!(
+                                "failed reading staged page {}: {e}",
+                                page.index
+                            ))
+                        })?;
+                        // Re-verify magic bytes right before sealing the archive.
+                        let _ = detect_image_mime(&bytes)?;
+                        let entry_name = format!("{:04}.{}", pos + 1, page.extension);
+                        zip.start_file(entry_name, stored_opts).map_err(|e| {
+                            DomainError::Storage(format!("ZIP start_file error: {e}"))
+                        })?;
+                        zip.write_all(&bytes)
+                            .map_err(|e| DomainError::Storage(format!("ZIP write error: {e}")))?;
+                    }
+
+                    let deflated_opts = SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Deflated);
+                    let xml = comic_info.to_xml();
+                    zip.start_file("ComicInfo.xml", deflated_opts)
+                        .map_err(|e| DomainError::Storage(format!("ZIP ComicInfo error: {e}")))?;
+                    zip.write_all(xml.as_bytes()).map_err(|e| {
+                        DomainError::Storage(format!("ZIP ComicInfo write error: {e}"))
+                    })?;
+
+                    let underlying = zip
+                        .finish()
+                        .map_err(|e| DomainError::Storage(format!("ZIP finish error: {e}")))?;
+                    underlying
+                        .sync_all()
+                        .map_err(|e| DomainError::Storage(format!("CBZ fsync failed: {e}")))?;
+                }
+
+                std::fs::rename(&tmp_cbz, &final_path)
+                    .map_err(|e| DomainError::Storage(format!("atomic CBZ rename failed: {e}")))?;
+
+                let meta = std::fs::metadata(&final_path)
+                    .map_err(|e| DomainError::Storage(format!("CBZ stat failed: {e}")))?;
+                Ok(meta.len())
+            })();
+
+            if result.is_err() {
+                let _ = std::fs::remove_file(&tmp_cbz);
             }
-
-            std::fs::rename(&tmp_cbz, &final_path)
-                .map_err(|e| DomainError::Storage(format!("atomic CBZ rename failed: {e}")))?;
-
-            let meta = std::fs::metadata(&final_path)
-                .map_err(|e| DomainError::Storage(format!("CBZ stat failed: {e}")))?;
-            Ok(meta.len())
+            result
         })
         .await
         .map_err(|e| DomainError::Internal(format!("CBZ blocking task panicked: {e}")))??;
@@ -179,12 +188,11 @@ impl ArchiveManager {
 
     pub async fn delete_download(&self, rel_path: &str) -> DomainResult<()> {
         let path = self.resolve_download_path(rel_path)?;
-        if path.exists() {
-            tokio::fs::remove_file(path)
-                .await
-                .map_err(|e| DomainError::Storage(format!("failed to delete CBZ: {e}")))?;
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(DomainError::Storage(format!("failed to delete CBZ: {e}"))),
         }
-        Ok(())
     }
 }
 
@@ -214,33 +222,26 @@ pub async fn read_cbz_comic_info(cbz_path: PathBuf) -> DomainResult<Option<Comic
         let mut archive = ZipArchive::new(file)
             .map_err(|e| DomainError::CorruptMedia(format!("invalid CBZ archive: {e}")))?;
 
-        let mut xml_entry_name = None;
         for i in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(i)
-                && let Ok(name) = entry.name()
-                && name
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|base| base.eq_ignore_ascii_case("ComicInfo.xml"))
-            {
-                xml_entry_name = Some(name.into_owned());
-                break;
+            if let Ok(entry) = archive.by_index(i) {
+                let is_comic_info = entry.name().is_ok_and(|name| {
+                    name.rsplit('/')
+                        .next()
+                        .is_some_and(|base| base.eq_ignore_ascii_case("ComicInfo.xml"))
+                });
+                if is_comic_info {
+                    let mut buf = String::new();
+                    entry
+                        .take(512 * 1024)
+                        .read_to_string(&mut buf)
+                        .map_err(|e| {
+                            DomainError::CorruptMedia(format!("ComicInfo UTF-8 error: {e}"))
+                        })?;
+                    return Ok(ComicInfo::parse_xml(&buf));
+                }
             }
         }
-
-        let Some(entry_name) = xml_entry_name else {
-            return Ok(None);
-        };
-
-        let entry = archive
-            .by_name(&entry_name)
-            .map_err(|e| DomainError::CorruptMedia(format!("ComicInfo read error: {e}")))?;
-        let mut buf = String::new();
-        entry
-            .take(512 * 1024)
-            .read_to_string(&mut buf)
-            .map_err(|e| DomainError::CorruptMedia(format!("ComicInfo UTF-8 error: {e}")))?;
-        Ok(ComicInfo::parse_xml(&buf))
+        Ok(None)
     })
     .await
     .map_err(|e| DomainError::Internal(format!("CBZ ComicInfo task failed: {e}")))?
@@ -540,5 +541,31 @@ mod tests {
             assert_eq!(payload.content_type, "image/png");
             assert_eq!(payload.bytes.as_ref(), &png_bytes);
         }
+
+        // Idempotent deletion: succeeds when present and when already removed.
+        assert!(mgr.delete_download(&rel).await.is_ok());
+        assert!(mgr.delete_download(&rel).await.is_ok());
+
+        // Failed CBZ packaging (corrupt/non-image page) must clean up `.staging/job_<id>.cbz.tmp`.
+        let bad_page = mgr.staging_dir().join("bad.html");
+        assert!(
+            tokio::fs::write(&bad_page, b"<html>error</html>")
+                .await
+                .is_ok()
+        );
+        let failed = mgr
+            .write_cbz_atomic(
+                404,
+                &rel,
+                ComicInfo::default(),
+                vec![StagedPage {
+                    index: 0,
+                    extension: "png".to_owned(),
+                    path: bad_page,
+                }],
+            )
+            .await;
+        assert!(failed.is_err());
+        assert!(!mgr.staging_dir().join("job_404.cbz.tmp").exists());
     }
 }

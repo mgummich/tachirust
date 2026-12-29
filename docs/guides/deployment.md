@@ -42,6 +42,8 @@ Because TachiRust serves Server-Sent Events (`/api/v1/events`) and optional Grap
 
 If you use a public host name without TachiRust's own `[auth]` credentials, list it in `server.allowed_hosts` (`TACHIRUST_ALLOWED_HOSTS`); other public names get `403`. The proxy must pass the original `Host` header, as below.
 
+When TachiRust `[auth]` is enabled behind a reverse proxy, add the proxy's loopback or container network CIDR to `server.trusted_proxies` (e.g. `TACHIRUST_TRUSTED_PROXIES="127.0.0.1/32,::1/128"`) so failed-login backoff buckets isolate real end-user IPs via right-to-left `X-Forwarded-For` verification rather than grouping all proxied traffic under the proxy IP.
+
 ### Caddy (`Caddyfile`)
 ```caddyfile
 manga.example.com {

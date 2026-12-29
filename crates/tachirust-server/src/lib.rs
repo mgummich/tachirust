@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use tachirust_api::{BasicAuthCredentials, build_router_with_extra};
+use tachirust_api::{BasicAuthCredentials, IpCidr, build_router_with_proxies};
 use tachirust_domain::{DomainError, DomainResult};
 use tachirust_engine::{AppEngine, BackupConfig, EngineConfig, UpdaterConfig};
 use tachirust_net::{HardenedHttpClient, NetworkConfig};
@@ -63,6 +63,13 @@ pub async fn run() -> DomainResult<()> {
             cfg.server.bind_addr
         ))
     })?;
+
+    let trusted_proxies: Vec<IpCidr> = cfg
+        .server
+        .trusted_proxies
+        .iter()
+        .map(|raw| IpCidr::parse(raw))
+        .collect::<DomainResult<Vec<_>>>()?;
 
     let basic_auth = match (
         cfg.auth.username.as_deref().filter(|s| !s.is_empty()),
@@ -136,12 +143,13 @@ pub async fn run() -> DomainResult<()> {
     .await?;
 
     let compat_routes = build_optional_compat_router(&engine, cfg.server.enable_suwayomi_compat);
-    let router = build_router_with_extra(
+    let router = build_router_with_proxies(
         Arc::clone(&engine),
         basic_auth,
         cfg.server.enable_embedded_ui,
         compat_routes,
         &cfg.server.allowed_hosts,
+        &trusted_proxies,
     );
     let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
         DomainError::Network(format!("failed binding TCP listener on {bind_addr}: {e}"))

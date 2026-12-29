@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -116,18 +116,207 @@ impl ClientBackoffTable {
     }
 }
 
-/// Extracts the TCP peer IP when `ConnectInfo<SocketAddr>` is attached; ignores spoofable forwarding headers.
+/// Canonical IPv4 or IPv6 CIDR block used to authenticate immediate reverse-proxy socket peers
+/// before trusting forwarded client address headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl IpCidr {
+    /// Parses a CIDR range (`"172.16.0.0/12"`, `"fc00::/7"`) or bare host IP (`"127.0.0.1"`, `"::1"`).
+    pub fn parse(raw: &str) -> DomainResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(DomainError::Validation(
+                "trusted proxy CIDR must not be empty".to_owned(),
+            ));
+        }
+
+        let (addr_part, prefix_part) = match trimmed.split_once('/') {
+            Some((a, p)) => (a.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let ip: IpAddr = addr_part.parse().map_err(|e| {
+            DomainError::Validation(format!("invalid trusted proxy IP/CIDR '{trimmed}': {e}"))
+        })?;
+
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix = match prefix_part {
+                    Some(p) => p.parse::<u8>().map_err(|_| {
+                        DomainError::Validation(format!(
+                            "invalid IPv4 prefix length in '{trimmed}'"
+                        ))
+                    })?,
+                    None => 32,
+                };
+                if prefix > 32 {
+                    return Err(DomainError::Validation(format!(
+                        "IPv4 CIDR prefix length {prefix} out of range (0..=32) in '{trimmed}'"
+                    )));
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                Ok(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix = match prefix_part {
+                    Some(p) => p.parse::<u8>().map_err(|_| {
+                        DomainError::Validation(format!(
+                            "invalid IPv6 prefix length in '{trimmed}'"
+                        ))
+                    })?,
+                    None => 128,
+                };
+                if prefix > 128 {
+                    return Err(DomainError::Validation(format!(
+                        "IPv6 CIDR prefix length {prefix} out of range (0..=128) in '{trimmed}'"
+                    )));
+                }
+                if let Some(mapped_v4) = v6.to_ipv4_mapped()
+                    && prefix >= 96
+                {
+                    let v4_prefix = prefix - 96;
+                    let mask = if v4_prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - v4_prefix)
+                    };
+                    return Ok(Self::V4 {
+                        network: u32::from(mapped_v4) & mask,
+                        mask,
+                    });
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                Ok(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn contains(&self, candidate: IpAddr) -> bool {
+        match (*self, candidate.to_canonical()) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            (Self::V6 { network, mask }, IpAddr::V4(v4)) => {
+                (u128::from(v4.to_ipv6_mapped()) & mask) == network
+            }
+            (Self::V4 { .. }, IpAddr::V6(_)) => false,
+        }
+    }
+}
+
+fn parse_forwarded_ip_token(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip.to_canonical());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((v6_str, port_part)) = rest.split_once(']')
+        && (port_part.is_empty()
+            || port_part
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok()))
+        && let Ok(v6) = v6_str.parse::<Ipv6Addr>()
+    {
+        return Some(IpAddr::V6(v6).to_canonical());
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(sa.ip().to_canonical());
+    }
+    None
+}
+
+/// Resolves the effective client IP from the TCP socket peer and, ONLY when the immediate TCP peer
+/// matches `trusted_proxies`, walks `X-Forwarded-For` right-to-left stripping trusted hops.
+#[must_use]
+pub(crate) fn resolve_client_ip(
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &[IpCidr],
+) -> Option<IpAddr> {
+    let peer = peer_ip?.to_canonical();
+    let is_trusted = |ip: IpAddr| trusted_proxies.iter().any(|cidr| cidr.contains(ip));
+    if trusted_proxies.is_empty() || !is_trusted(peer) {
+        return Some(peer);
+    }
+
+    let mut xff_tokens: Vec<&str> = Vec::new();
+    for val in headers.get_all("x-forwarded-for") {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(',') {
+                let t = part.trim();
+                if !t.is_empty() {
+                    xff_tokens.push(t);
+                }
+            }
+        }
+    }
+
+    if !xff_tokens.is_empty() {
+        let mut last_verified = peer;
+        for token in xff_tokens.into_iter().rev() {
+            let Some(hop_ip) = parse_forwarded_ip_token(token) else {
+                // Stop on malformed entry rather than trusting unverified entries to the left.
+                return Some(last_verified);
+            };
+            if !is_trusted(hop_ip) {
+                return Some(hop_ip);
+            }
+            last_verified = hop_ip;
+        }
+        return Some(last_verified);
+    }
+
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_forwarded_ip_token)
+    {
+        return Some(real_ip);
+    }
+
+    Some(peer)
+}
+
+/// Extracts the effective client IP (`ConnectInfo<SocketAddr>`, plus right-to-left `X-Forwarded-For`
+/// strictly when the immediate socket peer is in `ApiState::trusted_proxies`).
 pub(crate) struct ClientIp(pub Option<IpAddr>);
 
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+impl FromRequestParts<ApiState> for ClientIp {
     type Rejection = Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let ip = parts
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ApiState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer_ip = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ci| ci.0.ip());
-        Ok(Self(ip))
+        Ok(Self(resolve_client_ip(
+            peer_ip,
+            &parts.headers,
+            &state.trusted_proxies,
+        )))
     }
 }
 
@@ -472,12 +661,13 @@ pub(crate) async fn require_basic_auth(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
+    let client_ip = resolve_client_ip(peer_ip, req.headers(), &state.trusted_proxies);
     let header_ok = match req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        Some(hdr) => expected.verify_header_for_client(hdr, peer_ip).await,
+        Some(hdr) => expected.verify_header_for_client(hdr, client_ip).await,
         None => false,
     };
 
@@ -524,4 +714,110 @@ fn verify_argon2_phc(phc_str: &str, password: &str) -> bool {
     Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_cidr_parses_v4_v6_bare_hosts_and_dual_stack_mapped_peers() -> DomainResult<()> {
+        let lo_v4 = IpCidr::parse("127.0.0.1")?;
+        let docker_v4 = IpCidr::parse("172.16.0.0/12")?;
+        let ula_v6 = IpCidr::parse("fc00::/7")?;
+        let mapped_v6 = IpCidr::parse("::ffff:10.0.0.0/104")?;
+
+        let Ok(ip_lo) = "127.0.0.1".parse() else {
+            return Ok(());
+        };
+        let Ok(ip_lo_mapped) = "::ffff:127.0.0.1".parse() else {
+            return Ok(());
+        };
+        let Ok(ip_docker) = "172.18.0.5".parse() else {
+            return Ok(());
+        };
+        let Ok(ip_public) = "198.51.100.42".parse() else {
+            return Ok(());
+        };
+        let Ok(ip_ula) = "fd12:3456::1".parse() else {
+            return Ok(());
+        };
+        let Ok(ip_ten) = "10.42.1.9".parse() else {
+            return Ok(());
+        };
+
+        assert!(lo_v4.contains(ip_lo));
+        assert!(lo_v4.contains(ip_lo_mapped));
+        assert!(docker_v4.contains(ip_docker));
+        assert!(!docker_v4.contains(ip_public));
+        assert!(ula_v6.contains(ip_ula));
+        assert!(!ula_v6.contains(ip_lo));
+        assert!(mapped_v6.contains(ip_ten));
+
+        assert!(IpCidr::parse("").is_err());
+        assert!(IpCidr::parse("127.0.0.1/33").is_err());
+        assert!(IpCidr::parse("2001:db8::/129").is_err());
+        assert!(IpCidr::parse("not-an-ip/24").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_client_ip_walks_xff_right_to_left_only_for_trusted_peers() -> DomainResult<()> {
+        let trusted = [
+            IpCidr::parse("127.0.0.1/32")?,
+            IpCidr::parse("172.16.0.0/12")?,
+        ];
+        let Ok(proxy_lo) = "127.0.0.1".parse() else {
+            return Ok(());
+        };
+        let Ok(untrusted_peer) = "198.51.100.10".parse() else {
+            return Ok(());
+        };
+        let Ok(real_client) = "203.0.113.7".parse() else {
+            return Ok(());
+        };
+
+        // 1. Untrusted peer: X-Forwarded-For is completely ignored.
+        let mut spoof_headers = HeaderMap::new();
+        spoof_headers.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        assert_eq!(
+            resolve_client_ip(Some(untrusted_peer), &spoof_headers, &trusted),
+            Some(untrusted_peer)
+        );
+
+        // 2. Trusted peer + multi-hop chain with client-prepended spoofed entry (`1.1.1.1`):
+        //    `1.1.1.1` (spoofed) -> `203.0.113.7` (real client) -> `172.18.0.2` (edge proxy) -> `127.0.0.1`
+        let mut chain_headers = HeaderMap::new();
+        chain_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.1.1.1, 203.0.113.7, 172.18.0.2"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(proxy_lo), &chain_headers, &trusted),
+            Some(real_client)
+        );
+
+        // 3. Malformed rightmost entry stops leftward traversal safely at the last verified hop.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.7, garbage-token"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(proxy_lo), &bad_headers, &trusted),
+            Some(proxy_lo)
+        );
+
+        // 4. Single-hop `X-Real-IP` fallback when `X-Forwarded-For` is absent.
+        let mut real_ip_headers = HeaderMap::new();
+        real_ip_headers.insert(
+            "x-real-ip",
+            HeaderValue::from_static("[::ffff:203.0.113.7]:443"),
+        );
+        assert_eq!(
+            resolve_client_ip(Some(proxy_lo), &real_ip_headers, &trusted),
+            Some(real_client)
+        );
+        Ok(())
+    }
 }
