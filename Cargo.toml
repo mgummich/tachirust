@@ -33,15 +33,15 @@ dbg_macro = "warn"
 todo = "warn"
 
 [workspace.dependencies]
-tachirust-domain = { path = "crates/tachirust-domain" }
-tachirust-net = { path = "crates/tachirust-net" }
-tachirust-storage = { path = "crates/tachirust-storage" }
-tachirust-sources = { path = "crates/tachirust-sources" }
-tachirust-backup = { path = "crates/tachirust-backup" }
-tachirust-trackers = { path = "crates/tachirust-trackers" }
-tachirust-engine = { path = "crates/tachirust-engine" }
-tachirust-api = { path = "crates/tachirust-api", default-features = false }
-tachirust-compat-suwayomi = { path = "crates/tachirust-compat-suwayomi" }
+tachirust-domain = { version = "0.1.0", path = "crates/tachirust-domain" }
+tachirust-net = { version = "0.1.0", path = "crates/tachirust-net" }
+tachirust-storage = { version = "0.1.0", path = "crates/tachirust-storage" }
+tachirust-sources = { version = "0.1.0", path = "crates/tachirust-sources" }
+tachirust-backup = { version = "0.1.0", path = "crates/tachirust-backup" }
+tachirust-trackers = { version = "0.1.0", path = "crates/tachirust-trackers" }
+tachirust-engine = { version = "0.1.0", path = "crates/tachirust-engine" }
+tachirust-api = { version = "0.1.0", path = "crates/tachirust-api", default-features = false }
+tachirust-compat-suwayomi = { version = "0.1.0", path = "crates/tachirust-compat-suwayomi" }
 
 argon2 = "0.6"
 async-graphql = "7.2"
