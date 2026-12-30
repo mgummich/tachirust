@@ -21,7 +21,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: extractions/setup-just@v3
+      - uses: extractions/setup-just@v4
       - uses: Swatinem/rust-cache@v2
       - name: Full format, clippy, and test gate (workspace + plugin SDK)
         run: just check
