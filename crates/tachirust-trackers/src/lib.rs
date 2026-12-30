@@ -720,6 +720,34 @@ mod tests {
     use tachirust_net::NetworkConfig;
     use tempfile::tempdir;
 
+    #[tokio::test]
+    async fn waiting_for_a_token_refresh_uses_its_result() -> DomainResult<()> {
+        let dir = tempdir().map_err(|e| DomainError::Internal(e.to_string()))?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        let login = |access_token, expires_at| UpsertTrackerToken {
+            tracker_id: "anilist",
+            username: None,
+            access_token,
+            refresh_token: Some("used-once"),
+            expires_at: Some(expires_at),
+            client_id: Some("id"),
+            client_secret: None,
+        };
+        db.upsert_tracker_oauth_tokens(&login("expired", 1)).await?;
+
+        let hub = TrackerHub::from_custom(Vec::new());
+        let refreshing = hub.refresh_lock.lock().await;
+        let mut waiting = std::pin::pin!(hub.resolve_valid_token(&db, "anilist"));
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut waiting).await;
+        assert!(early.is_err(), "must wait for the running refresh");
+
+        db.upsert_tracker_oauth_tokens(&login("fresh", unix_now_secs() + 3600))
+            .await?;
+        drop(refreshing);
+        assert_eq!(waiting.await?, "fresh");
+        Ok(())
+    }
+
     struct MockFlakyTracker {
         fail_next: AtomicBool,
         pushed_chapter: AtomicU32,

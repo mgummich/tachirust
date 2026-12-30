@@ -39,6 +39,7 @@ tower-http.workspace = true
 async-trait.workspace = true
 http-body-util.workspace = true
 image.workspace = true
+sqlx.workspace = true
 tachirust-net.workspace = true
 tachirust-sources.workspace = true
 tachirust-storage.workspace = true

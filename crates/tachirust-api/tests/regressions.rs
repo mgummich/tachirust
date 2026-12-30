@@ -33,6 +33,7 @@ const PAGES: u32 = 20;
 /// Remote source with slow answers that counts its upstream calls.
 struct SlowSource {
     desc: SourceDescriptor,
+    details_calls: AtomicUsize,
     page_list_calls: AtomicUsize,
     image_calls: AtomicUsize,
 }
@@ -49,6 +50,7 @@ impl MangaSource for SlowSource {
         Err(DomainError::Validation("unused".to_owned()))
     }
     async fn fetch_manga_details(&self, key: &str) -> DomainResult<MangaDetails> {
+        self.details_calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(20)).await;
         Ok(MangaDetails {
             source_key: key.to_owned(),
@@ -118,6 +120,7 @@ impl Fixture {
                 content_rating: ContentRating::Safe,
                 supports_latest: false,
             },
+            details_calls: AtomicUsize::new(0),
             page_list_calls: AtomicUsize::new(0),
             image_calls: AtomicUsize::new(0),
         });
@@ -1125,6 +1128,7 @@ async fn on_demand_cbz_export_and_maintenance_verify_repair_and_gc() -> TestResu
             content_rating: ContentRating::Safe,
             supports_latest: false,
         },
+        details_calls: AtomicUsize::new(0),
         page_list_calls: AtomicUsize::new(0),
         image_calls: AtomicUsize::new(0),
     });
@@ -1261,6 +1265,68 @@ async fn on_demand_cbz_export_and_maintenance_verify_repair_and_gc() -> TestResu
     assert!(fresh_file.exists());
 
     engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn updater_skips_a_manga_whose_chapter_list_cannot_be_read() -> TestResult {
+    use sqlx::Connection;
+
+    let fx = Fixture::new(EngineConfig::default()).await?;
+    fx.import("Unreadable Saga").await?;
+    let calls_before = fx.source.details_calls.load(Ordering::SeqCst);
+
+    // Mangas stay readable, their chapters do not.
+    let db_file = DataPaths::initialize(fx._dir.path()).await?.db_file;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(db_file);
+    let mut conn = sqlx::SqliteConnection::connect_with(&options).await?;
+    sqlx::query("ALTER TABLE chapters RENAME TO chapters_away")
+        .execute(&mut conn)
+        .await?;
+
+    let update = fx.engine.run_library_update(None).await?;
+    assert_eq!((update.total, update.completed), (1, 1));
+    assert_eq!(update.new_chapters_found, 0);
+    // Refreshing without the old list would report every chapter as new.
+    assert_eq!(fx.source.details_calls.load(Ordering::SeqCst), calls_before);
+
+    fx.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_broken_plugin_repo_does_not_hide_the_others() -> TestResult {
+    let good = r#"{"sources":[{"id":"en.demo","name":"Demo","file":"demo.aix"}]}"#;
+    let repos = Router::new()
+        .route(
+            "/a.json",
+            axum::routing::get(|| async { "<html>oops</html>" }),
+        )
+        .route("/b.json", axum::routing::get(move || async move { good }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, repos).await });
+
+    let dir = tempfile::tempdir()?;
+    let paths = DataPaths::initialize(dir.path()).await?;
+    let http = HardenedHttpClient::new(NetworkConfig {
+        allow_private_ips: true,
+        ..NetworkConfig::default()
+    })?;
+    let engine =
+        AppEngine::start(paths, EngineConfig::default(), SourceRegistry::new(), http).await?;
+    for file in ["a.json", "b.json"] {
+        engine
+            .add_plugin_repo(&format!("{base}/{file}"), file)
+            .await?;
+    }
+
+    let catalog = engine.fetch_plugin_catalog().await?;
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].name, "Demo");
+
+    engine.shutdown().await;
+    server.abort();
     Ok(())
 }
 
