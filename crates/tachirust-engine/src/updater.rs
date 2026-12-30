@@ -142,18 +142,16 @@ impl AppEngine {
             if self.is_shutting_down() {
                 break;
             }
-            let prev_ids: HashSet<ChapterId> = self
-                .db
-                .list_chapters(manga.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|c| c.id)
-                .collect();
+            // Without the old list every chapter would look new and be downloaded.
+            let refreshed = match self.db.list_chapters(manga.id).await {
+                Ok(before) => self.refresh_manga(manga.id).await.map(|_| before),
+                Err(err) => Err(err),
+            };
 
             let mut manga_new = 0_usize;
-            match self.refresh_manga(manga.id).await {
-                Ok(_) => {
+            match refreshed {
+                Ok(before) => {
+                    let prev_ids: HashSet<ChapterId> = before.into_iter().map(|c| c.id).collect();
                     if let Ok(after) = self.db.list_chapters(manga.id).await {
                         let new_chapters: Vec<_> = after
                             .into_iter()

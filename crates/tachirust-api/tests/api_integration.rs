@@ -17,11 +17,15 @@ use tachirust_storage::DataPaths;
 async fn end_to_end_rest_opds_pse_basic_auth_and_atomic_cbz_download() {
     let tmp = tempfile::tempdir();
     assert!(tmp.is_ok());
-    let Ok(dir) = tmp else { return };
+    let Ok(dir) = tmp else {
+        panic!("test setup failed: dir")
+    };
 
     let paths_res = DataPaths::initialize(dir.path()).await;
     assert!(paths_res.is_ok());
-    let Ok(paths) = paths_res else { return };
+    let Ok(paths) = paths_res else {
+        panic!("test setup failed: paths")
+    };
 
     // Populate a local manga series with 2 PNG pages
     let series_dir = paths.local_dir.join("Clean Room Saga");
@@ -45,11 +49,15 @@ async fn end_to_end_rest_opds_pse_basic_auth_and_atomic_cbz_download() {
 
     let http_res = HardenedHttpClient::new(NetworkConfig::default());
     assert!(http_res.is_ok());
-    let Ok(http) = http_res else { return };
+    let Ok(http) = http_res else {
+        panic!("test setup failed: http")
+    };
 
     let engine_res = AppEngine::start(paths, EngineConfig::default(), registry, http).await;
     assert!(engine_res.is_ok());
-    let Ok(engine) = engine_res else { return };
+    let Ok(engine) = engine_res else {
+        panic!("test setup failed: engine")
+    };
 
     let creds = BasicAuthCredentials::new("reader", "topsecret");
     let app = build_router(Arc::clone(&engine), Some(creds));
@@ -77,7 +85,9 @@ async fn end_to_end_rest_opds_pse_basic_auth_and_atomic_cbz_download() {
             r#"{"source_key":"Clean Room Saga","add_to_library":true}"#,
         ));
     assert!(import_req.is_ok());
-    let Ok(import_req) = import_req else { return };
+    let Ok(import_req) = import_req else {
+        panic!("test setup failed: import_req")
+    };
     let Ok(import_resp) = app.clone().oneshot(import_req).await;
     assert_eq!(import_resp.status(), StatusCode::CREATED);
 
@@ -95,7 +105,9 @@ async fn end_to_end_rest_opds_pse_basic_auth_and_atomic_cbz_download() {
     // 3. Query chapters & verify OPDS-PSE acquisition feed + streaming auto-progress
     let ch_list = engine.list_chapters(manga_id.into()).await;
     assert!(ch_list.is_ok());
-    let Ok(chapters) = ch_list else { return };
+    let Ok(chapters) = ch_list else {
+        panic!("test setup failed: chapters")
+    };
     assert_eq!(chapters.len(), 1);
     let chapter_id = chapters[0].id;
 
@@ -199,17 +211,19 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
 
     let tmp = tempfile::tempdir();
     assert!(tmp.is_ok());
-    let Ok(dir) = tmp else { return };
+    let Ok(dir) = tmp else {
+        panic!("test setup failed: dir")
+    };
 
     let Ok(paths) = DataPaths::initialize(dir.path()).await else {
-        return;
+        panic!("test setup failed: paths")
     };
     let registry = SourceRegistry::new();
     if let Ok(local_src) = LocalSource::new(paths.local_dir.clone()) {
         assert!(registry.register(Arc::new(local_src)).is_ok());
     }
     let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
-        return;
+        panic!("test setup failed: http")
     };
     let Ok(engine) = AppEngine::start(
         paths.clone(),
@@ -219,7 +233,7 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
     )
     .await
     else {
-        return;
+        panic!("test setup failed: engine")
     };
     let app = build_router(Arc::clone(&engine), None);
 
@@ -239,7 +253,7 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
     )
     "#;
     let Ok(wasm_bytes) = wat::parse_str(wat_src) else {
-        return;
+        panic!("test setup failed: wasm_bytes")
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(&wasm_bytes);
     let actual_sha = hex::encode(Sha256::digest(&wasm_bytes));
@@ -330,7 +344,7 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
     let registry2 = SourceRegistry::new();
     let Ok(engine2) = AppEngine::start(paths, EngineConfig::default(), registry2, http).await
     else {
-        return;
+        panic!("test setup failed: engine2")
     };
     let slugs: Vec<String> = engine2
         .list_sources()
@@ -390,9 +404,11 @@ async fn phase2_hot_install_wasm_and_declarative_plugins_settings_and_persistenc
 
 #[tokio::test]
 async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_webp_transcode() {
-    let Ok(dir) = tempfile::tempdir() else { return };
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("test setup failed: dir")
+    };
     let Ok(paths) = DataPaths::initialize(dir.path()).await else {
-        return;
+        panic!("test setup failed: paths")
     };
 
     // Write a valid 120x120 RGB PNG using `image` crate so transcoding & resizing can decode it
@@ -426,10 +442,10 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
         assert!(registry.register(Arc::new(local_src)).is_ok());
     }
     let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
-        return;
+        panic!("test setup failed: http")
     };
     let Ok(engine) = AppEngine::start(paths, EngineConfig::default(), registry, http).await else {
-        return;
+        panic!("test setup failed: engine")
     };
 
     let creds = BasicAuthCredentials::new("admin", "strong-phase4-pass");
@@ -469,7 +485,7 @@ async fn phase4_argon2_session_auth_tachibk_backup_restore_updater_trackers_and_
             r#"{"username":"admin","password":"strong-phase4-pass"}"#,
         ))
     else {
-        return;
+        panic!("test setup failed: login_req")
     };
     let Ok(login_resp) = app.clone().oneshot(login_req).await;
     assert_eq!(login_resp.status(), StatusCode::OK);

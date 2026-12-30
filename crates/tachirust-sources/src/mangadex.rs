@@ -402,13 +402,7 @@ impl MangaSource for MangaDexSource {
 
         // 20 full pages reach 10,000 entries, the highest offset the MangaDex API accepts.
         for _ in 0..20 {
-            let url = format!(
-                "{API_BASE}/manga/{manga_key}/feed?limit={page_limit}&offset={offset}\
-                 &translatedLanguage[]={}&includes[]=scanlation_group\
-                 &contentRating[]=safe&contentRating[]=suggestive\
-                 &order[volume]=asc&order[chapter]=asc",
-                self.lang
-            );
+            let url = chapter_feed_url(manga_key, &self.lang, page_limit, offset);
             let feed: MdCollection<MdChapterData> =
                 self.http.get_json(&url, &BTreeMap::new()).await?;
 
@@ -495,6 +489,18 @@ impl MangaSource for MangaDexSource {
             .get_verified_image(&req.locator, &req.headers)
             .await
     }
+}
+
+/// Asks for every rating: the user already picked this manga, and MangaDex silently leaves out
+/// the chapters of ratings that are not listed.
+fn chapter_feed_url(manga_key: &str, lang: &str, limit: u32, offset: u32) -> String {
+    format!(
+        "{API_BASE}/manga/{manga_key}/feed?limit={limit}&offset={offset}\
+         &translatedLanguage[]={lang}&includes[]=scanlation_group\
+         &contentRating[]=safe&contentRating[]=suggestive\
+         &contentRating[]=erotica&contentRating[]=pornographic\
+         &order[volume]=asc&order[chapter]=asc"
+    )
 }
 
 fn validate_md_id(id: &str) -> DomainResult<()> {
@@ -632,4 +638,17 @@ struct MdAtHomeChapter {
     data: Vec<String>,
     #[serde(rename = "dataSaver", default)]
     data_saver: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chapter_feed_asks_for_every_content_rating() {
+        let url = chapter_feed_url("abc", "en", 500, 0);
+        for rating in ["safe", "suggestive", "erotica", "pornographic"] {
+            assert!(url.contains(&format!("&contentRating[]={rating}&")));
+        }
+    }
 }

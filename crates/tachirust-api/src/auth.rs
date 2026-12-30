@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 use tachirust_domain::{DomainError, DomainResult, unix_timestamp_secs_u64 as unix_now_secs};
 use tachirust_engine::AppEngine;
@@ -430,7 +431,7 @@ pub struct BasicAuthCredentials {
     verifier: SecretVerifier,
     sessions: RwLock<HashMap<[u8; 32], u64>>,
     /// Caps concurrent Argon2id hash computations globally without holding permits during backoff sleep.
-    argon2_compute: Semaphore,
+    argon2_compute: Arc<Semaphore>,
     /// Per-client IP / IPv6 `/64` failed-login serialization buckets (bounded LRU).
     client_backoffs: Mutex<ClientBackoffTable>,
 }
@@ -467,7 +468,7 @@ impl BasicAuthCredentials {
             cred_fingerprint_hex,
             verifier,
             sessions: RwLock::new(HashMap::new()),
-            argon2_compute: Semaphore::new(ARGON2_CONCURRENCY),
+            argon2_compute: Arc::new(Semaphore::new(ARGON2_CONCURRENCY)),
             client_backoffs: Mutex::new(ClientBackoffTable::new()),
         }
     }
@@ -563,16 +564,20 @@ impl BasicAuthCredentials {
         }
     }
 
-    pub async fn revoke_token_persisted(&self, engine: &AppEngine, token: &str) {
+    pub async fn revoke_token_persisted(
+        &self,
+        engine: &AppEngine,
+        token: &str,
+    ) -> DomainResult<()> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
-            return;
+            return Ok(());
         }
         let token_hash: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
         if let Ok(mut guard) = self.sessions.write() {
             guard.remove(&token_hash);
         }
-        let _ = engine.revoke_auth_session(&hex::encode(token_hash)).await;
+        engine.revoke_auth_session(&hex::encode(token_hash)).await
     }
 
     /// Revokes every active Bearer and session-cookie token across memory and SQLite `auth_sessions`.
@@ -729,14 +734,8 @@ impl BasicAuthCredentials {
 
         match &self.verifier {
             SecretVerifier::PlainAndArgon { pass_sha256, .. } => {
-                let bucket = self.client_bucket_lock(client_ip);
-                let _client_guard = bucket.lock().await;
-                let p_hash: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
-                let ok = user_ok & bool::from(pass_sha256.ct_eq(&p_hash));
-                if !ok {
-                    tokio::time::sleep(FAILED_LOGIN_DELAY).await;
-                }
-                ok
+                self.verify_sha256(user_ok, pass_sha256, pass, client_ip)
+                    .await
             }
             SecretVerifier::PhcOnly {
                 argon_phc,
@@ -783,16 +782,23 @@ impl BasicAuthCredentials {
                     .await
             }
             SecretVerifier::PlainAndArgon { pass_sha256, .. } => {
-                let bucket = self.client_bucket_lock(client_ip);
-                let _client_guard = bucket.lock().await;
-                let p_hash: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
-                let ok = user_ok & bool::from(pass_sha256.ct_eq(&p_hash));
-                if !ok {
-                    tokio::time::sleep(FAILED_LOGIN_DELAY).await;
-                }
-                ok
+                self.verify_sha256(user_ok, pass_sha256, pass, client_ip)
+                    .await
             }
         }
+    }
+
+    async fn verify_sha256(
+        &self,
+        user_ok: bool,
+        pass_sha256: &[u8; 32],
+        pass: &str,
+        client_ip: Option<IpAddr>,
+    ) -> bool {
+        let client_guard = self.client_bucket_lock(client_ip).lock_owned().await;
+        let p_hash: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
+        let ok = user_ok & bool::from(pass_sha256.ct_eq(&p_hash));
+        finish_login_check(client_guard, std::future::ready(ok)).await
     }
 
     /// Runs Argon2 off async worker threads under a global compute cap while holding only the caller's client bucket during failed-login delay.
@@ -803,20 +809,22 @@ impl BasicAuthCredentials {
         pass: &str,
         client_ip: Option<IpAddr>,
     ) -> bool {
-        let bucket = self.client_bucket_lock(client_ip);
-        let _client_guard = bucket.lock().await;
-        let pass_ok = {
-            let _compute_permit = self.argon2_compute.acquire().await;
-            let (phc, pass) = (phc.to_owned(), pass.to_owned());
-            tokio::task::spawn_blocking(move || verify_argon2_phc(&phc, &pass))
-                .await
-                .unwrap_or(false)
+        let client_guard = self.client_bucket_lock(client_ip).lock_owned().await;
+        let Ok(compute_permit) = Arc::clone(&self.argon2_compute).acquire_owned().await else {
+            return false;
         };
-        let ok = user_ok & pass_ok;
-        if !ok {
-            tokio::time::sleep(FAILED_LOGIN_DELAY).await;
-        }
-        ok
+        let (phc, pass) = (phc.to_owned(), pass.to_owned());
+        finish_login_check(client_guard, async move {
+            let pass_ok = tokio::task::spawn_blocking(move || {
+                // Held by the hash itself: a started blocking task cannot be cancelled.
+                let _compute_permit = compute_permit;
+                verify_argon2_phc(&phc, &pass)
+            })
+            .await
+            .unwrap_or(false);
+            user_ok & pass_ok
+        })
+        .await
     }
 
     fn client_bucket_lock(&self, client_ip: Option<IpAddr>) -> Arc<AsyncMutex<()>> {
@@ -826,6 +834,24 @@ impl BasicAuthCredentials {
             Err(poisoned) => poisoned.into_inner().lock_for(bucket),
         }
     }
+}
+
+/// Runs `check` plus the failed-login delay in its own task, so a client that hangs up early
+/// neither skips the delay nor frees its slot for the next guess.
+async fn finish_login_check(
+    client_guard: OwnedMutexGuard<()>,
+    check: impl Future<Output = bool> + Send + 'static,
+) -> bool {
+    tokio::spawn(async move {
+        let _client_guard = client_guard;
+        let ok = check.await;
+        if !ok {
+            tokio::time::sleep(FAILED_LOGIN_DELAY).await;
+        }
+        ok
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Rejects requests that another website makes the user's browser send.
@@ -1010,6 +1036,30 @@ fn verify_argon2_phc(phc_str: &str, password: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn hanging_up_on_a_wrong_login_keeps_its_slots_until_the_check_is_done() {
+        let creds = BasicAuthCredentials::new("reader", "right");
+        let login = creds.login_and_issue_token("reader", "wrong");
+        let gave_up = tokio::time::timeout(Duration::from_millis(1), login).await;
+        assert!(gave_up.is_err());
+        assert_eq!(
+            creds.argon2_compute.available_permits(),
+            ARGON2_CONCURRENCY - 1
+        );
+        assert!(creds.client_bucket_lock(None).try_lock().is_err());
+
+        let basic = base64::engine::general_purpose::STANDARD.encode("reader:wrong");
+        let creds = BasicAuthCredentials::new("reader", "right");
+        let header = format!("Basic {basic}");
+        let check = creds.verify_header_for_client(&header, None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), check)
+                .await
+                .is_err()
+        );
+        assert!(creds.client_bucket_lock(None).try_lock().is_err());
+    }
+
     #[test]
     fn ip_cidr_parses_v4_v6_bare_hosts_and_dual_stack_mapped_peers() -> DomainResult<()> {
         let lo_v4 = IpCidr::parse("127.0.0.1")?;
@@ -1018,22 +1068,22 @@ mod tests {
         let mapped_v6 = IpCidr::parse("::ffff:10.0.0.0/104")?;
 
         let Ok(ip_lo) = "127.0.0.1".parse() else {
-            return Ok(());
+            panic!("test setup failed: ip_lo")
         };
         let Ok(ip_lo_mapped) = "::ffff:127.0.0.1".parse() else {
-            return Ok(());
+            panic!("test setup failed: ip_lo_mapped")
         };
         let Ok(ip_docker) = "172.18.0.5".parse() else {
-            return Ok(());
+            panic!("test setup failed: ip_docker")
         };
         let Ok(ip_public) = "198.51.100.42".parse() else {
-            return Ok(());
+            panic!("test setup failed: ip_public")
         };
         let Ok(ip_ula) = "fd12:3456::1".parse() else {
-            return Ok(());
+            panic!("test setup failed: ip_ula")
         };
         let Ok(ip_ten) = "10.42.1.9".parse() else {
-            return Ok(());
+            panic!("test setup failed: ip_ten")
         };
 
         assert!(lo_v4.contains(ip_lo));
@@ -1058,13 +1108,13 @@ mod tests {
             IpCidr::parse("172.16.0.0/12")?,
         ];
         let Ok(proxy_lo) = "127.0.0.1".parse() else {
-            return Ok(());
+            panic!("test setup failed: proxy_lo")
         };
         let Ok(untrusted_peer) = "198.51.100.10".parse() else {
-            return Ok(());
+            panic!("test setup failed: untrusted_peer")
         };
         let Ok(real_client) = "203.0.113.7".parse() else {
-            return Ok(());
+            panic!("test setup failed: real_client")
         };
 
         // 1. Untrusted peer: X-Forwarded-For is completely ignored.
@@ -1115,10 +1165,10 @@ mod tests {
     fn request_is_https_detects_tls_origin_and_trusted_proxy_proto_only() -> DomainResult<()> {
         let trusted = [IpCidr::parse("127.0.0.1/32")?];
         let Ok(proxy_lo) = "127.0.0.1".parse() else {
-            return Ok(());
+            panic!("test setup failed: proxy_lo")
         };
         let Ok(lan_peer) = "192.168.1.50".parse() else {
-            return Ok(());
+            panic!("test setup failed: lan_peer")
         };
 
         // Plain HTTP on LAN (even with spoofed X-Forwarded-Proto from untrusted peer) stays non-Secure.

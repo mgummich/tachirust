@@ -126,19 +126,19 @@ pub(super) async fn auth_logout(
     State(state): State<ApiState>,
     IsHttpsRequest(is_https): IsHttpsRequest,
     headers: HeaderMap,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Some(ref creds) = state.auth {
         if let Some(bearer) = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer "))
         {
-            creds.revoke_token_persisted(&state.engine, bearer).await;
+            creds.revoke_token_persisted(&state.engine, bearer).await?;
         }
         if let Some(cookie_tok) = extract_session_cookie(&headers) {
             creds
                 .revoke_token_persisted(&state.engine, cookie_tok)
-                .await;
+                .await?;
         }
     }
 
@@ -147,7 +147,7 @@ pub(super) async fn auth_logout(
     if let Ok(hv) = HeaderValue::from_str(&clear) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
-    resp
+    Ok(resp)
 }
 
 pub(super) async fn auth_logout_all(

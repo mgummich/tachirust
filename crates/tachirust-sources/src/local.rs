@@ -614,7 +614,9 @@ mod tests {
     async fn local_source_indexes_series_folders_and_blocks_traversal() {
         let tmp = tempfile::tempdir();
         assert!(tmp.is_ok());
-        let Ok(dir) = tmp else { return };
+        let Ok(dir) = tmp else {
+            panic!("test setup failed: dir")
+        };
 
         let series_dir = dir.path().join("Rust Chronicles");
         let ch1_dir = series_dir.join("Chapter 01");
@@ -647,7 +649,9 @@ mod tests {
 
         let src_res = LocalSource::new(dir.path().to_path_buf());
         assert!(src_res.is_ok());
-        let Ok(src) = src_res else { return };
+        let Ok(src) = src_res else {
+            panic!("test setup failed: src")
+        };
 
         // Must reject directory traversal
         assert!(src.fetch_manga_details("../outside").await.is_err());

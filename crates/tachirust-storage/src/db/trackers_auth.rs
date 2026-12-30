@@ -30,6 +30,7 @@ impl SqliteStorage {
         .await
     }
 
+    /// Replaces the whole login: refresh data of an older login does not fit a new access token.
     pub async fn upsert_tracker_oauth_tokens(
         &self,
         params: &UpsertTrackerToken<'_>,
@@ -49,10 +50,10 @@ impl SqliteStorage {
              ON CONFLICT(tracker_id) DO UPDATE SET
                 username = COALESCE(excluded.username, tracker_accounts.username),
                 access_token = excluded.access_token,
-                refresh_token = COALESCE(excluded.refresh_token, tracker_accounts.refresh_token),
-                expires_at = COALESCE(excluded.expires_at, tracker_accounts.expires_at),
-                client_id = COALESCE(excluded.client_id, tracker_accounts.client_id),
-                client_secret = COALESCE(excluded.client_secret, tracker_accounts.client_secret),
+                refresh_token = excluded.refresh_token,
+                expires_at = excluded.expires_at,
+                client_id = excluded.client_id,
+                client_secret = excluded.client_secret,
                 updated_at = excluded.updated_at",
         )
         .bind(params.tracker_id)
@@ -333,6 +334,9 @@ impl SqliteStorage {
     // -------------------------------------------------------------------------
 
     /// Monotonically applies remote tracker state pulled from an external provider.
+    ///
+    /// A status or score (0 = not set) the user changed here but that is not pushed yet wins over
+    /// the remote one, and the track stays pending until it is pushed.
     pub async fn apply_pulled_track_state(
         &self,
         track_row_id: i64,
@@ -344,10 +348,11 @@ impl SqliteStorage {
         sqlx::query(
             "UPDATE manga_tracks
              SET last_chapter_read = MAX(last_chapter_read, ?),
-                 status = CASE WHEN ? > 0 THEN ? ELSE status END,
-                 score = CASE WHEN ? > 0.0 THEN ? ELSE score END,
+                 status = CASE WHEN ? > 0 AND NOT (sync_pending AND status > 0) THEN ? ELSE status END,
+                 score = CASE WHEN ? > 0.0 AND NOT (sync_pending AND score > 0.0) THEN ? ELSE score END,
                  total_chapters = CASE WHEN ? > 0 THEN ? ELSE total_chapters END,
-                 sync_pending = CASE WHEN last_chapter_read > ? THEN 1 ELSE 0 END
+                 sync_pending = last_chapter_read > ?
+                     OR (sync_pending AND ((status > 0 AND status != ?) OR (score > 0.0 AND score != ?)))
              WHERE id = ?",
         )
         .bind(remote_chapter)
@@ -358,6 +363,8 @@ impl SqliteStorage {
         .bind(i64::from(remote_total_chapters))
         .bind(i64::from(remote_total_chapters))
         .bind(remote_chapter)
+        .bind(i64::from(remote_status))
+        .bind(remote_score)
         .bind(track_row_id)
         .execute(&self.writer)
         .await

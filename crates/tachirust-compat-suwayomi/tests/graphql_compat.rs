@@ -37,10 +37,10 @@ async fn post_gql(app: &axum::Router, query: &str) -> Value {
 #[tokio::test]
 async fn suwayomi_graphql_queries_mutations_subscriptions_and_legacy_media_routes() {
     let Ok(dir) = tempfile::tempdir() else {
-        return;
+        panic!("test setup failed: dir")
     };
     let Ok(paths) = DataPaths::initialize(dir.path()).await else {
-        return;
+        panic!("test setup failed: paths")
     };
 
     // Seed local series + 2 pages
@@ -61,10 +61,10 @@ async fn suwayomi_graphql_queries_mutations_subscriptions_and_legacy_media_route
         assert!(registry.register(Arc::new(src)).is_ok());
     }
     let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
-        return;
+        panic!("test setup failed: http")
     };
     let Ok(engine) = AppEngine::start(paths, EngineConfig::default(), registry, http).await else {
-        return;
+        panic!("test setup failed: engine")
     };
 
     let compat = build_compat_router(Arc::clone(&engine));

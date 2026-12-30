@@ -17,8 +17,9 @@ use tachirust_api::{
 };
 use tachirust_domain::{
     CategoryId, ContentRating, CreateCategory, DomainError, DomainResult, DriverKind, FilterValue,
-    ImageRequest, ListingKind, MangaDetails, MangaId, MangaPage, MangaSource, MediaPayload,
-    PageRef, PublicationStatus, RemoteChapter, SourceDescriptor, SourceSlug,
+    ImageRequest, ListingKind, MaintenanceVerifyOptions, MangaDetails, MangaId, MangaPage,
+    MangaSource, MediaPayload, PageRef, PublicationStatus, RemoteChapter, SourceDescriptor,
+    SourceSlug,
 };
 use tachirust_engine::{AppEngine, EngineConfig};
 use tachirust_net::{HardenedHttpClient, NetworkConfig};
@@ -1195,6 +1196,14 @@ async fn on_demand_cbz_export_and_maintenance_verify_repair_and_gc() -> TestResu
     tokio::fs::create_dir_all(&orphan_dir).await?;
     let orphan_file = orphan_dir.join("stale.cbz");
     tokio::fs::write(&orphan_file, b"PK-stale-orphan").await?;
+    // GC only removes files that nobody touched for an hour.
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan_file)?
+        .set_modified(two_hours_ago)?;
+    let fresh_file = paths.downloads_dir.join("still_being_written.cbz");
+    tokio::fs::write(&fresh_file, b"PK-fresh").await?;
 
     engine.store_auth_session("expired_hash_1", "fp", 1).await?;
 
@@ -1218,7 +1227,7 @@ async fn on_demand_cbz_export_and_maintenance_verify_repair_and_gc() -> TestResu
             .map(Vec::len),
         Some(1)
     );
-    assert_eq!(audit_json["orphan_archive_files"].as_u64(), Some(1));
+    assert_eq!(audit_json["orphan_archive_files"].as_u64(), Some(2));
 
     // Audit WITH repair clears stale download flag and reconciles manga downloaded_count to 0.
     let Ok(repair_resp) = app
@@ -1249,6 +1258,86 @@ async fn on_demand_cbz_export_and_maintenance_verify_repair_and_gc() -> TestResu
     assert_eq!(gc_json["orphan_archives_removed"].as_u64(), Some(1));
     assert!(!orphan_file.exists());
     assert!(!paths.downloads_dir.join("orphan_src").exists());
+    assert!(fresh_file.exists());
+
+    engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_reports_a_session_it_could_not_delete() -> TestResult {
+    let fx = Fixture::new(EngineConfig::default()).await?;
+    let creds = BasicAuthCredentials::new("reader", "right");
+    let (token, _) = creds
+        .login_and_persist_for_client(&fx.engine, "reader", "right", None)
+        .await?;
+    let app = build_router(fx.engine.clone(), Some(creds));
+    fx.engine.shutdown().await; // closes the database
+
+    let logout = Request::post("/api/v1/auth/logout")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())?;
+    assert_eq!(
+        status(&app, logout).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn repair_keeps_downloads_it_cannot_read_and_refuses_an_unmounted_folder() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new(EngineConfig::default()).await?;
+    let engine = &fx.engine;
+    let paths = DataPaths::initialize(fx._dir.path()).await?;
+    let manga_id = fx.import("Kept Saga").await?;
+    let chapter = engine.list_chapters(manga_id).await?[0].clone();
+    engine.enqueue_downloads(&[chapter.id]).await?;
+    let is_downloaded = async || {
+        engine
+            .get_chapter(chapter.id)
+            .await
+            .is_ok_and(|c| c.is_downloaded)
+    };
+    assert!(eventually(is_downloaded).await);
+
+    let repair = MaintenanceVerifyOptions {
+        repair: true,
+        deep_verify_archives: true,
+    };
+    let rel = engine
+        .get_chapter(chapter.id)
+        .await?
+        .archive_rel_path
+        .ok_or("missing archive_rel_path")?;
+    let archive = paths.downloads_dir.join(&rel);
+
+    // Root ignores file modes, so there this step would only see a healthy archive.
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o000))?;
+    let report = engine.verify_library_integrity(repair).await?;
+    if std::fs::File::open(&archive).is_err() {
+        assert_eq!(report.missing_or_corrupt_chapters, vec![chapter.id]);
+    }
+    assert!(archive.exists());
+    assert!(is_downloaded().await);
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o644))?;
+
+    // The drive is gone: the mount point is still there, but empty.
+    let away = fx._dir.path().join("away");
+    std::fs::rename(&paths.downloads_dir, &away)?;
+    std::fs::create_dir(&paths.downloads_dir)?;
+    assert!(engine.verify_library_integrity(repair).await.is_err());
+    assert!(is_downloaded().await);
+    std::fs::remove_dir(&paths.downloads_dir)?;
+    std::fs::rename(&away, &paths.downloads_dir)?;
+
+    // A really broken archive is still cleaned up.
+    std::fs::write(&archive, b"not a zip")?;
+    engine.verify_library_integrity(repair).await?;
+    assert!(!archive.exists());
+    assert!(!is_downloaded().await);
 
     engine.shutdown().await;
     Ok(())

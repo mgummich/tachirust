@@ -48,10 +48,7 @@ impl AppEngine {
                     continue;
                 }
                 match tokio::fs::read_to_string(&path).await {
-                    Ok(raw) => match self
-                        .register_declarative_from_str(&raw, Some(&path), None)
-                        .await
-                    {
+                    Ok(raw) => match self.load_declarative(&raw, &path).await {
                         Ok(_) => loaded += 1,
                         Err(err) => {
                             warn!(path = %path.display(), error = %err, "skipping invalid declarative plugin")
@@ -73,7 +70,7 @@ impl AppEngine {
                     continue;
                 }
                 match tokio::fs::read(&path).await {
-                    Ok(bytes) => match self.register_aix_loaded(&bytes, Some(&path), None).await {
+                    Ok(bytes) => match self.load_aix(&bytes, &path).await {
                         Ok(_) => loaded += 1,
                         Err(err) => {
                             warn!(path = %path.display(), error = %err, "skipping invalid .aix plugin")
@@ -104,17 +101,12 @@ impl AppEngine {
                     None
                 };
                 match tokio::fs::read(&path).await {
-                    Ok(bytes) => {
-                        match self
-                            .register_wasm_loaded(&bytes, ext_manifest, Some(&path), None)
-                            .await
-                        {
-                            Ok(_) => loaded += 1,
-                            Err(err) => {
-                                warn!(path = %path.display(), error = %err, "skipping invalid .wasm plugin")
-                            }
+                    Ok(bytes) => match self.load_wasm(&bytes, ext_manifest, &path).await {
+                        Ok(_) => loaded += 1,
+                        Err(err) => {
+                            warn!(path = %path.display(), error = %err, "skipping invalid .wasm plugin")
                         }
-                    }
+                    },
                     Err(err) => {
                         warn!(path = %path.display(), error = %err, "failed reading .wasm plugin")
                     }
@@ -140,26 +132,11 @@ impl AppEngine {
         toml_raw: &str,
         repo_url: Option<&str>,
     ) -> DomainResult<SourceDescriptor> {
-        let spec = DeclarativeSourceSpec::from_toml(toml_raw)?;
-        let driver = DeclarativeSource::new(spec, self.http.clone())?;
-        let slug_str = driver.descriptor().slug.as_str().to_owned();
-
-        let target_path = self
-            .plugins_dir
-            .join("declarative")
-            .join(format!("{}.toml", sanitize_filename(&slug_str)));
+        let driver = self.build_declarative(toml_raw)?;
+        let target_path = self.package_path("declarative", &driver, "toml");
         write_bytes_atomic(&target_path, toml_raw.as_bytes()).await?;
-
-        let desc = driver.descriptor().clone();
-        self.db
-            .upsert_installed_source(&desc, Some(&target_path.to_string_lossy()), repo_url)
-            .await?;
-        self.sources.register(Arc::new(driver))?;
-        self.emit(DomainEvent::PluginInstalled {
-            slug: desc.slug.clone(),
-            driver_kind: desc.driver_kind,
-        });
-        Ok(desc)
+        self.activate_installed(Arc::new(driver), &target_path, repo_url)
+            .await
     }
 
     pub async fn install_madara_preset(
@@ -182,33 +159,12 @@ impl AppEngine {
     ) -> DomainResult<SourceDescriptor> {
         verify_optional_sha256(aix_bytes, expected_sha256)?;
 
-        // Probe first to validate package & extract canonical slug before writing to disk.
-        let probe = AidokuAixSource::from_aix_bytes(
-            Arc::clone(&self.wasm_runtime),
-            self.http.clone(),
-            aix_bytes,
-            serde_json::json!({}),
-        )?;
-        let slug_str = probe.descriptor().slug.as_str().to_owned();
-        let saved_settings = self.db.get_source_settings(&slug_str).await?;
-        probe.update_settings(saved_settings)?;
-
-        let target_path = self
-            .plugins_dir
-            .join("aix")
-            .join(format!("{}.aix", sanitize_filename(&slug_str)));
+        // Build first: only a valid package may reach the disk, and its slug names the file.
+        let driver = self.build_aix(aix_bytes)?;
+        let target_path = self.package_path("aix", &driver, "aix");
         write_bytes_atomic(&target_path, aix_bytes).await?;
-
-        let desc = probe.descriptor().clone();
-        self.db
-            .upsert_installed_source(&desc, Some(&target_path.to_string_lossy()), repo_url)
-            .await?;
-        self.sources.register(Arc::new(probe))?;
-        self.emit(DomainEvent::PluginInstalled {
-            slug: desc.slug.clone(),
-            driver_kind: desc.driver_kind,
-        });
-        Ok(desc)
+        self.activate_installed(Arc::new(driver), &target_path, repo_url)
+            .await
     }
 
     pub async fn install_wasm_bytes(
@@ -220,42 +176,19 @@ impl AppEngine {
     ) -> DomainResult<SourceDescriptor> {
         verify_optional_sha256(wasm_bytes, expected_sha256)?;
 
-        let probe = WasmNativeSource::load(
-            Arc::clone(&self.wasm_runtime),
-            self.http.clone(),
-            wasm_bytes,
-            manifest.clone(),
-            serde_json::json!({}),
-        )
-        .await?;
-        let slug_str = probe.descriptor().slug.as_str().to_owned();
-        let saved_settings = self.db.get_source_settings(&slug_str).await?;
-        probe.update_settings(saved_settings)?;
-
-        let stem = sanitize_filename(&slug_str);
-        let wasm_path = self.plugins_dir.join("wasm").join(format!("{stem}.wasm"));
+        let driver = self.build_wasm(wasm_bytes, manifest.clone()).await?;
+        let wasm_path = self.package_path("wasm", &driver, "wasm");
         write_bytes_atomic(&wasm_path, wasm_bytes).await?;
 
         if let Some(ref m) = manifest {
-            let sidecar_path = self
-                .plugins_dir
-                .join("wasm")
-                .join(format!("{stem}.manifest.json"));
+            let sidecar_path = self.package_path("wasm", &driver, "manifest.json");
             let m_bytes = serde_json::to_vec_pretty(m)
                 .map_err(|e| DomainError::Internal(format!("manifest serialize error: {e}")))?;
             write_bytes_atomic(&sidecar_path, &m_bytes).await?;
         }
 
-        let desc = probe.descriptor().clone();
-        self.db
-            .upsert_installed_source(&desc, Some(&wasm_path.to_string_lossy()), repo_url)
-            .await?;
-        self.sources.register(Arc::new(probe))?;
-        self.emit(DomainEvent::PluginInstalled {
-            slug: desc.slug.clone(),
-            driver_kind: desc.driver_kind,
-        });
-        Ok(desc)
+        self.activate_installed(Arc::new(driver), &wasm_path, repo_url)
+            .await
     }
 
     pub async fn install_plugin_bytes(
@@ -388,8 +321,13 @@ impl AppEngine {
                 }
             };
 
-            let entries = parse_repo_index_payload(&bytes, &repo.url, &installed)?;
-            catalog.extend(entries);
+            match parse_repo_index_payload(&bytes, &repo.url, &installed) {
+                Ok(entries) => catalog.extend(entries),
+                Err(err) => {
+                    warn!(repo = %repo.url, error = %err, "skipping invalid plugin repo index");
+                    continue;
+                }
+            }
             let _ = self.db.touch_plugin_repo_synced(&repo.url).await;
         }
 
@@ -400,73 +338,95 @@ impl AppEngine {
     // Internal Load Helpers
     // -------------------------------------------------------------------------
 
-    async fn register_declarative_from_str(
-        &self,
-        raw: &str,
-        pkg_path: Option<&Path>,
-        repo_url: Option<&str>,
-    ) -> DomainResult<SourceDescriptor> {
-        let spec = DeclarativeSourceSpec::from_toml(raw)?;
-        let driver = DeclarativeSource::new(spec, self.http.clone())?;
-        let desc = driver.descriptor().clone();
-        let pkg_str = pkg_path.map(|p| p.to_string_lossy().into_owned());
-        self.db
-            .upsert_installed_source(&desc, pkg_str.as_deref(), repo_url)
-            .await?;
-        self.sources.register(Arc::new(driver))?;
-        Ok(desc)
+    fn build_declarative(&self, raw: &str) -> DomainResult<DeclarativeSource> {
+        DeclarativeSource::new(DeclarativeSourceSpec::from_toml(raw)?, self.http.clone())
     }
 
-    async fn register_aix_loaded(
-        &self,
-        bytes: &[u8],
-        pkg_path: Option<&Path>,
-        repo_url: Option<&str>,
-    ) -> DomainResult<SourceDescriptor> {
-        let driver = AidokuAixSource::from_aix_bytes(
+    fn build_aix(&self, bytes: &[u8]) -> DomainResult<AidokuAixSource> {
+        AidokuAixSource::from_aix_bytes(
             Arc::clone(&self.wasm_runtime),
             self.http.clone(),
             bytes,
-            serde_json::json!({}),
-        )?;
-        let slug_str = driver.descriptor().slug.as_str().to_owned();
-        if let Ok(saved) = self.db.get_source_settings(&slug_str).await {
-            let _ = driver.update_settings(saved);
-        }
-        let desc = driver.descriptor().clone();
-        let pkg_str = pkg_path.map(|p| p.to_string_lossy().into_owned());
-        self.db
-            .upsert_installed_source(&desc, pkg_str.as_deref(), repo_url)
-            .await?;
-        self.sources.register(Arc::new(driver))?;
-        Ok(desc)
-    }
-
-    async fn register_wasm_loaded(
-        &self,
-        bytes: &[u8],
-        ext_manifest: Option<WasmPluginManifest>,
-        pkg_path: Option<&Path>,
-        repo_url: Option<&str>,
-    ) -> DomainResult<SourceDescriptor> {
-        let driver = WasmNativeSource::load(
-            Arc::clone(&self.wasm_runtime),
-            self.http.clone(),
-            bytes,
-            ext_manifest,
             serde_json::json!({}),
         )
-        .await?;
-        let slug_str = driver.descriptor().slug.as_str().to_owned();
-        if let Ok(saved) = self.db.get_source_settings(&slug_str).await {
-            let _ = driver.update_settings(saved);
-        }
+    }
+
+    async fn build_wasm(
+        &self,
+        bytes: &[u8],
+        manifest: Option<WasmPluginManifest>,
+    ) -> DomainResult<WasmNativeSource> {
+        WasmNativeSource::load(
+            Arc::clone(&self.wasm_runtime),
+            self.http.clone(),
+            bytes,
+            manifest,
+            serde_json::json!({}),
+        )
+        .await
+    }
+
+    async fn load_declarative(&self, raw: &str, path: &Path) -> DomainResult<SourceDescriptor> {
+        let driver = self.build_declarative(raw)?;
+        self.activate_plugin(Arc::new(driver), path, None).await
+    }
+
+    async fn load_aix(&self, bytes: &[u8], path: &Path) -> DomainResult<SourceDescriptor> {
+        let driver = self.build_aix(bytes)?;
+        self.activate_plugin(Arc::new(driver), path, None).await
+    }
+
+    async fn load_wasm(
+        &self,
+        bytes: &[u8],
+        manifest: Option<WasmPluginManifest>,
+        path: &Path,
+    ) -> DomainResult<SourceDescriptor> {
+        let driver = self.build_wasm(bytes, manifest).await?;
+        self.activate_plugin(Arc::new(driver), path, None).await
+    }
+
+    fn package_path(&self, subdir: &str, driver: &dyn MangaSource, extension: &str) -> PathBuf {
+        let stem = sanitize_filename(driver.descriptor().slug.as_str());
+        self.plugins_dir
+            .join(subdir)
+            .join(format!("{stem}.{extension}"))
+    }
+
+    /// Applies saved settings, records the package in the database and makes the source available.
+    async fn activate_plugin(
+        &self,
+        driver: Arc<dyn MangaSource>,
+        pkg_path: &Path,
+        repo_url: Option<&str>,
+    ) -> DomainResult<SourceDescriptor> {
         let desc = driver.descriptor().clone();
-        let pkg_str = pkg_path.map(|p| p.to_string_lossy().into_owned());
+        let slug = desc.slug.as_str();
+        let applied = match self.db.get_source_settings(slug).await {
+            Ok(saved) => driver.update_settings(saved),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = applied {
+            warn!(source = slug, error = %err, "saved plugin settings not applied; using defaults");
+        }
         self.db
-            .upsert_installed_source(&desc, pkg_str.as_deref(), repo_url)
+            .upsert_installed_source(&desc, Some(&pkg_path.to_string_lossy()), repo_url)
             .await?;
-        self.sources.register(Arc::new(driver))?;
+        self.sources.register(driver)?;
+        Ok(desc)
+    }
+
+    async fn activate_installed(
+        &self,
+        driver: Arc<dyn MangaSource>,
+        pkg_path: &Path,
+        repo_url: Option<&str>,
+    ) -> DomainResult<SourceDescriptor> {
+        let desc = self.activate_plugin(driver, pkg_path, repo_url).await?;
+        self.emit(DomainEvent::PluginInstalled {
+            slug: desc.slug.clone(),
+            driver_kind: desc.driver_kind,
+        });
         Ok(desc)
     }
 }

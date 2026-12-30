@@ -1586,13 +1586,13 @@ mod tests {
     #[ignore = "manual performance micro-benchmark"]
     async fn benchmark_library_batch_and_backup_hot_paths() {
         let Ok(temp_src) = tempfile::tempdir() else {
-            return;
+            panic!("test setup failed: temp_src")
         };
         let Ok(paths_src) = DataPaths::initialize(temp_src.path()).await else {
-            return;
+            panic!("test setup failed: paths_src")
         };
         let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
-            return;
+            panic!("test setup failed: http")
         };
         let Ok(engine) = AppEngine::start(
             paths_src,
@@ -1602,12 +1602,12 @@ mod tests {
         )
         .await
         else {
-            return;
+            panic!("test setup failed: engine")
         };
         engine.pause_downloads();
 
         let Ok(slug) = SourceSlug::parse("wasm.benchsrc") else {
-            return;
+            panic!("test setup failed: slug")
         };
         let src = SourceDescriptor {
             numeric_id: slug.deterministic_numeric_id(),
@@ -1631,7 +1631,7 @@ mod tests {
             })
             .await
         else {
-            return;
+            panic!("test setup failed: cat_a")
         };
 
         let mut all_chapter_ids = Vec::with_capacity(3_000);
@@ -1654,7 +1654,7 @@ mod tests {
                 )
                 .await
             else {
-                return;
+                panic!("test setup failed: manga")
             };
             assert!(
                 engine
@@ -1675,7 +1675,7 @@ mod tests {
                 })
                 .collect();
             let Ok(synced) = engine.db.sync_chapters(manga.id, &remote_chs).await else {
-                return;
+                panic!("test setup failed: synced")
             };
             for ch in &synced {
                 all_chapter_ids.push(ch.id);
@@ -1711,7 +1711,9 @@ mod tests {
 
         let t_health = Instant::now();
         for _ in 0..100 {
-            let Ok(h) = engine.health().await else { return };
+            let Ok(h) = engine.health().await else {
+                panic!("test setup failed: h")
+            };
             assert_eq!(h.queued_downloads, 500);
         }
         let health_ms = t_health.elapsed().as_secs_f64() * 1000.0;
@@ -1721,22 +1723,22 @@ mod tests {
             .batch_update_chapters(&all_chapter_ids, Some(true), Some(true))
             .await
         else {
-            return;
+            panic!("test setup failed: updated")
         };
         let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(updated, 3_000);
 
         let t_export = Instant::now();
         let Ok(backup_bytes) = engine.export_backup_bytes().await else {
-            return;
+            panic!("test setup failed: backup_bytes")
         };
         let export_ms = t_export.elapsed().as_secs_f64() * 1000.0;
 
         let Ok(temp_dst) = tempfile::tempdir() else {
-            return;
+            panic!("test setup failed: temp_dst")
         };
         let Ok(paths_dst) = DataPaths::initialize(temp_dst.path()).await else {
-            return;
+            panic!("test setup failed: paths_dst")
         };
         let Ok(dst_engine) = AppEngine::start(
             paths_dst,
@@ -1746,12 +1748,12 @@ mod tests {
         )
         .await
         else {
-            return;
+            panic!("test setup failed: dst_engine")
         };
 
         let t_import = Instant::now();
         let Ok(report) = dst_engine.import_backup_bytes(&backup_bytes).await else {
-            return;
+            panic!("test setup failed: report")
         };
         let import_ms = t_import.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(report.mangas_restored, 150);
@@ -1775,7 +1777,7 @@ mod tests {
                     })
                     .await
                 else {
-                    return;
+                    panic!("test setup failed: page")
                 };
                 assert_eq!(page.len(), 25);
             }

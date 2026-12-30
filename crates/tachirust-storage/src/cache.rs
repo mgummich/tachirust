@@ -151,7 +151,9 @@ mod tests {
     async fn quota_evicts_cached_files_but_keeps_custom_covers() {
         let dir = tempfile::tempdir().ok();
         assert!(dir.is_some());
-        let Some(dir) = dir else { return };
+        let Some(dir) = dir else {
+            panic!("test setup failed: dir")
+        };
         let root = dir.path().to_path_buf();
         let custom = root.join("custom_1.png");
         let cached = root.join("abc.img");
@@ -160,7 +162,9 @@ mod tests {
         }
         let cache = DiskPageCache::new(root, 0).await;
         assert!(cache.is_ok());
-        let Ok(cache) = cache else { return };
+        let Ok(cache) = cache else {
+            panic!("test setup failed: cache")
+        };
         assert!(cache.enforce_quota().await.is_ok());
         assert!(custom.exists());
         assert!(!cached.exists());
@@ -168,9 +172,11 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_puts_on_same_key_do_not_collide_on_temp_file() {
-        let Ok(dir) = tempfile::tempdir() else { return };
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("test setup failed: dir")
+        };
         let Ok(cache) = DiskPageCache::new(dir.path().to_path_buf(), 16).await else {
-            return;
+            panic!("test setup failed: cache")
         };
         let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
         let (a, b, c, d) = tokio::join!(

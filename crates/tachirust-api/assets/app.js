@@ -1315,16 +1315,27 @@
   });
 
   $("btn-logout").addEventListener("click", async () => {
-    await api("/api/v1/auth/logout", { method: "POST" }).catch(() => {});
+    try {
+      await api("/api/v1/auth/logout", { method: "POST" });
+    } catch (e) {
+      toast(`Sign-out failed: ${e.message}`);
+      return;
+    }
     setAuthButtonsVisible(false);
     $("login-modal").classList.remove("hidden");
   });
 
   $("btn-logout-all").addEventListener("click", async () => {
-    const res = await api("/api/v1/auth/logout-all", { method: "POST" }).catch(() => null);
+    let res;
+    try {
+      res = await api("/api/v1/auth/logout-all", { method: "POST" });
+    } catch (e) {
+      toast(`Sign-out failed: ${e.message}`);
+      return;
+    }
     setAuthButtonsVisible(false);
     $("login-modal").classList.remove("hidden");
-    if (res) toast(`Signed out all devices (${res.revoked_sessions} session(s) revoked)`);
+    toast(`Signed out all devices (${res.revoked_sessions} session(s) revoked)`);
   });
 
   function bootAuthenticated() {

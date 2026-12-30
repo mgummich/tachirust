@@ -364,7 +364,9 @@ mod tests {
         "#;
         let parsed = toml::from_str::<AppConfig>(toml_src);
         assert!(parsed.is_ok());
-        let Ok(mut cfg) = parsed else { return };
+        let Ok(mut cfg) = parsed else {
+            panic!("test setup failed: cfg")
+        };
 
         let env_map = HashMap::from([
             ("TACHIRUST_BIND_ADDR", "0.0.0.0:4567".to_owned()),

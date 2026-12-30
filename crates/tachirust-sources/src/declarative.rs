@@ -417,11 +417,10 @@ impl DeclarativeSource {
 
     fn normalize_key(&self, raw_href: &str) -> String {
         let trimmed = raw_href.trim();
-        let base = self.base_url();
-        if let Some(stripped) = trimmed.strip_prefix(base) {
-            return stripped.trim_start_matches('/').to_owned();
-        }
-        trimmed.trim_start_matches('/').to_owned()
+        strip_site(trimmed, self.base_url())
+            .unwrap_or(trimmed)
+            .trim_start_matches('/')
+            .to_owned()
     }
 
     async fn get_html(&self, url: &str) -> DomainResult<String> {
@@ -660,8 +659,7 @@ impl MangaSource for DeclarativeSource {
 
     fn resolve_deep_url(&self, raw_url: &str) -> Option<(String, Option<String>)> {
         let trimmed = raw_url.trim();
-        let rest = trimmed
-            .strip_prefix(self.base_url())?
+        let rest = strip_site(trimmed, self.base_url())?
             .split(['?', '#'])
             .next()?
             .trim_start_matches('/');
@@ -757,6 +755,19 @@ fn extract_joined_text(
     (!parts.is_empty()).then(|| parts.join(sep))
 }
 
+/// The part of `url` after `base`, if both are on the same site. Sites mix `http`/`https` and
+/// `www.`/no `www.` in their own links, so those differences are ignored.
+fn strip_site<'a>(url: &'a str, base: &str) -> Option<&'a str> {
+    fn bare(url: &str) -> Option<&str> {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        Some(rest.strip_prefix("www.").unwrap_or(rest))
+    }
+    let rest = bare(url)?.strip_prefix(bare(base)?)?;
+    (rest.is_empty() || rest.starts_with(['/', '?', '#'])).then_some(rest)
+}
+
 fn parse_chapter_num_from_title(title: &str) -> Option<f64> {
     title
         .split(|c: char| !(c.is_ascii_digit() || c == '.'))
@@ -770,6 +781,32 @@ mod tests {
     use tachirust_net::NetworkConfig;
 
     #[test]
+    fn strip_site_ignores_scheme_and_www_but_not_other_hosts() {
+        let base = "https://manga.example.org";
+        for url in [
+            "https://manga.example.org/m/1/?a=b",
+            "http://manga.example.org/m/1/?a=b",
+            "https://www.manga.example.org/m/1/?a=b",
+        ] {
+            assert_eq!(strip_site(url, base), Some("/m/1/?a=b"));
+            assert_eq!(
+                strip_site(url, "http://www.manga.example.org"),
+                Some("/m/1/?a=b")
+            );
+        }
+        assert_eq!(
+            strip_site("https://x.org/en/m/1", "https://x.org/en"),
+            Some("/m/1")
+        );
+        assert_eq!(
+            strip_site("https://manga.example.org.evil.com/m", base),
+            None
+        );
+        assert_eq!(strip_site("https://cdn.example.org/m", base), None);
+        assert_eq!(strip_site("/m/1", base), None);
+    }
+
+    #[test]
     fn madara_declarative_preset_parses_listings_details_chapters_and_lazy_pages() {
         let spec_res = DeclarativeSourceSpec::madara_preset(
             "decl.demo",
@@ -778,7 +815,9 @@ mod tests {
             "en",
         );
         assert!(spec_res.is_ok());
-        let Ok(spec) = spec_res else { return };
+        let Ok(spec) = spec_res else {
+            panic!("test setup failed: spec")
+        };
 
         // Roundtrip through TOML
         let toml_str = spec.to_toml();
@@ -788,10 +827,10 @@ mod tests {
         }
 
         let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
-            return;
+            panic!("test setup failed: http")
         };
         let Ok(driver) = DeclarativeSource::new(spec.clone(), http) else {
-            return;
+            panic!("test setup failed: driver")
         };
 
         // 1. Listing HTML with lazy-loaded cover and pagination

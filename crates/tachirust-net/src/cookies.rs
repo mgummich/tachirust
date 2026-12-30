@@ -450,12 +450,14 @@ mod tests {
 
     #[test]
     fn cookie_jar_persists_across_restarts_enforces_domain_scope_and_0600_mode() {
-        let Ok(dir) = tempfile::tempdir() else { return };
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("test setup failed: dir")
+        };
         let jar_path = dir.path().join("cookies.json");
 
         let jar = PersistentCookieJar::new(Some(jar_path.clone()));
         let Ok(site_url) = Url::parse("https://sub.manga.example.org/series/one") else {
-            return;
+            panic!("test setup failed: site_url")
         };
         let hdrs = [
             HeaderValue::from_static(

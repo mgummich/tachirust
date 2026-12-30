@@ -578,17 +578,19 @@ mod tests {
 
     #[tokio::test]
     async fn tachibk_export_import_monotonic_merge_unmapped_source_and_rotation() {
-        let Ok(dir) = tempfile::tempdir() else { return };
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("test setup failed: dir")
+        };
         let Ok(db1) = SqliteStorage::open(&dir.path().join("db1.sqlite"), 2).await else {
-            return;
+            panic!("test setup failed: db1")
         };
         let Ok(mgr) = BackupManager::new(dir.path().join("backups"), 2).await else {
-            return;
+            panic!("test setup failed: mgr")
         };
 
         // Seed db1 with a custom source not present in db2, category, manga, chapter (page 12, read), and AniList track!
         let Ok(slug) = SourceSlug::parse("wasm.customsrc") else {
-            return;
+            panic!("test setup failed: slug")
         };
         let src = SourceDescriptor {
             numeric_id: slug.deterministic_numeric_id(),
@@ -612,7 +614,7 @@ mod tests {
             })
             .await
         else {
-            return;
+            panic!("test setup failed: cat")
         };
         let _ = cat;
 
@@ -633,7 +635,7 @@ mod tests {
             )
             .await
         else {
-            return;
+            panic!("test setup failed: manga")
         };
 
         let Ok(chs) = db1
@@ -651,7 +653,7 @@ mod tests {
             )
             .await
         else {
-            return;
+            panic!("test setup failed: chs")
         };
         let _ = db1
             .patch_chapter(
@@ -689,18 +691,20 @@ mod tests {
         assert_eq!(snaps.len(), 2);
 
         let Ok(tachibk_bytes) = mgr.read_snapshot_bytes(&snaps[0].filename).await else {
-            return;
+            panic!("test setup failed: tachibk_bytes")
         };
         // Verify gzip header (1F 8B)
         assert_eq!(&tachibk_bytes[..2], &[0x1F, 0x8B]);
 
         // Restore into a brand-new db2 where `wasm.customsrc` is NOT installed!
         let Ok(db2) = SqliteStorage::open(&dir.path().join("db2.sqlite"), 2).await else {
-            return;
+            panic!("test setup failed: db2")
         };
         let report_res = mgr.import_bytes(&db2, &tachibk_bytes).await;
         assert!(report_res.is_ok(), "import err: {:?}", report_res.err());
-        let Ok(report) = report_res else { return };
+        let Ok(report) = report_res else {
+            panic!("test setup failed: report")
+        };
 
         assert_eq!(report.categories_restored, 1);
         assert_eq!(report.mangas_restored, 1);
