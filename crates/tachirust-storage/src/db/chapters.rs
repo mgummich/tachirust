@@ -176,7 +176,12 @@ impl SqliteStorage {
         let is_read = patch.is_read.unwrap_or(current.is_read);
         let last_page = patch.last_page_read.unwrap_or(current.last_page_read);
         let is_bookmarked = patch.is_bookmarked.unwrap_or(current.is_bookmarked);
-        let last_read_at = if patch.is_read.is_some() || patch.last_page_read.is_some() {
+        // Marking a chapter unread is not reading it, also when that resets the page to 0.
+        let was_read_now = patch.is_read == Some(true)
+            || patch
+                .last_page_read
+                .is_some_and(|page| page > 0 || patch.is_read.is_none());
+        let last_read_at = if was_read_now {
             Some(now)
         } else {
             current.last_read_at
@@ -220,7 +225,8 @@ impl SqliteStorage {
             (None, Some(bm)) => Mode::Bookmarked(bm),
             (None, None) => return Ok(0),
         };
-        let now = unix_now();
+        // Marking unread keeps the old reading time.
+        let read_at = (is_read == Some(true)).then(unix_now);
         let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
         let mut updated = 0_u64;
 
@@ -228,18 +234,18 @@ impl SqliteStorage {
             let placeholders = sql_placeholders(chunk.len());
             let mut q = match mode {
                 Mode::Both(read, bm) => sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE chapters SET is_read = ?, last_read_at = ?, is_bookmarked = ? \
-                     WHERE id IN ({placeholders})"
+                    "UPDATE chapters SET is_read = ?, last_read_at = COALESCE(?, last_read_at), \
+                     is_bookmarked = ? WHERE id IN ({placeholders})"
                 )))
                 .bind(i64::from(read))
-                .bind(now)
+                .bind(read_at)
                 .bind(i64::from(bm)),
                 Mode::Read(read) => sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE chapters SET is_read = ?, last_read_at = ? \
+                    "UPDATE chapters SET is_read = ?, last_read_at = COALESCE(?, last_read_at) \
                      WHERE id IN ({placeholders})"
                 )))
                 .bind(i64::from(read))
-                .bind(now),
+                .bind(read_at),
                 Mode::Bookmarked(bm) => sqlx::query(AssertSqlSafe(format!(
                     "UPDATE chapters SET is_bookmarked = ? WHERE id IN ({placeholders})"
                 )))
@@ -272,7 +278,7 @@ impl SqliteStorage {
                 "chapter {up_to_chapter_id} does not belong to manga {manga_id}"
             )));
         }
-        let now = unix_now();
+        let read_at = is_read.then(unix_now);
         let mut tx = self.writer.begin().await.map_err(map_sqlx_err)?;
 
         let rows = sqlx::query(
@@ -291,11 +297,11 @@ impl SqliteStorage {
 
         sqlx::query(
             "UPDATE chapters
-             SET is_read = ?, last_read_at = ?
+             SET is_read = ?, last_read_at = COALESCE(?, last_read_at)
              WHERE manga_id = ? AND source_order <= ?",
         )
         .bind(i64::from(is_read))
-        .bind(now)
+        .bind(read_at)
         .bind(manga_id.get())
         .bind(target.source_order)
         .execute(&mut *tx)

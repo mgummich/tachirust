@@ -884,7 +884,8 @@ fn register_env_and_std_collections(linker: &mut Linker<PluginCallCtx>) -> Domai
             "std",
             "array_append",
             |mut caller: Caller<'_, PluginCallCtx>, arr_rid: i32, val_rid: i32| {
-                if let Some(HostObject::Array(v)) = caller.data_mut().arena.get_mut(arr_rid)
+                if let Some(HostObject::Array(v)) =
+                    caller.data_mut().arena.get_mut(arr_rid, size_of::<i32>())
                     && v.len() < 4096
                 {
                     v.push(val_rid);
@@ -1182,7 +1183,8 @@ fn register_net_imports(linker: &mut Linker<PluginCallCtx>) -> DomainResult<()> 
                 let Some(u) = read_guest_str(&mut caller, url_ptr, url_len) else {
                     return;
                 };
-                if let Some(HostObject::NetRequest(req)) = caller.data_mut().arena.get_mut(req_rid)
+                if let Some(HostObject::NetRequest(req)) =
+                    caller.data_mut().arena.get_mut(req_rid, u.len())
                 {
                     req.url = Some(u);
                 }
@@ -1206,7 +1208,8 @@ fn register_net_imports(linker: &mut Linker<PluginCallCtx>) -> DomainResult<()> 
                 ) else {
                     return;
                 };
-                if let Some(HostObject::NetRequest(req)) = caller.data_mut().arena.get_mut(req_rid)
+                if let Some(HostObject::NetRequest(req)) =
+                    caller.data_mut().arena.get_mut(req_rid, k.len() + v.len())
                 {
                     req.headers.insert(k, v);
                 }
@@ -1222,7 +1225,8 @@ fn register_net_imports(linker: &mut Linker<PluginCallCtx>) -> DomainResult<()> 
                 let Some(bytes) = read_guest_bytes(&mut caller, ptr, len) else {
                     return;
                 };
-                if let Some(HostObject::NetRequest(req)) = caller.data_mut().arena.get_mut(req_rid)
+                if let Some(HostObject::NetRequest(req)) =
+                    caller.data_mut().arena.get_mut(req_rid, bytes.len())
                 {
                     req.body = Some(bytes);
                 }
@@ -1254,7 +1258,7 @@ fn register_net_imports(linker: &mut Linker<PluginCallCtx>) -> DomainResult<()> 
                     {
                         Ok(bytes) => {
                             if let Some(HostObject::NetRequest(r)) =
-                                caller.data_mut().arena.get_mut(req_rid)
+                                caller.data_mut().arena.get_mut(req_rid, bytes.len())
                             {
                                 r.response_bytes = Some(bytes.to_vec());
                             }
@@ -1522,11 +1526,15 @@ mod tests {
     async fn loads_aix_package_parses_html_via_host_abi_and_handles_unused_imports() {
         let rt_res = WasmSandboxRuntime::new(WasmSandboxLimits::default());
         assert!(rt_res.is_ok());
-        let Ok(rt) = rt_res else { return };
+        let Ok(rt) = rt_res else {
+            panic!("test setup failed: rt")
+        };
 
         let http_res = HardenedHttpClient::new(NetworkConfig::default());
         assert!(http_res.is_ok());
-        let Ok(http) = http_res else { return };
+        let Ok(http) = http_res else {
+            panic!("test setup failed: http")
+        };
 
         // WAT mimicking an Aidoku .aix binary that imports `html::parse`, `html::select`,
         // `html::first`, `html::text`, `std::read_string`, `std::create_array`, `std::array_append`,
@@ -1588,7 +1596,9 @@ mod tests {
 
         let wasm_res = wat::parse_str(aix_wat);
         assert!(wasm_res.is_ok());
-        let Ok(wasm_bytes) = wasm_res else { return };
+        let Ok(wasm_bytes) = wasm_res else {
+            panic!("test setup failed: wasm_bytes")
+        };
 
         // Build an in-memory .aix ZIP archive
         let mut zip_buf = Cursor::new(Vec::new());
@@ -1628,7 +1638,9 @@ mod tests {
 
         let aix_src = AidokuAixSource::from_aix_bytes(rt, http, &zip_buf.into_inner(), json!({}));
         assert!(aix_src.is_ok(), "aix err: {:?}", aix_src.err());
-        let Ok(src) = aix_src else { return };
+        let Ok(src) = aix_src else {
+            panic!("test setup failed: src")
+        };
 
         assert_eq!(src.descriptor().slug.as_str(), "aix.en.testcomic");
         assert_eq!(src.descriptor().version, 3);

@@ -277,7 +277,7 @@ pub trait MangaSource: Send + Sync {
    - **Linear Memory Cap**: `32 MiB` hard ceiling via `ResourceLimiter`.
    - **CPU Fuel + Wall-Clock Epoch Timeout**: Default `50_000_000` instructions fuel + `20s` wall-clock epoch deadline (interrupts infinite loops even across host async awaits).
    - **Zero WASI Capabilities**: No filesystem, env var, clock, or socket imports exposed unless mediated by explicit `HostCallCtx`.
-   - **Arena Handle Table (`slab::Slab<HostValue>`)**: Required for Aidoku `.aix` ABI where guest code holds integer IDs (`rid`) to strings, JSON nodes, HTML `scraper` DOM trees, and HTTP requests. Because the `Slab` lives inside the per-call `Store`, **every DOM tree and buffer is dropped deterministically when the call returns**, making guest memory leaks across requests impossible.
+   - **Arena Handle Table (`slab::Slab<HostValue>`)**: Required for Aidoku `.aix` ABI where guest code holds integer IDs (`rid`) to strings, JSON nodes, HTML `scraper` DOM trees, and HTTP requests. Because the `Slab` lives inside the per-call `Store`, **every DOM tree and buffer is dropped deterministically when the call returns**, making guest memory leaks across requests impossible. One call may hold at most 4,096 handles and 128 MiB behind them; further inserts return `-1`.
 
 ---
 

@@ -116,5 +116,4 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
 opt-level = 3

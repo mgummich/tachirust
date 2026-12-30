@@ -568,6 +568,7 @@ fn read_pdf_stream_range(file: &mut File, spec: &PdfImageStream) -> DomainResult
 fn locate_pdf_image_streams(pdf: &[u8]) -> DomainResult<Vec<PdfImageStream>> {
     let mut images_by_obj: HashMap<u32, PdfImageStream> = HashMap::new();
     let mut page_xobj_order: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut page_tree: HashMap<u32, Vec<u32>> = HashMap::new();
 
     let mut pos = 0;
     while pos < pdf.len() {
@@ -661,6 +662,11 @@ fn locate_pdf_image_streams(pdf: &[u8]) -> DomainResult<Vec<PdfImageStream>> {
             if !refs.is_empty() {
                 page_xobj_order.push((obj_num, refs));
             }
+        } else if contains_pdf_name(&dict_str, "/Type", "/Pages")
+            && let Some((_, after_kids)) = dict_str.split_once("/Kids")
+        {
+            let kids = after_kids.split(']').next().unwrap_or_default();
+            page_tree.insert(obj_num, extract_indirect_refs(kids));
         }
 
         pos = dict_end + 2;
@@ -669,7 +675,12 @@ fn locate_pdf_image_streams(pdf: &[u8]) -> DomainResult<Vec<PdfImageStream>> {
     let mut ordered = Vec::with_capacity(images_by_obj.len());
     let mut used = HashSet::new();
 
-    page_xobj_order.sort_by_key(|(num, _)| *num);
+    // Pages the tree does not reach come last, by object number.
+    let reading_order = pdf_reading_order(&page_tree);
+    page_xobj_order.sort_by_key(|(num, _)| {
+        let position = reading_order.get(num).copied().unwrap_or(usize::MAX);
+        (position, *num)
+    });
     for (_, refs) in page_xobj_order {
         for r in refs {
             if let Some(img) = images_by_obj.get(&r)
@@ -687,6 +698,30 @@ fn locate_pdf_image_streams(pdf: &[u8]) -> DomainResult<Vec<PdfImageStream>> {
     }
 
     Ok(ordered)
+}
+
+/// Position of every object in the page tree. Object numbers say nothing about page order.
+fn pdf_reading_order(page_tree: &HashMap<u32, Vec<u32>>) -> HashMap<u32, usize> {
+    let children: HashSet<u32> = page_tree.values().flatten().copied().collect();
+    let mut stack: Vec<u32> = page_tree
+        .keys()
+        .copied()
+        .filter(|node| !children.contains(node))
+        .collect();
+    stack.sort_unstable_by(|a, b| b.cmp(a));
+
+    let mut order = HashMap::new();
+    while let Some(node) = stack.pop() {
+        // A broken file can list a node twice or form a loop.
+        if order.contains_key(&node) {
+            continue;
+        }
+        order.insert(node, order.len());
+        if let Some(kids) = page_tree.get(&node) {
+            stack.extend(kids.iter().rev());
+        }
+    }
+    order
 }
 
 fn decode_pdf_image_bytes(raw: Vec<u8>, spec: &PdfImageStream) -> DomainResult<MediaPayload> {
@@ -1016,7 +1051,9 @@ mod tests {
 
     #[tokio::test]
     async fn epub_reader_parses_opf_metadata_and_spine_xhtml_page_order() {
-        let Ok(dir) = tempfile::tempdir() else { return };
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("test setup failed: dir")
+        };
         let epub_path = dir.path().join("rust_manga.epub");
 
         let png1 = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 10, 20];
@@ -1097,9 +1134,38 @@ mod tests {
         assert_eq!(p1.map(|p| p.bytes.to_vec()).ok(), Some(png2.to_vec()));
     }
 
+    #[test]
+    fn pdf_pages_follow_the_page_tree_not_the_object_numbers() {
+        // Tree: 1 -> [9, 2], 2 -> [8, 3]. Reading order is 9, 8, 3; page 4 is not in the tree.
+        let mut pdf = b"%PDF-1.4\n\
+            1 0 obj << /Type /Pages /Kids [9 0 R 2 0 R] /Count 3 >> endobj\n\
+            2 0 obj << /Type /Pages /Parent 1 0 R /Kids [ 8 0 R 3 0 R ] /Count 2 >> endobj\n"
+            .to_vec();
+        for (page, image) in [(3, 13), (4, 14), (8, 18), (9, 19)] {
+            pdf.extend_from_slice(
+                format!(
+                    "{page} 0 obj << /Type /Page /Resources << /XObject << /Im0 {image} 0 R >> >> >> endobj\n\
+                     {image} 0 obj << /Subtype /Image /Filter /DCTDecode /Length 4 >>\nstream\nabcd\nendstream\nendobj\n"
+                )
+                .as_bytes(),
+            );
+        }
+        let order = locate_pdf_image_streams(&pdf)
+            .map(|imgs| imgs.iter().map(|i| i.obj_num).collect::<Vec<_>>());
+        assert_eq!(order.ok(), Some(vec![19, 18, 13, 14]));
+
+        // A loop without a root must still terminate.
+        let looped = HashMap::from([(1, vec![2]), (2, vec![1])]);
+        assert!(pdf_reading_order(&looped).is_empty());
+        let looped_below_root = HashMap::from([(1, vec![2]), (2, vec![3]), (3, vec![2])]);
+        assert_eq!(pdf_reading_order(&looped_below_root).len(), 3);
+    }
+
     #[tokio::test]
     async fn pdf_reader_extracts_embedded_jpeg_image_streams_in_page_order() {
-        let Ok(dir) = tempfile::tempdir() else { return };
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("test setup failed: dir")
+        };
         let pdf_path = dir.path().join("scan.pdf");
 
         let jpg_a = [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 1];

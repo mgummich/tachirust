@@ -506,14 +506,18 @@ mod tests {
     async fn split_wal_storage_preserves_progress_and_supports_fts_and_crash_recovery() {
         let tmp = tempfile::tempdir();
         assert!(tmp.is_ok());
-        let Ok(dir) = tmp else { return };
+        let Ok(dir) = tmp else {
+            panic!("test setup failed: dir")
+        };
 
         let db_res = SqliteStorage::open(&dir.path().join("test.sqlite"), 4).await;
         assert!(db_res.is_ok());
-        let Ok(db) = db_res else { return };
+        let Ok(db) = db_res else {
+            panic!("test setup failed: db")
+        };
 
         let Ok(slug) = SourceSlug::parse("local") else {
-            return;
+            panic!("test setup failed: slug")
         };
         let src = SourceDescriptor {
             numeric_id: slug.deterministic_numeric_id(),
@@ -555,7 +559,9 @@ mod tests {
             )
             .await;
         assert!(manga_res.is_ok());
-        let Ok(manga) = manga_res else { return };
+        let Ok(manga) = manga_res else {
+            panic!("test setup failed: manga")
+        };
         assert_eq!(manga.category_ids.len(), 1);
 
         let found = db
@@ -582,7 +588,9 @@ mod tests {
             )
             .await;
         assert!(chapters_res.is_ok());
-        let Ok(chapters) = chapters_res else { return };
+        let Ok(chapters) = chapters_res else {
+            panic!("test setup failed: chapters")
+        };
         assert_eq!(chapters.len(), 1);
         let ch_id = chapters[0].id;
 
@@ -678,6 +686,71 @@ mod tests {
             .await?;
         assert_eq!(db.get_manga(manga.id).await?.source_slug, real.slug);
         assert_eq!(db.list_all_stored_sources().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn marking_unread_does_not_count_as_reading() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        let src = descriptor("en.demo")?;
+        db.upsert_source(&src).await?;
+        let manga = db.upsert_manga(&src, &details("m"), true).await?;
+        let remote = RemoteChapter {
+            source_key: "c1".to_owned(),
+            url: None,
+            title: "Chapter 1".to_owned(),
+            chapter_number: Some(1.0),
+            volume_number: None,
+            scanlator: None,
+            uploaded_at: None,
+        };
+        db.sync_chapters(manga.id, &[remote]).await?;
+        let id = db.list_chapters(manga.id).await?[0].id;
+        let unread = ChapterPatch {
+            is_read: Some(false),
+            last_page_read: Some(0),
+            ..ChapterPatch::default()
+        };
+
+        assert_eq!(db.patch_chapter(id, &unread).await?.last_read_at, None);
+        db.batch_update_chapters(&[id], Some(false), None).await?;
+        db.batch_update_chapters(&[id], Some(false), Some(true))
+            .await?;
+        db.mark_previous_chapters(manga.id, id, false).await?;
+        assert_eq!(db.list_chapters(manga.id).await?[0].last_read_at, None);
+
+        db.batch_update_chapters(&[id], Some(true), None).await?;
+        let read_at = db.list_chapters(manga.id).await?[0].last_read_at;
+        assert!(read_at.is_some());
+        assert_eq!(db.patch_chapter(id, &unread).await?.last_read_at, read_at);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_tracker_login_drops_the_refresh_data_of_the_old_one() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        db.upsert_tracker_oauth_tokens(&UpsertTrackerToken {
+            tracker_id: "anilist",
+            username: Some("reader"),
+            access_token: "old",
+            refresh_token: Some("old-refresh"),
+            expires_at: Some(1),
+            client_id: Some("id"),
+            client_secret: Some("secret"),
+        })
+        .await?;
+        db.upsert_tracker_account("anilist", None, "new").await?;
+
+        let rec = db
+            .get_tracker_token_record("anilist")
+            .await?
+            .ok_or("no record")?;
+        assert_eq!(rec.access_token, "new");
+        assert_eq!(rec.username.as_deref(), Some("reader"));
+        assert_eq!((rec.refresh_token, rec.expires_at), (None, None));
+        assert_eq!((rec.client_id, rec.client_secret), (None, None));
         Ok(())
     }
 

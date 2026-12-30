@@ -333,6 +333,18 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// With "abort", a panic in one request or plugin call would end the whole server.
+    #[test]
+    fn release_build_survives_a_panic_in_one_task() {
+        let manifest = include_str!("../../../Cargo.toml").parse::<toml::Table>();
+        let release = manifest
+            .ok()
+            .and_then(|m| m.get("profile")?.get("release").cloned());
+        assert!(release.is_some());
+        let strategy = release.as_ref().and_then(|r| r.get("panic")?.as_str());
+        assert_ne!(strategy, Some("abort"));
+    }
+
     #[test]
     fn cli_parses_flags_and_rejects_invalid_arguments() {
         assert_eq!(
@@ -364,7 +376,9 @@ mod tests {
         "#;
         let parsed = toml::from_str::<AppConfig>(toml_src);
         assert!(parsed.is_ok());
-        let Ok(mut cfg) = parsed else { return };
+        let Ok(mut cfg) = parsed else {
+            panic!("test setup failed: cfg")
+        };
 
         let env_map = HashMap::from([
             ("TACHIRUST_BIND_ADDR", "0.0.0.0:4567".to_owned()),

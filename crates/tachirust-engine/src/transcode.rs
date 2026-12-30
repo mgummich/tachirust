@@ -45,16 +45,18 @@ impl ImageTranscoder {
             return Ok(payload);
         }
 
-        let _permit =
-            self.semaphore.acquire().await.map_err(|_| {
-                DomainError::Internal("image transcoder semaphore closed".to_owned())
-            })?;
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| DomainError::Internal("image transcoder semaphore closed".to_owned()))?;
 
         let src_bytes = payload.bytes;
         let src_mime = payload.content_type;
         let out_fmt = transform.format;
 
         tokio::task::spawn_blocking(move || {
+            // Held by the decode itself: it keeps running when the client hangs up.
+            let _permit = permit;
             let mut reader = ImageReader::new(Cursor::new(&src_bytes))
                 .with_guessed_format()
                 .map_err(|e| DomainError::CorruptMedia(format!("image format guess error: {e}")))?;
@@ -127,6 +129,31 @@ fn memory_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
     use image::{DynamicImage, Rgba, RgbaImage};
+
+    #[tokio::test]
+    async fn hanging_up_keeps_the_permit_until_the_decode_is_done() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(2000, 2000, Rgba([1, 2, 3, 255])));
+        let mut png_buf = Cursor::new(Vec::new());
+        assert!(img.write_to(&mut png_buf, ImageFormat::Png).is_ok());
+        let payload = MediaPayload {
+            etag: String::new(),
+            bytes: Bytes::from(png_buf.into_inner()),
+            content_type: "image/png".to_owned(),
+        };
+        let transform = ImageTransform {
+            max_width: Some(200),
+            format: Some(OutputImageFormat::Webp),
+        };
+
+        let transcoder = ImageTranscoder::new(1);
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            transcoder.apply(payload, transform),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        assert_eq!(transcoder.semaphore.available_permits(), 0);
+    }
 
     #[tokio::test]
     async fn resizes_and_transcodes_png_to_webp() {

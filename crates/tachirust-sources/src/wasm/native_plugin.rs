@@ -614,11 +614,15 @@ mod tests {
         };
         let rt_res = WasmSandboxRuntime::new(limits);
         assert!(rt_res.is_ok());
-        let Ok(rt) = rt_res else { return };
+        let Ok(rt) = rt_res else {
+            panic!("test setup failed: rt")
+        };
 
         let http_res = HardenedHttpClient::new(NetworkConfig::default());
         assert!(http_res.is_ok());
-        let Ok(http) = http_res else { return };
+        let Ok(http) = http_res else {
+            panic!("test setup failed: http")
+        };
 
         // 1. Valid self-describing WASM plugin written in WAT
         let valid_wat = r#"
@@ -640,12 +644,16 @@ mod tests {
         "#;
         let wasm_bytes = wat::parse_str(valid_wat);
         assert!(wasm_bytes.is_ok());
-        let Ok(bytes) = wasm_bytes else { return };
+        let Ok(bytes) = wasm_bytes else {
+            panic!("test setup failed: bytes")
+        };
 
         let src_res =
             WasmNativeSource::load(Arc::clone(&rt), http.clone(), &bytes, None, json!({})).await;
         assert!(src_res.is_ok(), "err: {:?}", src_res.err());
-        let Ok(src) = src_res else { return };
+        let Ok(src) = src_res else {
+            panic!("test setup failed: src")
+        };
         assert_eq!(src.descriptor().slug.as_str(), "wasm.demo");
         assert_eq!(src.descriptor().version, 2);
 

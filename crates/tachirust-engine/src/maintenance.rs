@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use tracing::warn;
+
 use tachirust_domain::{
     Chapter, ChapterId, DomainError, DomainResult, ImageRequest, MaintenanceGcOptions,
     MaintenanceGcReport, MaintenanceVerifyOptions, MaintenanceVerifyReport, Manga,
@@ -15,9 +17,9 @@ use crate::AppEngine;
 
 /// Upper bound on cumulative page bytes packaged into an on-demand exported `.cbz` archive (256 MiB).
 const MAX_EXPORT_CBZ_BYTES: u64 = 256 * 1024 * 1024;
-/// Minimum age before an unreferenced `.staging/export_*.cbz.tmp` file is eligible for GC removal,
-/// ensuring active chunked HTTP downloads are never unlinked prematurely on non-Unix filesystems.
-const EXPORT_STAGING_GRACE_AGE: Duration = Duration::from_secs(300);
+/// GC never removes anything changed more recently: a download or export that started after the
+/// "no active workers" check may still be writing it.
+const GC_GRACE_AGE: Duration = Duration::from_secs(3600);
 
 static NEXT_EXPORT_STAGE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -199,47 +201,56 @@ impl AppEngine {
     ) -> DomainResult<MaintenanceVerifyReport> {
         let downloaded_refs = self.db.list_downloaded_chapter_refs().await?;
         let checked_downloaded_chapters = downloaded_refs.len();
+        // An unmounted drive looks like an empty folder; repairing then would forget every download.
+        if opts.repair
+            && checked_downloaded_chapters > 0
+            && !has_download_entries(self.archive.downloads_dir()).await
+        {
+            return Err(DomainError::Conflict(format!(
+                "downloads folder is empty but {checked_downloaded_chapters} chapter(s) are marked \
+                 as downloaded; nothing was repaired, check that its drive is mounted"
+            )));
+        }
         let mut valid_downloaded_chapters = 0_usize;
         let mut missing_or_corrupt_chapters = Vec::new();
 
         for (cid, rel_opt) in downloaded_refs {
-            let mut is_valid = false;
-            if let Some(ref rel) = rel_opt
-                && let Ok(cbz_path) = self.archive.resolve_download_path(rel)
-                && cbz_path.is_file()
+            let checked = match rel_opt
+                .as_deref()
+                .map(|rel| self.archive.resolve_download_path(rel))
             {
-                is_valid = if opts.deep_verify_archives {
-                    count_cbz_pages(cbz_path).await.is_ok_and(|n| n > 0)
-                } else {
-                    true
-                };
-            }
-
-            if is_valid {
+                Some(Ok(path)) => check_archive(path, opts.deep_verify_archives).await,
+                _ => Err(DomainError::NotFound("no usable archive path".to_owned())),
+            };
+            let Err(err) = checked else {
                 valid_downloaded_chapters += 1;
-            } else {
-                missing_or_corrupt_chapters.push(cid);
-                if opts.repair {
-                    if let Some(ref rel) = rel_opt {
-                        let _ = self.archive.delete_download(rel).await;
-                    }
-                    self.db.clear_chapter_download(cid).await?;
-                }
+                continue;
+            };
+            missing_or_corrupt_chapters.push(cid);
+            if !opts.repair {
+                continue;
             }
+            if !matches!(err, DomainError::NotFound(_) | DomainError::CorruptMedia(_)) {
+                warn!(chapter_id = cid.get(), error = %err, "archive unreadable; left untouched");
+                continue;
+            }
+            if let Some(ref rel) = rel_opt {
+                let _ = self.archive.delete_download(rel).await;
+            }
+            self.db.clear_chapter_download(cid).await?;
         }
 
         let cover_refs = self.db.list_custom_cover_refs().await?;
         let mut missing_custom_covers = Vec::new();
         for (mid, path_str) in cover_refs {
-            let valid_cover = tokio::fs::read(&path_str)
-                .await
-                .ok()
-                .is_some_and(|raw| detect_image_mime(&raw).is_ok());
-            if !valid_cover {
-                missing_custom_covers.push(mid);
-                if opts.repair {
-                    let _ = self.db.set_custom_cover_path(mid, None).await?;
-                }
+            let is_broken = match tokio::fs::read(&path_str).await {
+                Ok(raw) if detect_image_mime(&raw).is_ok() => continue,
+                Ok(_) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            missing_custom_covers.push(mid);
+            if opts.repair && is_broken {
+                let _ = self.db.set_custom_cover_path(mid, None).await?;
             }
         }
 
@@ -297,7 +308,8 @@ impl AppEngine {
                 let orphans =
                     scan_orphan_download_files(self.archive.downloads_dir(), &referenced).await?;
                 for (path, len) in orphans {
-                    if tokio::fs::remove_file(&path).await.is_ok() {
+                    if !changed_recently(&path).await && tokio::fs::remove_file(&path).await.is_ok()
+                    {
                         orphan_archives_removed += 1;
                         orphan_archive_bytes_freed = orphan_archive_bytes_freed.saturating_add(len);
                     }
@@ -315,6 +327,43 @@ impl AppEngine {
             staging_files_removed,
         })
     }
+}
+
+async fn has_download_entries(downloads_root: &Path) -> bool {
+    let Ok(mut rd) = tokio::fs::read_dir(downloads_root).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        if entry.file_name() != ".staging" {
+            return true;
+        }
+    }
+    false
+}
+
+/// `NotFound` / `CorruptMedia`: the archive is gone or broken. Any other error: it could not be read.
+async fn check_archive(path: PathBuf, deep: bool) -> DomainResult<()> {
+    let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+        let msg = format!("archive '{}' not accessible: {e}", path.display());
+        if e.kind() == std::io::ErrorKind::NotFound {
+            DomainError::NotFound(msg)
+        } else {
+            DomainError::Storage(msg)
+        }
+    })?;
+    if !meta.is_file() || (deep && count_cbz_pages(path).await? == 0) {
+        return Err(DomainError::CorruptMedia("archive has no pages".to_owned()));
+    }
+    Ok(())
+}
+
+/// Also true when the age is unknown, so that GC keeps the file.
+async fn changed_recently(path: &Path) -> bool {
+    let modified = tokio::fs::metadata(path).await.and_then(|m| m.modified());
+    modified
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_none_or(|age| age < GC_GRACE_AGE)
 }
 
 async fn scan_orphan_download_files(
@@ -375,7 +424,6 @@ async fn sweep_idle_staging_dir(staging_dir: &Path) -> DomainResult<usize> {
     if !staging_dir.exists() {
         return Ok(0);
     }
-    let now = SystemTime::now();
     let mut rd = tokio::fs::read_dir(staging_dir)
         .await
         .map_err(|e| DomainError::Storage(format!("staging read_dir failed: {e}")))?;
@@ -386,20 +434,10 @@ async fn sweep_idle_staging_dir(staging_dir: &Path) -> DomainResult<usize> {
         .await
         .map_err(|e| DomainError::Storage(format!("staging entry read failed: {e}")))?
     {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        // Leave freshly packaged `export_*.cbz.tmp` files alone while an HTTP stream may still hold them.
-        if name_str.starts_with("export_")
-            && let Ok(meta) = entry.metadata().await
-            && let Ok(mtime) = meta.modified()
-            && now
-                .duration_since(mtime)
-                .is_ok_and(|age| age < EXPORT_STAGING_GRACE_AGE)
-        {
+        let path = entry.path();
+        if changed_recently(&path).await {
             continue;
         }
-
-        let path = entry.path();
         let ok = match entry.file_type().await {
             Ok(ft) if ft.is_dir() => tokio::fs::remove_dir_all(&path).await.is_ok(),
             _ => tokio::fs::remove_file(&path).await.is_ok(),

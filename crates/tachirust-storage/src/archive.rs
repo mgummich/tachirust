@@ -8,6 +8,7 @@ use tokio::io::AsyncWriteExt;
 static NEXT_ATOMIC_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 use bytes::Bytes;
+use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -249,16 +250,28 @@ fn write_cbz_file_sync(
 }
 
 /// Lists naturally-sorted image entry names inside any `.cbz` / `.zip` archive on disk.
+///
+/// `NotFound` and `CorruptMedia` mean the file itself is gone or broken. A disk or permission
+/// problem is `Storage`, because library repair deletes broken files.
 pub async fn list_cbz_page_entries(cbz_path: PathBuf) -> DomainResult<Vec<String>> {
     tokio::task::spawn_blocking(move || {
         let file = File::open(&cbz_path).map_err(|e| {
-            DomainError::NotFound(format!(
-                "CBZ archive '{}' not accessible: {e}",
-                cbz_path.display()
-            ))
+            let msg = format!("CBZ archive '{}' not accessible: {e}", cbz_path.display());
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DomainError::NotFound(msg)
+            } else {
+                DomainError::Storage(msg)
+            }
         })?;
-        let mut archive = ZipArchive::new(file)
-            .map_err(|e| DomainError::CorruptMedia(format!("invalid CBZ archive: {e}")))?;
+        let mut archive = ZipArchive::new(file).map_err(|e| match e {
+            // InvalidInput is a seek to a nonsense offset, which only a broken archive asks for.
+            ZipError::Io(io)
+                if io.raw_os_error().is_some() && io.kind() != std::io::ErrorKind::InvalidInput =>
+            {
+                DomainError::Storage(format!("CBZ read failed: {io}"))
+            }
+            e => DomainError::CorruptMedia(format!("invalid CBZ archive: {e}")),
+        })?;
         Ok(sorted_image_entries(&mut archive))
     })
     .await
@@ -566,11 +579,15 @@ mod tests {
     async fn atomic_cbz_roundtrip_writes_and_reads_pages_and_comicinfo() {
         let tmp = tempfile::tempdir();
         assert!(tmp.is_ok());
-        let Ok(dir) = tmp else { return };
+        let Ok(dir) = tmp else {
+            panic!("test setup failed: dir")
+        };
 
         let mgr_res = ArchiveManager::new(dir.path().join("downloads")).await;
         assert!(mgr_res.is_ok());
-        let Ok(mgr) = mgr_res else { return };
+        let Ok(mgr) = mgr_res else {
+            panic!("test setup failed: mgr")
+        };
 
         let p1 = mgr.staging_dir().join("p1.png");
         let p2 = mgr.staging_dir().join("p2.jpg");
@@ -610,7 +627,9 @@ mod tests {
 
         let cbz_path_res = mgr.resolve_download_path(&rel);
         assert!(cbz_path_res.is_ok());
-        let Ok(cbz_path) = cbz_path_res else { return };
+        let Ok(cbz_path) = cbz_path_res else {
+            panic!("test setup failed: cbz_path")
+        };
 
         assert_eq!(count_cbz_pages(cbz_path.clone()).await.ok(), Some(2));
         assert_eq!(

@@ -23,7 +23,7 @@ use tracing::{info, warn};
 
 use tachirust_domain::{
     DomainError, DomainResult, MangaId, MangaTrack, OAuthAuthorizeRequest, OAuthAuthorizeResponse,
-    TrackerAccountInfo, TrackerPullReport, TrackerSearchItem, UpsertMangaTrack,
+    TrackerAccountInfo, TrackerPullReport, TrackerSearchItem, TrackerTokenRecord, UpsertMangaTrack,
     unix_timestamp_secs as unix_now_secs,
 };
 use tachirust_net::HardenedHttpClient;
@@ -90,6 +90,8 @@ pub struct TrackerHub {
     providers: Arc<BTreeMap<String, Arc<dyn TrackerProvider>>>,
     http: Option<HardenedHttpClient>,
     oauth_sessions: Arc<RwLock<HashMap<String, PendingOAuthSession>>>,
+    /// Trackers accept a refresh token once, so two refreshes at the same time log the user out.
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl TrackerHub {
@@ -109,6 +111,7 @@ impl TrackerHub {
             providers: Arc::new(map),
             http: Some(http),
             oauth_sessions: Arc::new(RwLock::new(HashMap::new())),
+            refresh_lock: Arc::default(),
         }
     }
 
@@ -122,6 +125,7 @@ impl TrackerHub {
             providers: Arc::new(map),
             http: None,
             oauth_sessions: Arc::new(RwLock::new(HashMap::new())),
+            refresh_lock: Arc::default(),
         }
     }
 
@@ -380,15 +384,15 @@ impl TrackerHub {
         db: &SqliteStorage,
         tracker_id: &str,
     ) -> DomainResult<String> {
-        let rec = db.get_tracker_token_record(tracker_id).await?.ok_or_else(|| {
-            DomainError::Validation(format!(
-                "tracker '{tracker_id}' is not connected; configure an access token or OAuth2 login first"
-            ))
-        })?;
+        let rec = load_token(db, tracker_id).await?;
+        if !needs_refresh(&rec) {
+            return Ok(rec.access_token);
+        }
 
-        let now = unix_now_secs();
-        let needs_refresh = rec.expires_at.is_some_and(|exp| exp <= now + 300);
-        if needs_refresh
+        // Read again: whoever held the lock before may have refreshed already.
+        let _refreshing = self.refresh_lock.lock().await;
+        let rec = load_token(db, tracker_id).await?;
+        if needs_refresh(&rec)
             && let (Some(http), Some(refresh_tok), Some(client_id)) = (
                 self.http.as_ref(),
                 rec.refresh_token.as_deref(),
@@ -652,6 +656,19 @@ impl TrackerHub {
     }
 }
 
+async fn load_token(db: &SqliteStorage, tracker_id: &str) -> DomainResult<TrackerTokenRecord> {
+    db.get_tracker_token_record(tracker_id).await?.ok_or_else(|| {
+        DomainError::Validation(format!(
+            "tracker '{tracker_id}' is not connected; configure an access token or OAuth2 login first"
+        ))
+    })
+}
+
+fn needs_refresh(rec: &TrackerTokenRecord) -> bool {
+    rec.expires_at
+        .is_some_and(|exp| exp <= unix_now_secs() + 300)
+}
+
 /// Pushes local progress without ever lowering what the site already has.
 async fn push_merged(
     provider: &dyn TrackerProvider,
@@ -702,6 +719,34 @@ mod tests {
     };
     use tachirust_net::NetworkConfig;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn waiting_for_a_token_refresh_uses_its_result() -> DomainResult<()> {
+        let dir = tempdir().map_err(|e| DomainError::Internal(e.to_string()))?;
+        let db = SqliteStorage::open(&dir.path().join("t.sqlite"), 1).await?;
+        let login = |access_token, expires_at| UpsertTrackerToken {
+            tracker_id: "anilist",
+            username: None,
+            access_token,
+            refresh_token: Some("used-once"),
+            expires_at: Some(expires_at),
+            client_id: Some("id"),
+            client_secret: None,
+        };
+        db.upsert_tracker_oauth_tokens(&login("expired", 1)).await?;
+
+        let hub = TrackerHub::from_custom(Vec::new());
+        let refreshing = hub.refresh_lock.lock().await;
+        let mut waiting = std::pin::pin!(hub.resolve_valid_token(&db, "anilist"));
+        let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut waiting).await;
+        assert!(early.is_err(), "must wait for the running refresh");
+
+        db.upsert_tracker_oauth_tokens(&login("fresh", unix_now_secs() + 3600))
+            .await?;
+        drop(refreshing);
+        assert_eq!(waiting.await?, "fresh");
+        Ok(())
+    }
 
     struct MockFlakyTracker {
         fail_next: AtomicBool,
@@ -755,9 +800,11 @@ mod tests {
 
     #[tokio::test]
     async fn resilient_tracker_outbox_retries_after_transient_failure() {
-        let Ok(dir) = tempdir() else { return };
+        let Ok(dir) = tempdir() else {
+            panic!("test setup failed: dir")
+        };
         let Ok(db) = SqliteStorage::open(&dir.path().join("trk.sqlite"), 2).await else {
-            return;
+            panic!("test setup failed: db")
         };
 
         let mock = Arc::new(MockFlakyTracker {
@@ -774,7 +821,7 @@ mod tests {
         );
 
         let Ok(slug) = SourceSlug::parse("local") else {
-            return;
+            panic!("test setup failed: slug")
         };
         let src = SourceDescriptor {
             numeric_id: slug.deterministic_numeric_id(),
@@ -805,7 +852,7 @@ mod tests {
             )
             .await
         else {
-            return;
+            panic!("test setup failed: manga")
         };
 
         assert!(
@@ -903,12 +950,14 @@ mod tests {
 
     #[tokio::test]
     async fn builtin_providers_include_kitsu_shikimori_and_pull_sync_marks_chapters_read() {
-        let Ok(dir) = tempdir() else { return };
+        let Ok(dir) = tempdir() else {
+            panic!("test setup failed: dir")
+        };
         let Ok(db) = SqliteStorage::open(&dir.path().join("pull.sqlite"), 2).await else {
-            return;
+            panic!("test setup failed: db")
         };
         let Ok(http) = HardenedHttpClient::new(NetworkConfig::default()) else {
-            return;
+            panic!("test setup failed: http")
         };
 
         let builtin = TrackerHub::with_builtin_providers(http);
@@ -952,7 +1001,7 @@ mod tests {
         );
 
         let Ok(slug) = SourceSlug::parse("local") else {
-            return;
+            panic!("test setup failed: slug")
         };
         let src = SourceDescriptor {
             numeric_id: slug.deterministic_numeric_id(),
@@ -983,7 +1032,7 @@ mod tests {
             )
             .await
         else {
-            return;
+            panic!("test setup failed: manga")
         };
 
         let remote_chapters: Vec<RemoteChapter> = (1..=4)
@@ -1010,7 +1059,7 @@ mod tests {
                     title: "Pull Sync Saga".to_owned(),
                     last_chapter_read: 0.0,
                     total_chapters: 0,
-                    status: 1,
+                    status: 0,
                     score: 0.0,
                 },
             )
@@ -1043,5 +1092,23 @@ mod tests {
         };
         assert_eq!(report2.tracks[0].last_chapter_read, 4.0);
         assert!(report2.tracks[0].sync_pending);
+
+        // A new score that is not pushed yet survives a pull of the old remote score.
+        let rescored = UpsertMangaTrack {
+            tracker_id: "kitsu".to_owned(),
+            remote_id: "4242".to_owned(),
+            remote_url: None,
+            title: "Pull Sync Saga".to_owned(),
+            last_chapter_read: 0.0,
+            total_chapters: 0,
+            status: 0,
+            score: 7.0,
+        };
+        assert!(hub.bind_track(&db, manga.id, &rescored).await.is_ok());
+        let Ok((report3, _)) = hub.pull_manga_tracks(&db, manga.id, true).await else {
+            panic!("third pull_manga_tracks failed");
+        };
+        assert_eq!(report3.tracks[0].score, 7.0);
+        assert!(report3.tracks[0].sync_pending);
     }
 }
